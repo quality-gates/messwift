@@ -49,8 +49,10 @@ private func locateMesswiftBinary() throws -> URL {
     let fileManager = FileManager.default
     var candidates: [URL] = []
 
-    for bundle in Bundle.allBundles where bundle.bundleURL.pathExtension == "xctest" {
-        candidates.append(bundle.bundleURL.deletingLastPathComponent().appendingPathComponent("messwift"))
+    if let firstArg = CommandLine.arguments.first, !firstArg.isEmpty {
+        let executableDir = URL(fileURLWithPath: firstArg).deletingLastPathComponent()
+        candidates.append(executableDir.appendingPathComponent("messwift"))
+        candidates.append(executableDir.deletingLastPathComponent().appendingPathComponent("messwift"))
     }
     let root = packageRootURL()
     candidates.append(root.appendingPathComponent(".build/debug/messwift"))
