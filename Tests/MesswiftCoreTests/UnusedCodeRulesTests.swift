@@ -991,14 +991,14 @@ private func analyzeUnusedMulti(
     """
 
     let rule = try #require(RuleCatalog.configuredRule(named: "UnusedPrivateField"))
-    let report = Analyzer.analyze(
-        sources: [
-            (path: "Sources/Demo/A.swift", source: fileA),
-            (path: "Sources/Demo/B.swift", source: fileB),
-        ],
-        rules: [rule]
-    )
-    #expect(report.errors.isEmpty)
-    #expect(report.violations.count == 2)
-    #expect(report.violations.map(\.typeName) == ["Helper", "Counter"])
+    let pairs = [
+        [(path: "Sources/Demo/A.swift", source: fileA), (path: "Sources/Demo/B.swift", source: fileB)],
+        [(path: "Sources/Demo/B.swift", source: fileB), (path: "Sources/Demo/A.swift", source: fileA)],
+    ]
+    for sources in pairs {
+        let report = Analyzer.analyze(sources: sources, rules: [rule])
+        #expect(report.errors.isEmpty)
+        #expect(report.violations.count == 2)
+        #expect(report.violations.map(\.typeName) == ["Helper", "Counter"])
+    }
 }
