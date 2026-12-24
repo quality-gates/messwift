@@ -1,0 +1,65 @@
+# Rules and rulesets
+
+Pass rulesets by name (comma-separated) or pass a path to a PHPMD-format ruleset XML file.
+
+## Built-in rulesets
+
+| Ruleset | Rules | Purpose |
+| :--- | :---: | :--- |
+| `swift` | 21 | Recommended low-noise default. Combines `codesize`, `design` (excluding `ExitExpression`, `CountInLoopExpression`, `GlobalVariable`), and `unusedcode` (excluding `UnusedFormalParameter`). |
+| `codesize` | 13 | Complexity, length, nesting, parameter count, return arity, and type size rules. |
+| `design` | 8 | Cohesion, coupling, mutable globals, empty catch blocks, debug calls, loop counts, and exit calls. |
+| `unusedcode` | 4 | Dead private stored properties, private methods, local variables, and formal parameters. |
+| `opinionated` | 4 | Opt-in stricter band containing the four rules omitted from `swift`: `ExitExpression`, `CountInLoopExpression`, `GlobalVariable`, and `UnusedFormalParameter`. |
+
+## Code Size rules (`codesize`)
+
+All `codesize` rules default to priority `3`.
+
+| Rule | Property | Default | Trigger | Scope |
+| :--- | :--- | :---: | :---: | :--- |
+| `CyclomaticComplexity` | `reportLevel`, `showMethodsComplexity`, `showClassesComplexity` | `10`, `true`, `true` | `>=` | Functions, methods, initializers, subscripts |
+| `NPathComplexity` | `minimum` | `200` | `>=` | Functions, methods, initializers, subscripts |
+| `ExcessiveMethodLength` | `minimum`, `ignore-whitespace` | `100`, `false` | `>=` | Functions, methods, initializers, subscripts |
+| `ExcessiveClassLength` | `minimum`, `ignore-whitespace` | `1000`, `false` | `>=` | Nominal types (including merged same-module extensions) |
+| `ExcessiveParameterList` | `minimum` | `10` | `>=` | Functions, methods, initializers, subscripts |
+| `ExcessivePublicCount` | `minimum` | `45` | `>=` | Nominal types (`open`/`public` fields + methods; skips protocols) |
+| `TooManyFields` | `maxfields` | `15` | `>` | Nominal types (stored properties only; computed properties excluded) |
+| `TooManyMethods` | `maxmethods`, `maxifacemethods`, `ignorepattern` | `25`, `10`, `(^(set\|get\|is\|has\|with))i` | `>` | Nominal types (`maxmethods`) and protocols (`maxifacemethods`) |
+| `TooManyPublicMethods` | `maxmethods`, `ignorepattern` | `10`, `(^(set\|get\|is\|has\|with))i` | `>` | Nominal types (`open`/`public` methods; skips protocols) |
+| `ExcessiveClassComplexity` | `maximum` | `50` | `>=` | Nominal types (Weighted Method Count: sum of method CCNs; skips protocols) |
+| `NestingDepth` | `maxdepth` | `5` | `>` | Functions, methods, initializers, subscripts (`else if` chains do not add depth) |
+| `CognitiveComplexity` | `reportLevel` | `20` | `>=` | Functions, methods, initializers, subscripts (SonarSource algorithm) |
+| `ExcessiveReturnCount` | `maxresults` | `3` | `>` | Functions and methods returning tuples with more than `maxresults` elements |
+
+## Design rules (`design`)
+
+| Rule | Priority | Property | Default | Trigger / Semantics |
+| :--- | :---: | :--- | :---: | :--- |
+| `ExitExpression` | `1` | — | — | Flags `exit`, `_exit`, `abort` (and `Darwin`/`Glibc`/`Foundation`/`UCrt` qualified forms) inside functions and methods. Top-level `main.swift` startup code is exempt. |
+| `GotoStatement` | `1` | — | — | Quiet no-op compatibility rule (Swift has no `goto`). |
+| `CountInLoopExpression` | `2` | — | — | Flags `.count` or `count(...)` inside `while` and `repeat-while` loop conditions. `for-in` loops evaluate their sequence once and stay silent. |
+| `DevelopmentCodeFragment` | `2` | `unwanted-functions`, `ignore-namespaces` | `print,debugPrint,dump,NSLog`, `false` | Flags debug calls inside callables, including `Swift.` and `Foundation.` qualified calls. |
+| `EmptyCatchBlock` | `2` | — | — | Flags `catch` clauses with zero statements, including comment-only catch bodies. |
+| `CouplingBetweenObjects` | `2` | `maximum` | `13` (`>=`) | Counts distinct non-builtin external types referenced in property types, method signatures, inheritance clauses, and generic arguments. Excludes Swift standard library primitives, core protocols, generic type parameters, and self-references. |
+| `GlobalVariable` | `2` | `report-immutable` | `false` | Mutation-aware across the module. Flags top-level `var` and `static var` declarations mutated anywhere in the module. `let` and `static let` never fire. Set `report-immutable=true` to flag unmutated `var` declarations as well. |
+| `LackOfCohesionOfMethods` | `2` | `maximum` | `1` (`>`) | Computes LCOM4 connected components across instance methods linked by shared stored properties or intra-type calls. Excludes `init`, `deinit`, `static` methods, pure stateless helpers, and trivial single-field accessors (while counting calls to trivial accessors as uses of their wrapped field). |
+
+## Unused Code rules (`unusedcode`)
+
+All `unusedcode` rules default to priority `3`.
+
+| Rule | Property | Default | Semantics |
+| :--- | :--- | :---: | :--- |
+| `UnusedPrivateField` | — | — | Flags `private` and `fileprivate` stored properties that are never read (pure `=` writes in `init` or setters do not count as reads). Exempts types conforming to synthesized `Codable`, `Decodable`, `Encodable`, `Equatable`, or `Hashable`. |
+| `UnusedLocalVariable` | `exceptions`, `allow-unused-foreach-variables` | `""`, `false` | Flags unread local bindings (`let`, `var`, `if let`, `guard let`, `while let`, `for`, `case let`, `catch let`) with lexical shadowing and closure capture tracking. `_` is always ignored. |
+| `UnusedPrivateMethod` | — | — | Flags `private` and `fileprivate` methods never called or referenced across the type, same-file extensions, property initializers, type-qualified calls, or same-module protocol witnesses. |
+| `UnusedFormalParameter` | — | — | Flags unread parameters in functions, methods, and initializers. Exempts `_` internal names, `inout` writes, `override` methods, and bodyless protocol requirements. |
+
+## Extension merging
+
+`messwift` merges extensions within the same inferred module onto their nominal type declaration before computing whole-type metrics (`ExcessiveClassLength`, `TooManyMethods`, `TooManyPublicMethods`, `ExcessivePublicCount`, `ExcessiveClassComplexity`, `CouplingBetweenObjects`, `LackOfCohesionOfMethods`, `UnusedPrivateField`, and `UnusedPrivateMethod`). Splitting a large type across extensions does not hide its size or complexity. `private` and `fileprivate` nominal types stay scoped to their file.
+
+## Custom XML rulesets
+
+Custom rulesets support `<ruleset>`, `<exclude-pattern>`, `<rule ref="...">`, `<exclude name="..."/>`, `<priority>`, `<properties><property name="..." value="..."/></properties>` (and child `<value>` elements), and direct `<rule name="..." class="..." message="...">` definitions. Explicit single-rule overrides take precedence over inherited rules regardless of order, conflicting explicit overrides are rejected, and cyclic XML references fail cleanly.

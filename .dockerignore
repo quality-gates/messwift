@@ -1,0 +1,7 @@
+.git
+.build
+.swiftpm
+.worktrees
+.audit
+DerivedData
+.DS_Store

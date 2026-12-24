@@ -1,0 +1,41 @@
+#!/bin/sh
+# Fast, whole-tree checks mirroring CI.
+set -e
+
+cd "$(git rev-parse --show-toplevel)" || {
+    echo "pre-commit: not inside a git repository" >&2
+    exit 1
+}
+
+fail() {
+    echo "pre-commit: $1" >&2
+    exit 1
+}
+
+tree=
+cleanup() {
+    if [ -n "$tree" ]; then
+        rm -rf "$tree"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+tree=$(mktemp -d "${TMPDIR:-/tmp}/messwift-pre-commit.XXXXXX") || fail "mktemp failed"
+git checkout-index --all --prefix="$tree/" || fail "failed to export staged tree"
+git_env=$(git rev-parse --local-env-vars) || fail "failed to read git environment"
+unset $git_env
+cd "$tree" || fail "failed to enter staged tree"
+
+echo "pre-commit: swift build"
+swift build || fail "swift build failed"
+
+echo "pre-commit: swift test"
+swift test || fail "swift test failed"
+
+echo "pre-commit: messwift self-analysis"
+./.build/debug/messwift Sources text design,unusedcode,codesize --ignore-tests || fail "messwift self-analysis found violations"
+
+echo "pre-commit: all checks passed"
