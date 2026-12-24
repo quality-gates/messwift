@@ -1,0 +1,197 @@
+public enum TypeMerger {
+    public static func merge(files: [FileFacts]) -> ProjectFacts {
+        let allFragments = files.flatMap(\.typeFragments)
+        let resolvedKeys = resolveKeys(for: allFragments)
+        let types = buildMergedTypes(fragments: allFragments, resolvedKeys: resolvedKeys)
+        let allFunctions = collectAllFunctions(files: files, types: types)
+        let aggregates = buildAggregates(files: files, types: types)
+
+        return ProjectFacts(
+            files: files,
+            types: types,
+            allFunctions: allFunctions,
+            mutatedGlobalsByModule: aggregates.mutatedGlobalsByModule,
+            mutatedStaticMembersByModule: aggregates.mutatedStaticMembersByModule,
+            protocolMethodNamesByModule: aggregates.protocolMethodNamesByModule,
+            referencedMembersByFile: aggregates.referencedMembersByFile
+        )
+    }
+
+    private struct NameLookupKey: Hashable {
+        let module: String
+        let qualifiedName: String
+    }
+
+    private struct FileNameLookupKey: Hashable {
+        let file: String
+        let module: String
+        let qualifiedName: String
+    }
+
+    private struct ProjectAggregates {
+        var mutatedGlobalsByModule: [String: Set<String>] = [:]
+        var mutatedStaticMembersByModule: [String: Set<String>] = [:]
+        var protocolMethodNamesByModule: [String: Set<String>] = [:]
+        var referencedMembersByFile: [String: Set<String>] = [:]
+    }
+
+    private static func resolveKeys(for fragments: [TypeFragment]) -> [TypeKey] {
+        var publicPrimaries: Set<NameLookupKey> = []
+        var privatePrimaries: Set<FileNameLookupKey> = []
+
+        for fragment in fragments where !fragment.isExtension {
+            if let privateFile = fragment.key.privateFile {
+                privatePrimaries.insert(
+                    FileNameLookupKey(
+                        file: privateFile,
+                        module: fragment.key.module,
+                        qualifiedName: fragment.key.qualifiedName
+                    )
+                )
+            } else {
+                publicPrimaries.insert(
+                    NameLookupKey(module: fragment.key.module, qualifiedName: fragment.key.qualifiedName)
+                )
+            }
+        }
+
+        return fragments.map { fragment in
+            guard fragment.isExtension, fragment.key.privateFile == nil else {
+                return fragment.key
+            }
+            let nameKey = NameLookupKey(
+                module: fragment.key.module,
+                qualifiedName: fragment.key.qualifiedName
+            )
+            let fileKey = FileNameLookupKey(
+                file: fragment.span.file,
+                module: fragment.key.module,
+                qualifiedName: fragment.key.qualifiedName
+            )
+            if !publicPrimaries.contains(nameKey), privatePrimaries.contains(fileKey) {
+                return TypeKey(
+                    module: fragment.key.module,
+                    qualifiedName: fragment.key.qualifiedName,
+                    privateFile: fragment.span.file
+                )
+            }
+            return fragment.key
+        }
+    }
+
+    private static func buildMergedTypes(
+        fragments: [TypeFragment],
+        resolvedKeys: [TypeKey]
+    ) -> [TypeFacts] {
+        var order: [TypeKey] = []
+        var grouped: [TypeKey: [TypeFragment]] = [:]
+
+        for (fragment, key) in zip(fragments, resolvedKeys) {
+            if grouped[key] == nil {
+                order.append(key)
+            }
+            grouped[key, default: []].append(fragment)
+        }
+
+        return order.compactMap { key in
+            guard let group = grouped[key], !group.isEmpty else { return nil }
+            return mergeGroup(key: key, fragments: group)
+        }
+    }
+
+    private static func mergeGroup(key: TypeKey, fragments: [TypeFragment]) -> TypeFacts {
+        let primary = fragments.first(where: { !$0.isExtension }) ?? fragments[0]
+        let shortName = key.qualifiedName.split(separator: ".").last.map(String.init) ?? key.qualifiedName
+
+        var fields: [FieldFacts] = []
+        var methods: [FunctionFacts] = []
+        var coupledTypes: Set<String> = []
+        var inheritedTypes: Set<String> = []
+        var readMemberNames: Set<String> = []
+        var calledMemberNames: Set<String> = []
+        var synthesized = false
+
+        for fragment in fragments {
+            fields.append(contentsOf: fragment.fields)
+            methods.append(contentsOf: rekeyMethods(fragment.methods, to: key))
+            coupledTypes.formUnion(fragment.coupledTypes)
+            inheritedTypes.formUnion(fragment.inheritedTypes)
+            readMemberNames.formUnion(fragment.readMemberNames)
+            calledMemberNames.formUnion(fragment.calledMemberNames)
+            synthesized = synthesized || fragment.conformsToSynthesizedProtocol
+        }
+
+        coupledTypes.remove(key.qualifiedName)
+        coupledTypes.remove(shortName)
+
+        return TypeFacts(
+            key: key,
+            name: primary.name,
+            kind: primary.kind,
+            access: primary.access,
+            primarySpan: primary.span,
+            allSpans: fragments.map(\.span),
+            members: TypeMembers(
+                fields: fields,
+                methods: methods,
+                coupledTypes: coupledTypes,
+                inheritedTypes: inheritedTypes,
+                conformsToSynthesizedProtocol: synthesized,
+                readMemberNames: readMemberNames,
+                calledMemberNames: calledMemberNames
+            )
+        )
+    }
+
+    private static func rekeyMethods(_ methods: [FunctionFacts], to key: TypeKey) -> [FunctionFacts] {
+        methods.map { method in
+            guard method.ownerKey != key else { return method }
+            return FunctionFacts(
+                name: method.name,
+                ownerType: method.ownerType,
+                ownerKey: key,
+                kind: method.kind,
+                span: method.span,
+                signature: method.signature,
+                controlFlow: method.controlFlow,
+                usage: method.usage
+            )
+        }
+    }
+
+    private static func collectAllFunctions(
+        files: [FileFacts],
+        types: [TypeFacts]
+    ) -> [FunctionFacts] {
+        var result: [FunctionFacts] = []
+        for file in files {
+            result.append(contentsOf: file.freeFunctions)
+        }
+        for type in types {
+            result.append(contentsOf: type.methods)
+        }
+        return result
+    }
+
+    private static func buildAggregates(
+        files: [FileFacts],
+        types: [TypeFacts]
+    ) -> ProjectAggregates {
+        var aggregates = ProjectAggregates()
+        for file in files {
+            aggregates.mutatedGlobalsByModule[file.module, default: []].formUnion(file.mutatedIdentifiers)
+            aggregates.mutatedStaticMembersByModule[file.module, default: []].formUnion(file.mutatedQualifiedMembers)
+            var fileRefs = file.referencedMemberNames
+            for fragment in file.typeFragments {
+                fileRefs.formUnion(fragment.readMemberNames)
+                fileRefs.formUnion(fragment.calledMemberNames)
+            }
+            aggregates.referencedMembersByFile[file.path, default: []].formUnion(fileRefs)
+        }
+        for type in types where type.kind == .protocolDecl {
+            let names = type.methods.map(\.name)
+            aggregates.protocolMethodNamesByModule[type.key.module, default: []].formUnion(names)
+        }
+        return aggregates
+    }
+}

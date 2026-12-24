@@ -1,0 +1,793 @@
+import SwiftSyntax
+
+struct UsageBinding {
+    let name: String
+    let line: Int
+    let isParameter: Bool
+    let isLoopVariable: Bool
+    let isInOut: Bool
+    var isRead: Bool
+}
+
+struct UsageScanResult {
+    let usage: FunctionUsageFacts
+    let readMemberNames: Set<String>
+    let calledMemberNames: Set<String>
+}
+
+enum ScopeEntry {
+    case binding(Int)
+    case shadowed
+}
+
+struct UsageScopeState {
+    let ownerType: String?
+    let isStatic: Bool
+    let converter: SourceLocationConverter
+    var scopes: [[String: ScopeEntry]]
+    var bindings: [UsageBinding]
+    var calls: [CallFact]
+    var selfFieldAccesses: Set<String>
+    var selfMethodCalls: Set<String>
+    var readMemberNames: Set<String>
+    var calledMemberNames: Set<String>
+
+    init(
+        ownerType: String?,
+        isStatic: Bool,
+        parameters: [ParameterFacts],
+        converter: SourceLocationConverter
+    ) {
+        self.ownerType = ownerType
+        self.isStatic = isStatic
+        self.converter = converter
+        self.scopes = [[:]]
+        self.bindings = []
+        self.calls = []
+        self.selfFieldAccesses = []
+        self.selfMethodCalls = []
+        self.readMemberNames = []
+        self.calledMemberNames = []
+
+        for param in parameters where !param.isWildcard {
+            let index = bindings.count
+            bindings.append(
+                UsageBinding(
+                    name: param.name,
+                    line: param.line,
+                    isParameter: true,
+                    isLoopVariable: false,
+                    isInOut: param.isInOut,
+                    isRead: false
+                )
+            )
+            scopes[0][param.name] = .binding(index)
+        }
+    }
+
+    mutating func pushScope() {
+        scopes.append([:])
+    }
+
+    mutating func popScope() {
+        if scopes.count > 1 {
+            scopes.removeLast()
+        }
+    }
+
+    mutating func declareLocal(name: String, line: Int, isLoopVariable: Bool) {
+        guard name != "_" else { return }
+        let index = bindings.count
+        bindings.append(
+            UsageBinding(
+                name: name,
+                line: line,
+                isParameter: false,
+                isLoopVariable: isLoopVariable,
+                isInOut: false,
+                isRead: false
+            )
+        )
+        scopes[scopes.count - 1][name] = .binding(index)
+    }
+
+    mutating func declareShadow(name: String) {
+        guard name != "_" else { return }
+        scopes[scopes.count - 1][name] = .shadowed
+    }
+
+    mutating func markIdentifierRead(_ name: String) {
+        if let entry = resolve(name) {
+            if case .binding(let index) = entry {
+                bindings[index].isRead = true
+            }
+            return
+        }
+        guard ownerType != nil, Self.isCandidateMember(name) else { return }
+        selfFieldAccesses.insert(name)
+        readMemberNames.insert(name)
+    }
+
+    mutating func markIdentifierWrite(_ name: String) {
+        if resolve(name) != nil {
+            return
+        }
+        guard ownerType != nil, Self.isCandidateMember(name) else { return }
+        selfFieldAccesses.insert(name)
+    }
+
+    mutating func markSelfFieldRead(_ name: String) {
+        selfFieldAccesses.insert(name)
+        readMemberNames.insert(name)
+    }
+
+    mutating func markSelfFieldWrite(_ name: String) {
+        selfFieldAccesses.insert(name)
+    }
+
+    mutating func markCall(
+        name: String,
+        qualifiedName: String,
+        line: Int,
+        isSelfCall: Bool,
+        isUnqualified: Bool
+    ) {
+        calls.append(CallFact(name: name, qualifiedName: qualifiedName, line: line, isSelfCall: isSelfCall))
+        if isSelfCall {
+            selfMethodCalls.insert(name)
+            calledMemberNames.insert(name)
+            return
+        }
+        guard isUnqualified else { return }
+        if let entry = resolve(name) {
+            if case .binding(let index) = entry {
+                bindings[index].isRead = true
+            }
+            return
+        }
+        if ownerType != nil, Self.isCandidateMember(name) {
+            selfMethodCalls.insert(name)
+            calledMemberNames.insert(name)
+        }
+    }
+
+    func buildResult(
+        wrappedField: String?,
+        emptyCatchLines: [Int],
+        loopCountHits: [LoopCountHit]
+    ) -> UsageScanResult {
+        let unreadParams = bindings
+            .filter { $0.isParameter && !$0.isRead }
+            .map {
+                ParameterFacts(name: $0.name, line: $0.line, isWildcard: false, isInOut: $0.isInOut)
+            }
+        let locals = bindings
+            .filter { !$0.isParameter }
+            .map {
+                LocalBindingFacts(
+                    name: $0.name,
+                    line: $0.line,
+                    isLoopVariable: $0.isLoopVariable,
+                    isRead: $0.isRead
+                )
+            }
+        let usage = FunctionUsageFacts(
+            unreadParameters: unreadParams,
+            locals: locals,
+            calls: calls,
+            selfFieldAccesses: selfFieldAccesses,
+            selfMethodCalls: selfMethodCalls,
+            wrappedAccessorField: wrappedField,
+            emptyCatchLines: emptyCatchLines,
+            loopCountHits: loopCountHits
+        )
+        return UsageScanResult(
+            usage: usage,
+            readMemberNames: readMemberNames,
+            calledMemberNames: calledMemberNames
+        )
+    }
+
+    private func resolve(_ name: String) -> ScopeEntry? {
+        for scope in scopes.reversed() {
+            if let entry = scope[name] {
+                return entry
+            }
+        }
+        return nil
+    }
+
+    private static func isCandidateMember(_ name: String) -> Bool {
+        guard !name.isEmpty,
+              name != "self",
+              name != "Self",
+              name != "super",
+              name != "_" else {
+            return false
+        }
+        if let first = name.first, first.isUppercase {
+            return false
+        }
+        return true
+    }
+}
+
+enum UsageScanner {
+    static func scan(
+        statements: CodeBlockItemListSyntax,
+        parameters: [ParameterFacts],
+        ownerType: String?,
+        isStatic: Bool,
+        controlFlow: ControlFlowResult,
+        converter: SourceLocationConverter
+    ) -> UsageScanResult {
+        var state = UsageScopeState(
+            ownerType: ownerType,
+            isStatic: isStatic,
+            parameters: parameters,
+            converter: converter
+        )
+        state.pushScope()
+        scanStatements(statements, state: &state)
+        state.popScope()
+
+        let wrapped = AccessorDetector.detectWrappedField(
+            statements: statements,
+            parameters: parameters,
+            ownerType: ownerType,
+            isStatic: isStatic
+        )
+        return state.buildResult(
+            wrappedField: wrapped,
+            emptyCatchLines: controlFlow.emptyCatchLines,
+            loopCountHits: controlFlow.loopCountHits
+        )
+    }
+
+    static func scanStatements(
+        _ statements: CodeBlockItemListSyntax,
+        state: inout UsageScopeState
+    ) {
+        for item in statements {
+            scanItem(item, state: &state)
+        }
+    }
+
+    static func scanAccessorBlock(
+        _ accessorBlock: AccessorBlockSyntax?,
+        state: inout UsageScopeState
+    ) {
+        guard let accessorBlock else { return }
+        switch accessorBlock.accessors {
+        case .getter(let stmts):
+            state.pushScope()
+            scanStatements(stmts, state: &state)
+            state.popScope()
+        case .accessors(let list):
+            for accessor in list {
+                scanAccessor(accessor, state: &state)
+            }
+        }
+    }
+
+    private static func scanAccessor(_ accessor: AccessorDeclSyntax, state: inout UsageScopeState) {
+        guard let body = accessor.body else { return }
+        state.pushScope()
+        if let param = accessor.parameters?.name.text {
+            state.declareShadow(name: param)
+        } else {
+            state.declareShadow(name: "newValue")
+            state.declareShadow(name: "oldValue")
+        }
+        scanStatements(body.statements, state: &state)
+        state.popScope()
+    }
+
+    private static func scanItem(_ item: CodeBlockItemSyntax, state: inout UsageScopeState) {
+        switch item.item {
+        case .stmt(let stmt):
+            scanStmt(stmt, state: &state)
+        case .expr(let expr):
+            UsageExprScanner.scanRead(expr, state: &state)
+        case .decl(let decl):
+            scanDecl(decl, state: &state)
+        }
+    }
+
+    private static func scanDecl(_ decl: DeclSyntax, state: inout UsageScopeState) {
+        if let variable = decl.as(VariableDeclSyntax.self) {
+            for binding in variable.bindings {
+                if let initExpr = binding.initializer?.value {
+                    UsageExprScanner.scanRead(initExpr, state: &state)
+                }
+                scanAccessorBlock(binding.accessorBlock, state: &state)
+                for (name, line) in PatternNameExtractor.names(from: binding.pattern, converter: state.converter) {
+                    state.declareLocal(name: name, line: line, isLoopVariable: false)
+                }
+            }
+            return
+        }
+        if let localFunc = decl.as(FunctionDeclSyntax.self), let body = localFunc.body {
+            state.pushScope()
+            for param in SyntaxHelpers.parameters(from: localFunc.signature.parameterClause, converter: state.converter) {
+                state.declareShadow(name: param.name)
+            }
+            scanStatements(body.statements, state: &state)
+            state.popScope()
+        }
+    }
+
+    private static func scanStmt(_ stmt: StmtSyntax, state: inout UsageScopeState) {
+        if let labeled = stmt.as(LabeledStmtSyntax.self) {
+            scanStmt(labeled.statement, state: &state)
+            return
+        }
+        if let exprStmt = stmt.as(ExpressionStmtSyntax.self) {
+            UsageExprScanner.scanRead(exprStmt.expression, state: &state)
+            return
+        }
+        if let ret = stmt.as(ReturnStmtSyntax.self) {
+            if let expr = ret.expression {
+                UsageExprScanner.scanRead(expr, state: &state)
+            }
+            return
+        }
+        if let thrown = stmt.as(ThrowStmtSyntax.self) {
+            UsageExprScanner.scanRead(thrown.expression, state: &state)
+            return
+        }
+        UsageControlScanner.scanControlStmt(stmt, state: &state)
+    }
+}
+
+enum UsageControlScanner {
+    static func scanControlStmt(_ stmt: StmtSyntax, state: inout UsageScopeState) {
+        if let guardStmt = stmt.as(GuardStmtSyntax.self) {
+            let bound = scanConditions(guardStmt.conditions, bindImmediately: false, state: &state)
+            state.pushScope()
+            UsageScanner.scanStatements(guardStmt.body.statements, state: &state)
+            state.popScope()
+            for (name, line) in bound {
+                state.declareLocal(name: name, line: line, isLoopVariable: false)
+            }
+            return
+        }
+        if let deferStmt = stmt.as(DeferStmtSyntax.self) {
+            state.pushScope()
+            UsageScanner.scanStatements(deferStmt.body.statements, state: &state)
+            state.popScope()
+            return
+        }
+        scanLoopOrDoStmt(stmt, state: &state)
+    }
+
+    static func scanConditions(
+        _ conditions: ConditionElementListSyntax,
+        bindImmediately: Bool,
+        state: inout UsageScopeState
+    ) -> [(String, Int)] {
+        var deferred: [(String, Int)] = []
+        for element in conditions {
+            let bound = scanConditionElement(element, state: &state)
+            if bindImmediately {
+                for (name, line) in bound {
+                    state.declareLocal(name: name, line: line, isLoopVariable: false)
+                }
+            } else {
+                deferred.append(contentsOf: bound)
+            }
+        }
+        return deferred
+    }
+
+    private static func scanConditionElement(
+        _ element: ConditionElementSyntax,
+        state: inout UsageScopeState
+    ) -> [(String, Int)] {
+        switch element.condition {
+        case .expression(let expr):
+            UsageExprScanner.scanRead(expr, state: &state)
+            return []
+        case .optionalBinding(let binding):
+            let names = PatternNameExtractor.names(from: binding.pattern, converter: state.converter)
+            if let initExpr = binding.initializer?.value {
+                UsageExprScanner.scanRead(initExpr, state: &state)
+            } else {
+                for (name, _) in names {
+                    state.markIdentifierRead(name)
+                }
+            }
+            return names
+        case .matchingPattern(let matching):
+            UsageExprScanner.scanRead(matching.initializer.value, state: &state)
+            return PatternNameExtractor.names(from: matching.pattern, converter: state.converter)
+        case .availability:
+            return []
+        }
+    }
+
+    private static func scanLoopOrDoStmt(_ stmt: StmtSyntax, state: inout UsageScopeState) {
+        if let forStmt = stmt.as(ForStmtSyntax.self) {
+            UsageExprScanner.scanRead(forStmt.sequence, state: &state)
+            state.pushScope()
+            for (name, line) in PatternNameExtractor.names(from: forStmt.pattern, converter: state.converter) {
+                state.declareLocal(name: name, line: line, isLoopVariable: true)
+            }
+            if let whereExpr = forStmt.whereClause?.condition {
+                UsageExprScanner.scanRead(whereExpr, state: &state)
+            }
+            UsageScanner.scanStatements(forStmt.body.statements, state: &state)
+            state.popScope()
+            return
+        }
+        if let whileStmt = stmt.as(WhileStmtSyntax.self) {
+            state.pushScope()
+            _ = scanConditions(whileStmt.conditions, bindImmediately: true, state: &state)
+            UsageScanner.scanStatements(whileStmt.body.statements, state: &state)
+            state.popScope()
+            return
+        }
+        if let repeatStmt = stmt.as(RepeatStmtSyntax.self) {
+            state.pushScope()
+            UsageScanner.scanStatements(repeatStmt.body.statements, state: &state)
+            state.popScope()
+            UsageExprScanner.scanRead(repeatStmt.condition, state: &state)
+            return
+        }
+        if let doStmt = stmt.as(DoStmtSyntax.self) {
+            scanDoStmt(doStmt, state: &state)
+        }
+    }
+
+    private static func scanDoStmt(_ doStmt: DoStmtSyntax, state: inout UsageScopeState) {
+        state.pushScope()
+        UsageScanner.scanStatements(doStmt.body.statements, state: &state)
+        state.popScope()
+        for clause in doStmt.catchClauses {
+            state.pushScope()
+            bindCatchItems(clause.catchItems, state: &state)
+            UsageScanner.scanStatements(clause.body.statements, state: &state)
+            state.popScope()
+        }
+    }
+
+    private static func bindCatchItems(_ items: CatchItemListSyntax, state: inout UsageScopeState) {
+        for item in items {
+            if let pattern = item.pattern {
+                for (name, line) in PatternNameExtractor.names(from: pattern, converter: state.converter) {
+                    state.declareLocal(name: name, line: line, isLoopVariable: false)
+                }
+            }
+            if let whereExpr = item.whereClause?.condition {
+                UsageExprScanner.scanRead(whereExpr, state: &state)
+            }
+        }
+    }
+}
+
+enum UsageBranchScanner {
+    static func scanIfExpr(_ ifExpr: IfExprSyntax, state: inout UsageScopeState) {
+        state.pushScope()
+        _ = UsageControlScanner.scanConditions(ifExpr.conditions, bindImmediately: true, state: &state)
+        UsageScanner.scanStatements(ifExpr.body.statements, state: &state)
+        state.popScope()
+        if let elseBody = ifExpr.elseBody {
+            switch elseBody {
+            case .codeBlock(let block):
+                state.pushScope()
+                UsageScanner.scanStatements(block.statements, state: &state)
+                state.popScope()
+            case .ifExpr(let elseIf):
+                scanIfExpr(elseIf, state: &state)
+            }
+        }
+    }
+
+    static func scanSwitchExpr(_ switchExpr: SwitchExprSyntax, state: inout UsageScopeState) {
+        UsageExprScanner.scanRead(switchExpr.subject, state: &state)
+        for element in switchExpr.cases {
+            guard case .switchCase(let switchCase) = element else { continue }
+            state.pushScope()
+            if case .case(let label) = switchCase.label {
+                bindSwitchItems(label.caseItems, state: &state)
+            }
+            UsageScanner.scanStatements(switchCase.statements, state: &state)
+            state.popScope()
+        }
+    }
+
+    static func scanClosure(_ closure: ClosureExprSyntax, state: inout UsageScopeState) {
+        var captureNames: [String] = []
+        if let capture = closure.signature?.capture {
+            for item in capture.items {
+                UsageExprScanner.scanRead(item.expression, state: &state)
+                if let alias = item.name?.text {
+                    captureNames.append(alias)
+                } else if let ref = item.expression.as(DeclReferenceExprSyntax.self) {
+                    captureNames.append(ref.baseName.text)
+                }
+            }
+        }
+        state.pushScope()
+        for name in captureNames {
+            state.declareShadow(name: name)
+        }
+        bindClosureParameters(closure.signature?.parameterClause, state: &state)
+        UsageScanner.scanStatements(closure.statements, state: &state)
+        state.popScope()
+    }
+
+    private static func bindSwitchItems(_ items: SwitchCaseItemListSyntax, state: inout UsageScopeState) {
+        for item in items {
+            for (name, line) in PatternNameExtractor.names(from: item.pattern, converter: state.converter) {
+                state.declareLocal(name: name, line: line, isLoopVariable: false)
+            }
+            if let whereExpr = item.whereClause?.condition {
+                UsageExprScanner.scanRead(whereExpr, state: &state)
+            }
+        }
+    }
+
+    private static func bindClosureParameters(
+        _ clause: ClosureSignatureSyntax.ParameterClause?,
+        state: inout UsageScopeState
+    ) {
+        guard let clause else { return }
+        switch clause {
+        case .simpleInput(let shorthand):
+            for param in shorthand {
+                state.declareShadow(name: param.name.text)
+            }
+        case .parameterClause(let full):
+            for param in full.parameters {
+                let name = (param.secondName ?? param.firstName).text
+                state.declareShadow(name: name)
+            }
+        }
+    }
+}
+
+enum UsageExprScanner {
+    static func scanRead(_ expr: ExprSyntax, state: inout UsageScopeState) {
+        if let ref = expr.as(DeclReferenceExprSyntax.self) {
+            state.markIdentifierRead(ref.baseName.text)
+            return
+        }
+        if let seq = expr.as(SequenceExprSyntax.self) {
+            scanSequence(seq, state: &state)
+            return
+        }
+        if let call = expr.as(FunctionCallExprSyntax.self) {
+            scanCall(call, state: &state)
+            return
+        }
+        if let member = expr.as(MemberAccessExprSyntax.self) {
+            scanMemberAccess(member, state: &state)
+            return
+        }
+        scanComplexExpr(expr, state: &state)
+    }
+
+    static func scanWriteTarget(_ expr: ExprSyntax, state: inout UsageScopeState) {
+        if let ref = expr.as(DeclReferenceExprSyntax.self) {
+            state.markIdentifierWrite(ref.baseName.text)
+            return
+        }
+        if let member = expr.as(MemberAccessExprSyntax.self) {
+            scanMemberWriteTarget(member, state: &state)
+            return
+        }
+        if let tuple = expr.as(TupleExprSyntax.self) {
+            for elem in tuple.elements {
+                scanWriteTarget(elem.expression, state: &state)
+            }
+            return
+        }
+        if let sub = expr.as(SubscriptCallExprSyntax.self) {
+            scanRead(sub.calledExpression, state: &state)
+            for arg in sub.arguments {
+                scanRead(arg.expression, state: &state)
+            }
+            return
+        }
+        scanWrappedWriteTarget(expr, state: &state)
+    }
+
+    private static func scanMemberWriteTarget(_ member: MemberAccessExprSyntax, state: inout UsageScopeState) {
+        guard let base = member.base else { return }
+        if isSelfReference(base) {
+            state.markSelfFieldWrite(member.declName.baseName.text)
+        } else {
+            scanRead(base, state: &state)
+        }
+    }
+
+    private static func scanWrappedWriteTarget(_ expr: ExprSyntax, state: inout UsageScopeState) {
+        if let opt = expr.as(OptionalChainingExprSyntax.self) {
+            scanWriteTarget(opt.expression, state: &state)
+            return
+        }
+        if let forced = expr.as(ForceUnwrapExprSyntax.self) {
+            scanWriteTarget(forced.expression, state: &state)
+            return
+        }
+        if expr.is(DiscardAssignmentExprSyntax.self) {
+            return
+        }
+        scanRead(expr, state: &state)
+    }
+
+    private static func scanComplexExpr(_ expr: ExprSyntax, state: inout UsageScopeState) {
+        if let ifExpr = expr.as(IfExprSyntax.self) {
+            UsageBranchScanner.scanIfExpr(ifExpr, state: &state)
+            return
+        }
+        if let switchExpr = expr.as(SwitchExprSyntax.self) {
+            UsageBranchScanner.scanSwitchExpr(switchExpr, state: &state)
+            return
+        }
+        if let closure = expr.as(ClosureExprSyntax.self) {
+            UsageBranchScanner.scanClosure(closure, state: &state)
+            return
+        }
+        if let infix = expr.as(InfixOperatorExprSyntax.self), infix.operator.is(AssignmentExprSyntax.self) {
+            scanWriteTarget(infix.leftOperand, state: &state)
+            scanRead(infix.rightOperand, state: &state)
+            return
+        }
+        scanChildren(Syntax(expr), state: &state)
+    }
+
+    private static func scanSequence(_ seq: SequenceExprSyntax, state: inout UsageScopeState) {
+        let elements = Array(seq.elements)
+        if let eqIndex = elements.firstIndex(where: { $0.is(AssignmentExprSyntax.self) }) {
+            for index in 0..<eqIndex {
+                scanWriteTarget(elements[index], state: &state)
+            }
+            for index in (eqIndex + 1)..<elements.count {
+                scanRead(elements[index], state: &state)
+            }
+            return
+        }
+        for element in elements {
+            scanRead(element, state: &state)
+        }
+    }
+
+    private static func scanMemberAccess(_ member: MemberAccessExprSyntax, state: inout UsageScopeState) {
+        guard let base = member.base else { return }
+        if isSelfReference(base) {
+            state.markSelfFieldRead(member.declName.baseName.text)
+            return
+        }
+        scanRead(base, state: &state)
+    }
+
+    private static func scanCall(_ call: FunctionCallExprSyntax, state: inout UsageScopeState) {
+        scanCallTarget(call.calledExpression, state: &state)
+        for arg in call.arguments {
+            scanRead(arg.expression, state: &state)
+        }
+        if let trailing = call.trailingClosure {
+            UsageBranchScanner.scanClosure(trailing, state: &state)
+        }
+        for extra in call.additionalTrailingClosures {
+            UsageBranchScanner.scanClosure(extra.closure, state: &state)
+        }
+    }
+
+    private static func scanCallTarget(_ target: ExprSyntax, state: inout UsageScopeState) {
+        let line = SyntaxHelpers.line(of: target, converter: state.converter)
+        if let ref = target.as(DeclReferenceExprSyntax.self) {
+            let name = ref.baseName.text
+            state.markCall(name: name, qualifiedName: name, line: line, isSelfCall: false, isUnqualified: true)
+            return
+        }
+        if let member = target.as(MemberAccessExprSyntax.self) {
+            let name = member.declName.baseName.text
+            if let base = member.base, isSelfReference(base) {
+                state.markCall(name: name, qualifiedName: "self.\(name)", line: line, isSelfCall: true, isUnqualified: false)
+            } else {
+                state.markCall(
+                    name: name,
+                    qualifiedName: member.trimmedDescription,
+                    line: line,
+                    isSelfCall: false,
+                    isUnqualified: false
+                )
+                if let base = member.base {
+                    scanRead(base, state: &state)
+                }
+            }
+            return
+        }
+        scanRead(target, state: &state)
+    }
+
+    private static func scanChildren(_ node: Syntax, state: inout UsageScopeState) {
+        for child in node.children(viewMode: .sourceAccurate) {
+            if let expr = child.as(ExprSyntax.self) {
+                scanRead(expr, state: &state)
+            } else {
+                scanChildren(child, state: &state)
+            }
+        }
+    }
+
+    private static func isSelfReference(_ expr: ExprSyntax) -> Bool {
+        expr.as(DeclReferenceExprSyntax.self)?.baseName.text == "self"
+    }
+}
+
+enum AccessorDetector {
+    static func detectWrappedField(
+        statements: CodeBlockItemListSyntax,
+        parameters: [ParameterFacts],
+        ownerType: String?,
+        isStatic: Bool
+    ) -> String? {
+        guard ownerType != nil, !isStatic, statements.count == 1, let only = statements.first else {
+            return nil
+        }
+        if parameters.isEmpty {
+            return detectGetterField(only)
+        }
+        if parameters.count == 1, !parameters[0].isWildcard {
+            return detectSetterField(only, paramName: parameters[0].name)
+        }
+        return nil
+    }
+
+    private static func detectGetterField(_ item: CodeBlockItemSyntax) -> String? {
+        let expr: ExprSyntax?
+        switch item.item {
+        case .stmt(let stmt):
+            expr = stmt.as(ReturnStmtSyntax.self)?.expression
+        case .expr(let bareExpr):
+            expr = bareExpr
+        case .decl:
+            expr = nil
+        }
+        guard let expr else { return nil }
+        return fieldName(from: expr)
+    }
+
+    private static func detectSetterField(_ item: CodeBlockItemSyntax, paramName: String) -> String? {
+        let expr: ExprSyntax?
+        switch item.item {
+        case .expr(let bareExpr):
+            expr = bareExpr
+        case .stmt(let stmt):
+            expr = stmt.as(ExpressionStmtSyntax.self)?.expression
+        case .decl:
+            expr = nil
+        }
+        guard let expr else { return nil }
+        return assignedField(from: expr, paramName: paramName)
+    }
+
+    private static func assignedField(from expr: ExprSyntax, paramName: String) -> String? {
+        guard let seq = expr.as(SequenceExprSyntax.self) else { return nil }
+        let elements = Array(seq.elements)
+        guard elements.count == 3,
+              elements[1].is(AssignmentExprSyntax.self),
+              elements[2].as(DeclReferenceExprSyntax.self)?.baseName.text == paramName else {
+            return nil
+        }
+        return fieldName(from: elements[0], allowUnqualifiedMatching: paramName)
+    }
+
+    private static func fieldName(from expr: ExprSyntax, allowUnqualifiedMatching: String? = nil) -> String? {
+        if let member = expr.as(MemberAccessExprSyntax.self),
+           member.base?.as(DeclReferenceExprSyntax.self)?.baseName.text == "self" {
+            return member.declName.baseName.text
+        }
+        if let ref = expr.as(DeclReferenceExprSyntax.self) {
+            let name = ref.baseName.text
+            if name != "self", name != allowUnqualifiedMatching {
+                return name
+            }
+        }
+        return nil
+    }
+}

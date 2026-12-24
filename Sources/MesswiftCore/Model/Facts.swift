@@ -1,0 +1,372 @@
+public struct TypeKey: Sendable, Hashable {
+    public let module: String
+    public let qualifiedName: String
+    public let privateFile: String?
+
+    public init(module: String, qualifiedName: String, privateFile: String? = nil) {
+        self.module = module
+        self.qualifiedName = qualifiedName
+        self.privateFile = privateFile
+    }
+}
+
+public struct FieldFacts: Sendable, Hashable {
+    public let name: String
+    public let line: Int
+    public let access: AccessLevel
+    public let isStatic: Bool
+    public let isMutable: Bool
+    public let isStored: Bool
+
+    public init(
+        name: String,
+        line: Int,
+        access: AccessLevel,
+        isStatic: Bool,
+        isMutable: Bool,
+        isStored: Bool
+    ) {
+        self.name = name
+        self.line = line
+        self.access = access
+        self.isStatic = isStatic
+        self.isMutable = isMutable
+        self.isStored = isStored
+    }
+}
+
+public struct ParameterFacts: Sendable, Hashable {
+    public let name: String
+    public let line: Int
+    public let isWildcard: Bool
+    public let isInOut: Bool
+
+    public init(name: String, line: Int, isWildcard: Bool, isInOut: Bool) {
+        self.name = name
+        self.line = line
+        self.isWildcard = isWildcard
+        self.isInOut = isInOut
+    }
+}
+
+public struct LocalBindingFacts: Sendable, Hashable {
+    public let name: String
+    public let line: Int
+    public let isLoopVariable: Bool
+    public let isRead: Bool
+
+    public init(name: String, line: Int, isLoopVariable: Bool, isRead: Bool) {
+        self.name = name
+        self.line = line
+        self.isLoopVariable = isLoopVariable
+        self.isRead = isRead
+    }
+}
+
+public struct CallFact: Sendable, Hashable {
+    public let name: String
+    public let qualifiedName: String
+    public let line: Int
+    public let isSelfCall: Bool
+
+    public init(name: String, qualifiedName: String, line: Int, isSelfCall: Bool) {
+        self.name = name
+        self.qualifiedName = qualifiedName
+        self.line = line
+        self.isSelfCall = isSelfCall
+    }
+}
+
+public struct LoopCountHit: Sendable, Hashable {
+    public let name: String
+    public let loopKind: String
+    public let line: Int
+
+    public init(name: String, loopKind: String, line: Int) {
+        self.name = name
+        self.loopKind = loopKind
+        self.line = line
+    }
+}
+
+public struct FunctionSignatureFacts: Sendable, Hashable {
+    public let access: AccessLevel
+    public let isStatic: Bool
+    public let isOverride: Bool
+    public let hasBody: Bool
+    public let returnCount: Int
+    public let parameters: [ParameterFacts]
+
+    public init(
+        access: AccessLevel,
+        isStatic: Bool,
+        isOverride: Bool,
+        hasBody: Bool,
+        returnCount: Int,
+        parameters: [ParameterFacts]
+    ) {
+        self.access = access
+        self.isStatic = isStatic
+        self.isOverride = isOverride
+        self.hasBody = hasBody
+        self.returnCount = returnCount
+        self.parameters = parameters
+    }
+}
+
+public struct FunctionUsageFacts: Sendable, Hashable {
+    public let unreadParameters: [ParameterFacts]
+    public let locals: [LocalBindingFacts]
+    public let calls: [CallFact]
+    public let selfFieldAccesses: Set<String>
+    public let selfMethodCalls: Set<String>
+    public let wrappedAccessorField: String?
+    public let emptyCatchLines: [Int]
+    public let loopCountHits: [LoopCountHit]
+
+    public static let empty = FunctionUsageFacts(
+        unreadParameters: [],
+        locals: [],
+        calls: [],
+        selfFieldAccesses: [],
+        selfMethodCalls: [],
+        wrappedAccessorField: nil,
+        emptyCatchLines: [],
+        loopCountHits: []
+    )
+
+    public init(
+        unreadParameters: [ParameterFacts] = [],
+        locals: [LocalBindingFacts] = [],
+        calls: [CallFact] = [],
+        selfFieldAccesses: Set<String> = [],
+        selfMethodCalls: Set<String> = [],
+        wrappedAccessorField: String? = nil,
+        emptyCatchLines: [Int] = [],
+        loopCountHits: [LoopCountHit] = []
+    ) {
+        self.unreadParameters = unreadParameters
+        self.locals = locals
+        self.calls = calls
+        self.selfFieldAccesses = selfFieldAccesses
+        self.selfMethodCalls = selfMethodCalls
+        self.wrappedAccessorField = wrappedAccessorField
+        self.emptyCatchLines = emptyCatchLines
+        self.loopCountHits = loopCountHits
+    }
+}
+
+public struct FunctionFacts: Sendable, Hashable {
+    public let name: String
+    public let ownerType: String?
+    public let ownerKey: TypeKey?
+    public let kind: CallableKind
+    public let span: SourceSpan
+    public let signature: FunctionSignatureFacts
+    public let controlFlow: ControlNode
+    public let usage: FunctionUsageFacts
+
+    public init(
+        name: String,
+        ownerType: String?,
+        ownerKey: TypeKey?,
+        kind: CallableKind,
+        span: SourceSpan,
+        signature: FunctionSignatureFacts,
+        controlFlow: ControlNode,
+        usage: FunctionUsageFacts
+    ) {
+        self.name = name
+        self.ownerType = ownerType
+        self.ownerKey = ownerKey
+        self.kind = kind
+        self.span = span
+        self.signature = signature
+        self.controlFlow = controlFlow
+        self.usage = usage
+    }
+}
+
+public struct TypeMembers: Sendable, Hashable {
+    public let fields: [FieldFacts]
+    public let methods: [FunctionFacts]
+    public let coupledTypes: Set<String>
+    public let inheritedTypes: Set<String>
+    public let conformsToSynthesizedProtocol: Bool
+    public let readMemberNames: Set<String>
+    public let calledMemberNames: Set<String>
+
+    public init(
+        fields: [FieldFacts] = [],
+        methods: [FunctionFacts] = [],
+        coupledTypes: Set<String> = [],
+        inheritedTypes: Set<String> = [],
+        conformsToSynthesizedProtocol: Bool = false,
+        readMemberNames: Set<String> = [],
+        calledMemberNames: Set<String> = []
+    ) {
+        self.fields = fields
+        self.methods = methods
+        self.coupledTypes = coupledTypes
+        self.inheritedTypes = inheritedTypes
+        self.conformsToSynthesizedProtocol = conformsToSynthesizedProtocol
+        self.readMemberNames = readMemberNames
+        self.calledMemberNames = calledMemberNames
+    }
+}
+
+public struct TypeFragment: Sendable, Hashable {
+    public let key: TypeKey
+    public let name: String
+    public let kind: TypeKind
+    public let isExtension: Bool
+    public let access: AccessLevel
+    public let span: SourceSpan
+    public let fields: [FieldFacts]
+    public let methods: [FunctionFacts]
+    public let coupledTypes: Set<String>
+    public let inheritedTypes: Set<String>
+    public let conformsToSynthesizedProtocol: Bool
+    public let readMemberNames: Set<String>
+    public let calledMemberNames: Set<String>
+
+    public init(
+        key: TypeKey,
+        name: String,
+        kind: TypeKind,
+        isExtension: Bool,
+        access: AccessLevel,
+        span: SourceSpan,
+        members: TypeMembers = TypeMembers()
+    ) {
+        self.key = key
+        self.name = name
+        self.kind = kind
+        self.isExtension = isExtension
+        self.access = access
+        self.span = span
+        self.fields = members.fields
+        self.methods = members.methods
+        self.coupledTypes = members.coupledTypes
+        self.inheritedTypes = members.inheritedTypes
+        self.conformsToSynthesizedProtocol = members.conformsToSynthesizedProtocol
+        self.readMemberNames = members.readMemberNames
+        self.calledMemberNames = members.calledMemberNames
+    }
+}
+
+public struct TypeFacts: Sendable, Hashable {
+    public let key: TypeKey
+    public let name: String
+    public let kind: TypeKind
+    public let access: AccessLevel
+    public let primarySpan: SourceSpan
+    public let allSpans: [SourceSpan]
+    public let fields: [FieldFacts]
+    public let methods: [FunctionFacts]
+    public let coupledTypes: Set<String>
+    public let inheritedTypes: Set<String>
+    public let conformsToSynthesizedProtocol: Bool
+    public let readMemberNames: Set<String>
+    public let calledMemberNames: Set<String>
+
+    public init(
+        key: TypeKey,
+        name: String,
+        kind: TypeKind,
+        access: AccessLevel,
+        primarySpan: SourceSpan,
+        allSpans: [SourceSpan],
+        members: TypeMembers = TypeMembers()
+    ) {
+        self.key = key
+        self.name = name
+        self.kind = kind
+        self.access = access
+        self.primarySpan = primarySpan
+        self.allSpans = allSpans
+        self.fields = members.fields
+        self.methods = members.methods
+        self.coupledTypes = members.coupledTypes
+        self.inheritedTypes = members.inheritedTypes
+        self.conformsToSynthesizedProtocol = members.conformsToSynthesizedProtocol
+        self.readMemberNames = members.readMemberNames
+        self.calledMemberNames = members.calledMemberNames
+    }
+}
+
+public struct GlobalVarFacts: Sendable, Hashable {
+    public let name: String
+    public let ownerType: String?
+    public let line: Int
+    public let isStatic: Bool
+
+    public init(name: String, ownerType: String?, line: Int, isStatic: Bool) {
+        self.name = name
+        self.ownerType = ownerType
+        self.line = line
+        self.isStatic = isStatic
+    }
+}
+
+public struct FileFacts: Sendable, Hashable {
+    public let path: String
+    public let module: String
+    public let typeFragments: [TypeFragment]
+    public let freeFunctions: [FunctionFacts]
+    public let globals: [GlobalVarFacts]
+    public let mutatedIdentifiers: Set<String>
+    public let mutatedQualifiedMembers: Set<String>
+    public let referencedMemberNames: Set<String>
+    public let typeQualifiedCalls: Set<String>
+
+    public init(
+        path: String,
+        module: String,
+        typeFragments: [TypeFragment] = [],
+        freeFunctions: [FunctionFacts] = [],
+        globals: [GlobalVarFacts] = [],
+        mutatedIdentifiers: Set<String> = [],
+        mutatedQualifiedMembers: Set<String> = [],
+        referencedMemberNames: Set<String> = [],
+        typeQualifiedCalls: Set<String> = []
+    ) {
+        self.path = path
+        self.module = module
+        self.typeFragments = typeFragments
+        self.freeFunctions = freeFunctions
+        self.globals = globals
+        self.mutatedIdentifiers = mutatedIdentifiers
+        self.mutatedQualifiedMembers = mutatedQualifiedMembers
+        self.referencedMemberNames = referencedMemberNames
+        self.typeQualifiedCalls = typeQualifiedCalls
+    }
+}
+
+public struct ProjectFacts: Sendable {
+    public let files: [FileFacts]
+    public let types: [TypeFacts]
+    public let allFunctions: [FunctionFacts]
+    public let mutatedGlobalsByModule: [String: Set<String>]
+    public let mutatedStaticMembersByModule: [String: Set<String>]
+    public let protocolMethodNamesByModule: [String: Set<String>]
+    public let referencedMembersByFile: [String: Set<String>]
+
+    public init(
+        files: [FileFacts],
+        types: [TypeFacts],
+        allFunctions: [FunctionFacts],
+        mutatedGlobalsByModule: [String: Set<String>],
+        mutatedStaticMembersByModule: [String: Set<String>],
+        protocolMethodNamesByModule: [String: Set<String>],
+        referencedMembersByFile: [String: Set<String>]
+    ) {
+        self.files = files
+        self.types = types
+        self.allFunctions = allFunctions
+        self.mutatedGlobalsByModule = mutatedGlobalsByModule
+        self.mutatedStaticMembersByModule = mutatedStaticMembersByModule
+        self.protocolMethodNamesByModule = protocolMethodNamesByModule
+        self.referencedMembersByFile = referencedMembersByFile
+    }
+}

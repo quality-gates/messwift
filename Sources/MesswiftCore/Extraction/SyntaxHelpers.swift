@@ -1,0 +1,156 @@
+import SwiftSyntax
+
+struct ExtractionContext {
+    let path: String
+    let module: String
+    let converter: SourceLocationConverter
+    let effectiveLOC: EffectiveLOC
+}
+
+enum SyntaxHelpers {
+    static func accessLevel(
+        from modifiers: DeclModifierListSyntax,
+        defaultAccess: AccessLevel = .internal
+    ) -> AccessLevel {
+        for modifier in modifiers where modifier.detail == nil {
+            if let level = accessFromToken(modifier.name.tokenKind) {
+                return level
+            }
+        }
+        return defaultAccess
+    }
+
+    static func isStatic(_ modifiers: DeclModifierListSyntax) -> Bool {
+        modifiers.contains { modifier in
+            modifier.name.tokenKind == .keyword(.static)
+                || modifier.name.tokenKind == .keyword(.class)
+        }
+    }
+
+    static func isOverride(_ modifiers: DeclModifierListSyntax) -> Bool {
+        modifiers.contains { $0.name.tokenKind == .keyword(.override) }
+    }
+
+    static func span(for node: some SyntaxProtocol, context: ExtractionContext) -> SourceSpan {
+        let lowerBound = node.positionAfterSkippingLeadingTrivia
+        let upperBound = node.endPositionBeforeTrailingTrivia
+        let beginLine = max(1, context.converter.location(for: lowerBound).line)
+        let endLoc = context.converter.location(for: upperBound)
+        let rawEnd = (endLoc.column == 1 && endLoc.line > beginLine)
+            ? endLoc.line - 1
+            : endLoc.line
+        let endLine = max(beginLine, rawEnd)
+        let effective = context.effectiveLOC.count(from: beginLine, to: endLine)
+        return SourceSpan(
+            file: context.path,
+            beginLine: beginLine,
+            endLine: endLine,
+            effectiveLines: effective
+        )
+    }
+
+    static func line(of node: some SyntaxProtocol, converter: SourceLocationConverter) -> Int {
+        max(1, converter.location(for: node.positionAfterSkippingLeadingTrivia).line)
+    }
+
+    static func returnCount(from returnClause: ReturnClauseSyntax?) -> Int {
+        guard let type = returnClause?.type else { return 0 }
+        if let ident = type.as(IdentifierTypeSyntax.self), ident.name.text == "Void" {
+            return 0
+        }
+        if let tuple = type.as(TupleTypeSyntax.self) {
+            return tuple.elements.count
+        }
+        return 1
+    }
+
+    static func parameters(
+        from clause: FunctionParameterClauseSyntax,
+        converter: SourceLocationConverter
+    ) -> [ParameterFacts] {
+        clause.parameters.map { param in
+            let token = param.secondName ?? param.firstName
+            let name = token.text
+            return ParameterFacts(
+                name: name,
+                line: line(of: token, converter: converter),
+                isWildcard: name == "_",
+                isInOut: isInOut(param.type)
+            )
+        }
+    }
+
+    static func isInOut(_ type: TypeSyntax) -> Bool {
+        guard let attributed = type.as(AttributedTypeSyntax.self) else { return false }
+        return attributed.specifiers.contains { element in
+            if case .simpleTypeSpecifier(let simple) = element {
+                return simple.specifier.tokenKind == .keyword(.inout)
+            }
+            return false
+        }
+    }
+
+    private static func accessFromToken(_ kind: TokenKind) -> AccessLevel? {
+        switch kind {
+        case .keyword(.open): .open
+        case .keyword(.public): .public
+        case .keyword(.package): .package
+        case .keyword(.internal): .internal
+        case .keyword(.fileprivate): .fileprivate
+        case .keyword(.private): .private
+        default: nil
+        }
+    }
+}
+
+enum PatternNameExtractor {
+    static func names(
+        from pattern: PatternSyntax,
+        converter: SourceLocationConverter
+    ) -> [(String, Int)] {
+        var result: [(String, Int)] = []
+        collect(pattern, converter: converter, into: &result)
+        return result
+    }
+
+    private static func collect(
+        _ pattern: PatternSyntax,
+        converter: SourceLocationConverter,
+        into result: inout [(String, Int)]
+    ) {
+        if let ident = pattern.as(IdentifierPatternSyntax.self) {
+            let name = ident.identifier.text
+            if name != "_" {
+                result.append((name, SyntaxHelpers.line(of: ident.identifier, converter: converter)))
+            }
+            return
+        }
+        if let tuple = pattern.as(TuplePatternSyntax.self) {
+            for element in tuple.elements {
+                collect(element.pattern, converter: converter, into: &result)
+            }
+            return
+        }
+        if let valueBinding = pattern.as(ValueBindingPatternSyntax.self) {
+            collect(valueBinding.pattern, converter: converter, into: &result)
+            return
+        }
+        if let exprPattern = pattern.as(ExpressionPatternSyntax.self) {
+            collectFromExpr(Syntax(exprPattern.expression), converter: converter, into: &result)
+        }
+    }
+
+    private static func collectFromExpr(
+        _ node: Syntax,
+        converter: SourceLocationConverter,
+        into result: inout [(String, Int)]
+    ) {
+        if let patternExpr = node.as(PatternExprSyntax.self) {
+            collect(patternExpr.pattern, converter: converter, into: &result)
+            return
+        }
+        for child in node.children(viewMode: .sourceAccurate) {
+            collectFromExpr(child, converter: converter, into: &result)
+        }
+    }
+}
