@@ -76,7 +76,11 @@ struct UsageScopeState {
     }
 
     mutating func declareLocal(name: String, line: Int, isLoopVariable: Bool) {
-        guard name != "_" else { return }
+        _ = declareLocalReturningIndex(name: name, line: line, isLoopVariable: isLoopVariable)
+    }
+
+    mutating func declareLocalReturningIndex(name: String, line: Int, isLoopVariable: Bool) -> Int? {
+        guard name != "_" else { return nil }
         let index = bindings.count
         bindings.append(
             UsageBinding(
@@ -88,6 +92,11 @@ struct UsageScopeState {
                 isRead: false
             )
         )
+        scopes[scopes.count - 1][name] = .binding(index)
+        return index
+    }
+
+    mutating func bindExisting(name: String, index: Int) {
         scopes[scopes.count - 1][name] = .binding(index)
     }
 
@@ -343,12 +352,14 @@ enum UsageScanner {
 enum UsageControlScanner {
     static func scanControlStmt(_ stmt: StmtSyntax, state: inout UsageScopeState) {
         if let guardStmt = stmt.as(GuardStmtSyntax.self) {
-            let bound = scanConditions(guardStmt.conditions, bindImmediately: false, state: &state)
+            state.pushScope()
+            let bound = scanConditionsCollectingIndices(guardStmt.conditions, state: &state)
+            state.popScope()
             state.pushScope()
             UsageScanner.scanStatements(guardStmt.body.statements, state: &state)
             state.popScope()
-            for (name, line) in bound {
-                state.declareLocal(name: name, line: line, isLoopVariable: false)
+            for (name, index) in bound {
+                state.bindExisting(name: name, index: index)
             }
             return
         }
@@ -378,6 +389,21 @@ enum UsageControlScanner {
             }
         }
         return deferred
+    }
+
+    private static func scanConditionsCollectingIndices(
+        _ conditions: ConditionElementListSyntax,
+        state: inout UsageScopeState
+    ) -> [(String, Int)] {
+        var collected: [(String, Int)] = []
+        for element in conditions {
+            for (name, line) in scanConditionElement(element, state: &state) {
+                if let index = state.declareLocalReturningIndex(name: name, line: line, isLoopVariable: false) {
+                    collected.append((name, index))
+                }
+            }
+        }
+        return collected
     }
 
     private static func scanConditionElement(

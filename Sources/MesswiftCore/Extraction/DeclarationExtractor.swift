@@ -385,8 +385,9 @@ enum TypeFragmentBuilder {
                     )
                 }
             }
-            scanPropertyAccessors(
-                binding.accessorBlock,
+            scanPropertyBody(
+                initializer: binding.initializer?.value,
+                accessorBlock: binding.accessorBlock,
                 ownerType: ownerKey.qualifiedName,
                 isStatic: isStatic,
                 converter: context.converter,
@@ -395,20 +396,24 @@ enum TypeFragmentBuilder {
         }
     }
 
-    private static func scanPropertyAccessors(
-        _ accessorBlock: AccessorBlockSyntax?,
+    private static func scanPropertyBody(
+        initializer: ExprSyntax?,
+        accessorBlock: AccessorBlockSyntax?,
         ownerType: String,
         isStatic: Bool,
         converter: SourceLocationConverter,
         members: inout TypeMemberAccumulator
     ) {
-        guard let accessorBlock else { return }
+        guard initializer != nil || accessorBlock != nil else { return }
         var state = UsageScopeState(
             ownerType: ownerType,
             isStatic: isStatic,
             parameters: [],
             converter: converter
         )
+        if let initializer {
+            UsageExprScanner.scanRead(initializer, state: &state)
+        }
         UsageScanner.scanAccessorBlock(accessorBlock, state: &state)
         members.readMemberNames.formUnion(state.readMemberNames)
         members.calledMemberNames.formUnion(state.calledMemberNames)
