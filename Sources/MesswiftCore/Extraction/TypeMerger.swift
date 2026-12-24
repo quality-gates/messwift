@@ -2,7 +2,12 @@ public enum TypeMerger {
     public static func merge(files: [FileFacts]) -> ProjectFacts {
         let allFragments = files.flatMap(\.typeFragments)
         let resolvedKeys = resolveKeys(for: allFragments)
-        let types = buildMergedTypes(fragments: allFragments, resolvedKeys: resolvedKeys)
+        let aliasTables = CallableAliasResolver.buildTablesByModule(files: files)
+        let types = buildMergedTypes(
+            fragments: allFragments,
+            resolvedKeys: resolvedKeys,
+            aliasTables: aliasTables
+        )
         let allFunctions = collectAllFunctions(files: files, types: types)
         let aggregates = buildAggregates(files: files, types: types)
 
@@ -83,7 +88,8 @@ public enum TypeMerger {
 
     private static func buildMergedTypes(
         fragments: [TypeFragment],
-        resolvedKeys: [TypeKey]
+        resolvedKeys: [TypeKey],
+        aliasTables: [String: ModuleAliasTable]
     ) -> [TypeFacts] {
         var order: [TypeKey] = []
         var grouped: [TypeKey: [TypeFragment]] = [:]
@@ -100,7 +106,8 @@ public enum TypeMerger {
             return mergeGroup(
                 key: key,
                 fragments: group,
-                inheritedGenerics: enclosingGenericParams(for: key, fragments: group, in: grouped)
+                inheritedGenerics: enclosingGenericParams(for: key, fragments: group, in: grouped),
+                aliasTable: aliasTables[key.module] ?? .empty
             )
         }
     }
@@ -110,17 +117,15 @@ public enum TypeMerger {
         fragments: [TypeFragment],
         in grouped: [TypeKey: [TypeFragment]]
     ) -> Set<String> {
-        var candidateFiles = Set(fragments.map(\.span.file))
-        if let privateFile = key.privateFile {
-            candidateFiles.insert(privateFile)
-        }
+        let ownerFile = key.privateFile ?? fragments.first(where: { !$0.isExtension })?.span.file
         var result: Set<String> = []
         var prefix = enclosingPrefix(of: key.qualifiedName)
         while !prefix.isEmpty {
             let publicKey = TypeKey(module: key.module, qualifiedName: prefix, privateFile: nil)
-            appendGenerics(from: grouped[publicKey], into: &result)
-            for file in candidateFiles {
-                let privateKey = TypeKey(module: key.module, qualifiedName: prefix, privateFile: file)
+            if let publicFragments = grouped[publicKey] {
+                appendGenerics(from: publicFragments, into: &result)
+            } else if let ownerFile {
+                let privateKey = TypeKey(module: key.module, qualifiedName: prefix, privateFile: ownerFile)
                 appendGenerics(from: grouped[privateKey], into: &result)
             }
             prefix = enclosingPrefix(of: prefix)
@@ -141,7 +146,8 @@ public enum TypeMerger {
     private static func mergeGroup(
         key: TypeKey,
         fragments: [TypeFragment],
-        inheritedGenerics: Set<String>
+        inheritedGenerics: Set<String>,
+        aliasTable: ModuleAliasTable
     ) -> TypeFacts {
         let primary = fragments.first(where: { !$0.isExtension }) ?? fragments[0]
         let shortName = key.qualifiedName.split(separator: ".").last.map(String.init) ?? key.qualifiedName
@@ -170,6 +176,12 @@ public enum TypeMerger {
             synthesized = synthesized || fragment.conformsToSynthesizedProtocol
         }
 
+        let resolvedFields = CallableAliasResolver.upgradeCallableFields(
+            fields,
+            ownerKey: key,
+            table: aliasTable
+        )
+
         coupledTypes.remove(key.qualifiedName)
         coupledTypes.remove(shortName)
         if !genericParameterNames.isEmpty {
@@ -187,7 +199,7 @@ public enum TypeMerger {
             primarySpan: primary.span,
             allSpans: fragments.map(\.span),
             members: TypeMembers(
-                fields: fields,
+                fields: resolvedFields,
                 methods: methods,
                 propertyAccessors: propertyAccessors,
                 subscriptAccessLevels: subscriptAccessLevels,
@@ -324,6 +336,142 @@ public enum TypeMerger {
         if name.hasPrefix(modulePrefix) {
             let stripped = ProtocolKey(module: module, name: String(name.dropFirst(modulePrefix.count)))
             if directMethods[stripped] != nil {
+                return stripped
+            }
+        }
+        return nil
+    }
+
+    private static func enclosingPrefix(of qualifiedName: String) -> String {
+        guard let dot = qualifiedName.lastIndex(of: ".") else {
+            return ""
+        }
+        return String(qualifiedName[..<dot])
+    }
+}
+
+private struct ModuleAliasTable {
+    let targets: [String: String]
+    let callable: Set<String>
+
+    static let empty = ModuleAliasTable(targets: [:], callable: [])
+}
+
+private enum CallableAliasResolver {
+    static func buildTablesByModule(files: [FileFacts]) -> [String: ModuleAliasTable] {
+        var targetsByModule: [String: [String: String]] = [:]
+        for file in files {
+            for (alias, target) in file.typeAliasTargets {
+                if targetsByModule[file.module]?[alias] != DeclarationExtractor.functionTypeSentinel {
+                    targetsByModule[file.module, default: [:]][alias] = target
+                }
+            }
+        }
+        var tables: [String: ModuleAliasTable] = [:]
+        for (module, targets) in targetsByModule {
+            let callable = Set(
+                targets.keys.filter { resolvesToFunction($0, in: targets, module: module) }
+            )
+            tables[module] = ModuleAliasTable(targets: targets, callable: callable)
+        }
+        return tables
+    }
+
+    static func upgradeCallableFields(
+        _ fields: [FieldFacts],
+        ownerKey: TypeKey,
+        table: ModuleAliasTable
+    ) -> [FieldFacts] {
+        guard !table.callable.isEmpty else { return fields }
+        return fields.map { field in
+            guard !field.isCallable,
+                  let typeName = field.typeName,
+                  isCallableType(
+                      typeName,
+                      inOwner: ownerKey.qualifiedName,
+                      module: ownerKey.module,
+                      table: table
+                  ) else {
+                return field
+            }
+            return FieldFacts(
+                name: field.name,
+                line: field.line,
+                access: field.access,
+                isStatic: field.isStatic,
+                isMutable: field.isMutable,
+                isStored: field.isStored,
+                file: field.file,
+                isCallable: true,
+                typeName: field.typeName
+            )
+        }
+    }
+
+    private static func isCallableType(
+        _ typeName: String,
+        inOwner ownerQualifiedName: String,
+        module: String,
+        table: ModuleAliasTable
+    ) -> Bool {
+        guard let resolved = resolveScopedName(
+            typeName,
+            fromScope: ownerQualifiedName,
+            module: module,
+            contains: { table.targets[$0] != nil }
+        ) else {
+            return false
+        }
+        return table.callable.contains(resolved)
+    }
+
+    private static func resolvesToFunction(
+        _ start: String,
+        in aliases: [String: String],
+        module: String
+    ) -> Bool {
+        var visited: Set<String> = []
+        var current = start
+        while visited.insert(current).inserted {
+            guard let target = aliases[current] else { return false }
+            if target == DeclarationExtractor.functionTypeSentinel {
+                return true
+            }
+            let scope = enclosingPrefix(of: current)
+            guard let next = resolveScopedName(
+                target,
+                fromScope: scope,
+                module: module,
+                contains: { aliases[$0] != nil }
+            ) else {
+                return false
+            }
+            current = next
+        }
+        return false
+    }
+
+    private static func resolveScopedName(
+        _ name: String,
+        fromScope scope: String,
+        module: String,
+        contains: (String) -> Bool
+    ) -> String? {
+        var prefix = scope
+        while !prefix.isEmpty {
+            let candidate = "\(prefix).\(name)"
+            if contains(candidate) {
+                return candidate
+            }
+            prefix = enclosingPrefix(of: prefix)
+        }
+        if contains(name) {
+            return name
+        }
+        let modulePrefix = "\(module)."
+        if name.hasPrefix(modulePrefix) {
+            let stripped = String(name.dropFirst(modulePrefix.count))
+            if contains(stripped) {
                 return stripped
             }
         }

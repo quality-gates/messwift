@@ -786,3 +786,64 @@ private func writeXML(_ xml: String, to url: URL) throws {
     #expect(loaded.rules.map(\.descriptor.name) == ["CyclomaticComplexity"])
     #expect(elapsed < .seconds(2))
 }
+
+@Test func diamondImportingSingleRuleWithDistinctRealUnimportedSiblingExcludesExpandsLinearly() throws {
+    let dir = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let leaf = dir.appendingPathComponent("s0.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Single Rule Leaf">
+            <rule ref="codesize/CyclomaticComplexity"/>
+        </ruleset>
+        """,
+        to: leaf
+    )
+
+    let realSiblings = [
+        "NPathComplexity",
+        "ExcessiveMethodLength",
+        "TooManyFields",
+        "TooManyMethods",
+        "CognitiveComplexity",
+        "NestingDepth",
+        "ExcessiveClassLength",
+        "ExcessiveParameterList",
+        "ExcessivePublicCount",
+        "TooManyPublicMethods",
+        "ExcessiveClassComplexity",
+        "ExcessiveReturnCount",
+    ]
+
+    for level in 1...10 {
+        let prev = "s\(level - 1).xml"
+        let current = dir.appendingPathComponent("s\(level).xml")
+        let leftExclude = realSiblings[level - 1]
+        let rightExclude = realSiblings[10 + (level % 2)]
+        try writeXML(
+            """
+            <?xml version="1.0"?>
+            <ruleset name="Real Sibling Diamond \(level)">
+                <rule ref="\(prev)">
+                    <exclude name="\(leftExclude)"/>
+                </rule>
+                <rule ref="\(prev)">
+                    <exclude name="\(rightExclude)"/>
+                </rule>
+            </ruleset>
+            """,
+            to: current
+        )
+    }
+
+    let top = dir.appendingPathComponent("s10.xml")
+    let clock = ContinuousClock()
+    var loaded = LoadedRuleSet(rules: [])
+    let elapsed = try clock.measure {
+        loaded = try RulesetLoader.load(spec: top.path)
+    }
+    #expect(loaded.rules.map(\.descriptor.name) == ["CyclomaticComplexity"])
+    #expect(elapsed < .seconds(1))
+}

@@ -834,3 +834,83 @@ private func analyzeUnusedMulti(
     let violations = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateField")
     #expect(violations.isEmpty)
 }
+
+@Test func invokedTypealiasClosurePropertySharingOverloadedMethodNameIsUsed() throws {
+    let source = """
+    typealias Handler = () -> Void
+    typealias ChainedHandler = Handler?
+
+    struct S {
+        private let work: Handler
+        private let chained: ChainedHandler
+
+        init(work: @escaping Handler, chained: ChainedHandler) {
+            self.work = work
+            self.chained = chained
+        }
+
+        func work(_ x: Int) -> Int { x }
+        func chained(_ x: Int) -> Int { x }
+
+        func run() -> Int {
+            work()
+            chained?()
+            return work(1) + chained(2)
+        }
+    }
+
+    struct NestedAliasOwner {
+        typealias Action = () -> Void
+        private let perform: Action
+
+        init(perform: @escaping Action) {
+            self.perform = perform
+        }
+
+        func perform(_ x: Int) -> Int { x }
+
+        func go() -> Int {
+            perform()
+            return perform(1)
+        }
+    }
+
+    struct ShadowedNonCallableAlias {
+        typealias Handler = Int
+        private let dead: Handler = 0
+
+        func dead(_ x: Int) -> Int { x }
+
+        func go() -> Int {
+            dead(1)
+        }
+    }
+    """
+
+    let violations = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateField")
+    #expect(violations.count == 1)
+    #expect(violations[0].typeName == "ShadowedNonCallableAlias")
+    #expect(violations[0].description == "Avoid unused private fields such as 'dead'.")
+}
+
+@Test func fileprivateNonCallableFieldIsNotMaskedByUnrelatedSameFileMethodCall() throws {
+    let source = """
+    struct A {
+        fileprivate let foo = 0
+    }
+
+    struct B {
+        func foo() {}
+
+        func go() {
+            self.foo()
+        }
+    }
+    """
+
+    let violations = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateField")
+    #expect(violations.count == 1)
+    #expect(violations[0].typeName == "A")
+    #expect(violations[0].beginLine == 2)
+    #expect(violations[0].description == "Avoid unused private fields such as 'foo'.")
+}

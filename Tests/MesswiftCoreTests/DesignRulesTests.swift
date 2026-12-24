@@ -693,3 +693,58 @@ private func analyzeDesignMulti(
     )
     #expect(atTwo.isEmpty)
 }
+
+@Test func crossFilePrivateOuterGenericDoesNotBleedIntoPublicOuterInner() throws {
+    let fileA = """
+    private struct Outer<Payload> {}
+    """
+    let fileB = """
+    struct Outer<T> {
+        struct Inner {}
+    }
+
+    extension Outer.Inner where T == Payload {
+        func extract(_ value: T) -> Payload { value }
+    }
+    """
+
+    let sources = [
+        (path: "Sources/Demo/A.swift", source: fileA),
+        (path: "Sources/Demo/B.swift", source: fileB),
+    ]
+
+    let atOne = try analyzeDesignMulti(
+        sources,
+        ruleName: "CouplingBetweenObjects",
+        overrides: ["maximum": "1"]
+    )
+    #expect(atOne.count == 1)
+    #expect(atOne[0].typeName == "Outer.Inner")
+    #expect(atOne[0].description.contains("value of 1."))
+
+    let atTwo = try analyzeDesignMulti(
+        sources,
+        ruleName: "CouplingBetweenObjects",
+        overrides: ["maximum": "2"]
+    )
+    #expect(atTwo.isEmpty)
+
+    let fileAWithInnerExtension = """
+    private struct Outer<Payload> {}
+
+    extension Outer.Inner {
+        func helper() {}
+    }
+    """
+    let withCrossFileExt = try analyzeDesignMulti(
+        [
+            (path: "Sources/Demo/A.swift", source: fileAWithInnerExtension),
+            (path: "Sources/Demo/B.swift", source: fileB),
+        ],
+        ruleName: "CouplingBetweenObjects",
+        overrides: ["maximum": "1"]
+    )
+    #expect(withCrossFileExt.count == 1)
+    #expect(withCrossFileExt[0].typeName == "Outer.Inner")
+    #expect(withCrossFileExt[0].description.contains("value of 1."))
+}

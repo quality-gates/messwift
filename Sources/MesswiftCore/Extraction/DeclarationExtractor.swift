@@ -4,6 +4,7 @@ struct DeclarationAccumulator {
     var typeFragments: [TypeFragment] = []
     var freeFunctions: [FunctionFacts] = []
     var globals: [GlobalVarFacts] = []
+    var typeAliasTargets: [String: String] = [:]
 }
 
 struct TypeSignatureClauses {
@@ -174,6 +175,8 @@ enum TypeHeaderFactory {
 }
 
 enum DeclarationExtractor {
+    static let functionTypeSentinel = "<function>"
+
     static func extract(tree: SourceFileSyntax, context: ExtractionContext) -> FileFacts {
         var accumulator = DeclarationAccumulator()
         extractStatements(tree.statements, context: context, accumulator: &accumulator)
@@ -190,12 +193,13 @@ enum DeclarationExtractor {
                 referencedMemberNames: refs.referencedMemberNames,
                 referencedPropertyNames: refs.referencedPropertyNames,
                 typeQualifiedCalls: refs.typeQualifiedCalls
-            )
+            ),
+            typeAliasTargets: accumulator.typeAliasTargets
         )
     }
 
     static func isCallableBinding(_ binding: PatternBindingSyntax) -> Bool {
-        if let type = binding.typeAnnotation?.type, isFunctionType(type) {
+        if let type = binding.typeAnnotation?.type, unwrappedType(type).is(FunctionTypeSyntax.self) {
             return true
         }
         if let initializer = binding.initializer?.value, initializer.is(ClosureExprSyntax.self) {
@@ -204,25 +208,54 @@ enum DeclarationExtractor {
         return false
     }
 
-    private static func isFunctionType(_ type: TypeSyntax) -> Bool {
-        if type.is(FunctionTypeSyntax.self) {
-            return true
+    static func namedType(from type: TypeSyntax) -> String? {
+        let base = unwrappedType(type)
+        if let ident = base.as(IdentifierTypeSyntax.self) {
+            return ident.name.text
         }
+        if let member = base.as(MemberTypeSyntax.self) {
+            guard let prefix = namedType(from: member.baseType) else {
+                return member.name.text
+            }
+            return "\(prefix).\(member.name.text)"
+        }
+        return nil
+    }
+
+    static func typeAliasTarget(from type: TypeSyntax) -> String? {
+        let base = unwrappedType(type)
+        if base.is(FunctionTypeSyntax.self) {
+            return functionTypeSentinel
+        }
+        return namedType(from: base)
+    }
+
+    static func recordTypeAlias(
+        _ alias: TypeAliasDeclSyntax,
+        ownerPrefix: String?,
+        accumulator: inout DeclarationAccumulator
+    ) {
+        guard let target = typeAliasTarget(from: alias.initializer.value) else { return }
+        let key = ownerPrefix.map { "\($0).\(alias.name.text)" } ?? alias.name.text
+        accumulator.typeAliasTargets[key] = target
+    }
+
+    private static func unwrappedType(_ type: TypeSyntax) -> TypeSyntax {
         if let optional = type.as(OptionalTypeSyntax.self) {
-            return isFunctionType(optional.wrappedType)
+            return unwrappedType(optional.wrappedType)
         }
         if let implicit = type.as(ImplicitlyUnwrappedOptionalTypeSyntax.self) {
-            return isFunctionType(implicit.wrappedType)
+            return unwrappedType(implicit.wrappedType)
         }
         if let attributed = type.as(AttributedTypeSyntax.self) {
-            return isFunctionType(attributed.baseType)
+            return unwrappedType(attributed.baseType)
         }
         if let tuple = type.as(TupleTypeSyntax.self),
            tuple.elements.count == 1,
            let only = tuple.elements.first {
-            return isFunctionType(only.type)
+            return unwrappedType(only.type)
         }
-        return false
+        return type
     }
 
     static func isStoredBinding(_ binding: PatternBindingSyntax) -> Bool {
@@ -272,18 +305,30 @@ enum DeclarationExtractor {
             collectTopLevelGlobals(variable, context: context, accumulator: &accumulator)
             return
         }
+        if let alias = decl.as(TypeAliasDeclSyntax.self) {
+            recordTypeAlias(alias, ownerPrefix: nil, accumulator: &accumulator)
+            return
+        }
         if let ifConfig = decl.as(IfConfigDeclSyntax.self) {
-            for clause in ifConfig.clauses {
-                switch clause.elements {
-                case .statements(let stmts):
-                    extractStatements(stmts, context: context, accumulator: &accumulator)
-                case .decls(let decls):
-                    for item in decls {
-                        extractTopLevelDecl(item.decl, context: context, accumulator: &accumulator)
-                    }
-                default:
-                    break
+            extractTopLevelIfConfig(ifConfig, context: context, accumulator: &accumulator)
+        }
+    }
+
+    private static func extractTopLevelIfConfig(
+        _ ifConfig: IfConfigDeclSyntax,
+        context: ExtractionContext,
+        accumulator: inout DeclarationAccumulator
+    ) {
+        for clause in ifConfig.clauses {
+            switch clause.elements {
+            case .statements(let stmts):
+                extractStatements(stmts, context: context, accumulator: &accumulator)
+            case .decls(let decls):
+                for item in decls {
+                    extractTopLevelDecl(item.decl, context: context, accumulator: &accumulator)
                 }
+            default:
+                break
             }
         }
     }
@@ -455,6 +500,14 @@ enum TypeFragmentBuilder {
             )
             return
         }
+        if let alias = decl.as(TypeAliasDeclSyntax.self) {
+            DeclarationExtractor.recordTypeAlias(
+                alias,
+                ownerPrefix: scope.ownerKey.qualifiedName,
+                accumulator: &accumulator
+            )
+            return
+        }
         extractCallableMember(
             decl,
             ownerKey: scope.ownerKey,
@@ -480,6 +533,9 @@ enum TypeFragmentBuilder {
         for binding in variable.bindings {
             let isStored = DeclarationExtractor.isStoredBinding(binding)
             let isCallable = isStored && DeclarationExtractor.isCallableBinding(binding)
+            let typeName = isStored
+                ? binding.typeAnnotation.flatMap { DeclarationExtractor.namedType(from: $0.type) }
+                : nil
             let names = PatternNameExtractor.names(from: binding.pattern, converter: context.converter)
             for (name, line) in names {
                 members.fields.append(
@@ -491,7 +547,8 @@ enum TypeFragmentBuilder {
                         isMutable: isMutable,
                         isStored: isStored,
                         file: context.path,
-                        isCallable: isCallable
+                        isCallable: isCallable,
+                        typeName: typeName
                     )
                 )
                 if isStatic && isMutable && isStored {

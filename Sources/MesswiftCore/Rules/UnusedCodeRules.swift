@@ -196,14 +196,14 @@ enum UnusedMemberEvaluator {
         if type.readMemberNames.contains(field.name) {
             return true
         }
-        let mayBeCalled = field.isCallable || !methodNames.contains(field.name)
-        if mayBeCalled, type.calledMemberNames.contains(field.name) {
+        if field.isCallable || !methodNames.contains(field.name),
+           type.calledMemberNames.contains(field.name) {
             return true
         }
         guard field.access == .fileprivate else {
             return false
         }
-        let fileRefs = mayBeCalled
+        let fileRefs = field.isCallable
             ? project.referencedMembersByFile[fieldFile]
             : project.referencedPropertiesByFile[fieldFile]
         return fileRefs?.contains(field.name) == true

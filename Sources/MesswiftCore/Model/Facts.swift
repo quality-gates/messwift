@@ -29,6 +29,7 @@ public struct FieldFacts: Sendable, Hashable {
     public let isMutable: Bool
     public let isStored: Bool
     public let isCallable: Bool
+    public let typeName: String?
 
     public init(
         name: String,
@@ -38,7 +39,8 @@ public struct FieldFacts: Sendable, Hashable {
         isMutable: Bool,
         isStored: Bool,
         file: String = "",
-        isCallable: Bool = false
+        isCallable: Bool = false,
+        typeName: String? = nil
     ) {
         self.name = name
         self.file = file
@@ -48,6 +50,7 @@ public struct FieldFacts: Sendable, Hashable {
         self.isMutable = isMutable
         self.isStored = isStored
         self.isCallable = isCallable
+        self.typeName = typeName
     }
 }
 
@@ -377,6 +380,7 @@ public struct FileFacts: Sendable, Hashable {
     public let referencedMemberNames: Set<String>
     public let referencedPropertyNames: Set<String>
     public let typeQualifiedCalls: Set<String>
+    public let typeAliasTargets: [String: String]
 
     public init(
         path: String,
@@ -384,7 +388,8 @@ public struct FileFacts: Sendable, Hashable {
         typeFragments: [TypeFragment] = [],
         freeFunctions: [FunctionFacts] = [],
         globals: [GlobalVarFacts] = [],
-        references: FileReferenceFacts = FileReferenceFacts()
+        references: FileReferenceFacts = FileReferenceFacts(),
+        typeAliasTargets: [String: String] = [:]
     ) {
         self.path = path
         self.module = module
@@ -396,6 +401,7 @@ public struct FileFacts: Sendable, Hashable {
         self.referencedMemberNames = references.referencedMemberNames
         self.referencedPropertyNames = references.referencedPropertyNames
         self.typeQualifiedCalls = references.typeQualifiedCalls
+        self.typeAliasTargets = typeAliasTargets
     }
 }
 

@@ -36,6 +36,13 @@ private struct RuleFilter: Hashable {
         return !excludes.contains(ruleName)
     }
 
+    func tracksTarget(_ targetRule: String, refExcludes: Set<String>) -> Bool {
+        guard !refExcludes.contains(targetRule) else {
+            return false
+        }
+        return wantRule == nil || wantRule == targetRule
+    }
+
     func narrowed(targetRule: String?, refExcludes: Set<String>) -> RuleFilter? {
         if let targetRule {
             guard allows(targetRule), !refExcludes.contains(targetRule) else {
@@ -205,6 +212,9 @@ private struct RulesetExpander {
         into collected: inout ExpandedRuleset
     ) {
         let ruleName = RuleCandidateBuilder.ruleName(for: defSpec)
+        if let wantRule = filter.wantRule, ruleName != wantRule {
+            return
+        }
         collected.reachableRules.insert(ruleName)
         guard filter.allows(ruleName) else {
             return
@@ -232,7 +242,7 @@ private struct RulesetExpander {
         into collected: inout ExpandedRuleset
     ) throws {
         let target = try RulesetResolver.resolveTarget(refSpec.ref, fromDir: dir)
-        if let targetRule = target.ruleName {
+        if let targetRule = target.ruleName, filter.tracksTarget(targetRule, refExcludes: refSpec.excludes) {
             collected.reachableRules.insert(targetRule)
         }
         guard let childFilter = filter.narrowed(targetRule: target.ruleName, refExcludes: refSpec.excludes) else {
@@ -244,7 +254,9 @@ private struct RulesetExpander {
         }
 
         collected.knownRuleNames.formUnion(expanded.knownRuleNames)
-        collected.reachableRules.formUnion(expanded.reachableRules)
+        if target.ruleName == nil {
+            collected.reachableRules.formUnion(expanded.reachableRules.subtracting(refSpec.excludes))
+        }
         collected.warnings.append(contentsOf: expanded.warnings)
         appendImportedCandidates(
             expanded.candidates,
