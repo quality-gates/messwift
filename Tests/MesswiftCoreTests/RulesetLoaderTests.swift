@@ -1,0 +1,365 @@
+import Foundation
+import MesswiftCore
+import Testing
+
+private func makeTempDirectory() throws -> URL {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("messwift-ruleset-tests-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir
+}
+
+private func writeXML(_ xml: String, to url: URL) throws {
+    try FileManager.default.createDirectory(
+        at: url.deletingLastPathComponent(),
+        withIntermediateDirectories: true
+    )
+    try Data(xml.utf8).write(to: url)
+}
+
+@Test func loadsAllBuiltinRulesetsAndCanonicalForms() throws {
+    let codesize = try RulesetLoader.load(spec: "codesize")
+    let design = try RulesetLoader.load(spec: "design")
+    let unused = try RulesetLoader.load(spec: "unusedcode")
+    let swift = try RulesetLoader.load(spec: "swift")
+    let opinionated = try RulesetLoader.load(spec: "opinionated")
+
+    #expect(codesize.rules.count == 13)
+    #expect(design.rules.count == 8)
+    #expect(unused.rules.count == 4)
+    #expect(swift.rules.count == 21)
+    #expect(opinionated.rules.count == 4)
+
+    let canonical = try RulesetLoader.load(spec: "rulesets/codesize.xml")
+    #expect(canonical.rules.map(\.descriptor.name) == codesize.rules.map(\.descriptor.name))
+
+    let combined = try RulesetLoader.load(spec: " codesize , , unusedcode , codesize ")
+    #expect(combined.rules.count == 17)
+
+    let overlapping = try RulesetLoader.load(spec: "codesize,swift")
+    #expect(overlapping.rules.count == 21)
+}
+
+@Test func canonicalRulesetPathYieldsToRealFileOnDisk() throws {
+    let dir = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let shadowFile = dir.appendingPathComponent("rulesets/codesize.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Shadow CodeSize">
+            <rule ref="codesize/CyclomaticComplexity">
+                <properties>
+                    <property name="reportLevel" value="42"/>
+                </properties>
+            </rule>
+        </ruleset>
+        """,
+        to: shadowFile
+    )
+
+    let parentFile = dir.appendingPathComponent("parent.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Parent">
+            <rule ref="rulesets/codesize.xml"/>
+        </ruleset>
+        """,
+        to: parentFile
+    )
+
+    let loaded = try RulesetLoader.load(spec: parentFile.path)
+    #expect(loaded.rules.count == 1)
+    #expect(loaded.rules[0].descriptor.name == "CyclomaticComplexity")
+    #expect(loaded.rules[0].properties.int("reportLevel", default: 0) == 42)
+}
+
+@Test func resolvesSingleRuleReferencesAndRejectsUnknowns() throws {
+    let prefixed = try RulesetLoader.load(spec: "codesize/CyclomaticComplexity")
+    #expect(prefixed.rules.map(\.descriptor.name) == ["CyclomaticComplexity"])
+
+    let canonicalSingle = try RulesetLoader.load(spec: "rulesets/codesize.xml/NPathComplexity")
+    #expect(canonicalSingle.rules.map(\.descriptor.name) == ["NPathComplexity"])
+
+    let bare = try RulesetLoader.load(spec: "CyclomaticComplexity,ExitExpression")
+    #expect(bare.rules.map(\.descriptor.name) == ["CyclomaticComplexity", "ExitExpression"])
+
+    #expect(throws: RulesetError.unknownRule("codesize/NoSuchRule")) {
+        try RulesetLoader.load(spec: "codesize/NoSuchRule")
+    }
+    #expect(throws: RulesetError.unknownRule("swift/ExitExpression")) {
+        try RulesetLoader.load(spec: "swift/ExitExpression")
+    }
+    #expect(throws: RulesetError.unknownRuleset("definitely_missing_ruleset")) {
+        try RulesetLoader.load(spec: "definitely_missing_ruleset")
+    }
+}
+
+@Test func loadsCustomXMLWithExcludesPatternsPrioritiesPropertiesAndRelativeRefs() throws {
+    let dir = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let childFile = dir.appendingPathComponent("nested/child.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Child Rules">
+            <rule ref="unusedcode/UnusedLocalVariable">
+                <properties>
+                    <property name="exceptions">
+                        <value>ignored,scratch</value>
+                    </property>
+                </properties>
+            </rule>
+        </ruleset>
+        """,
+        to: childFile
+    )
+
+    let mainFile = dir.appendingPathComponent("custom.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Custom Suite">
+            <exclude-pattern>.*/Generated/.*</exclude-pattern>
+            <exclude-pattern>  .*/Tests/.*  </exclude-pattern>
+            <rule ref="codesize">
+                <exclude name="ExcessiveMethodLength"/>
+                <exclude name="TooManyFields"/>
+            </rule>
+            <rule ref="codesize/CyclomaticComplexity">
+                <priority>1</priority>
+                <properties>
+                    <property name="reportLevel" value="15"/>
+                </properties>
+            </rule>
+            <rule ref="nested/child.xml"/>
+        </ruleset>
+        """,
+        to: mainFile
+    )
+
+    let loaded = try RulesetLoader.load(spec: mainFile.path)
+    #expect(loaded.excludePatterns == [".*/Generated/.*", ".*/Tests/.*"])
+
+    let names = Set(loaded.rules.map(\.descriptor.name))
+    #expect(!names.contains("ExcessiveMethodLength"))
+    #expect(!names.contains("TooManyFields"))
+    #expect(names.contains("CyclomaticComplexity"))
+    #expect(names.contains("UnusedLocalVariable"))
+    #expect(loaded.rules.count == 12)
+
+    let cc = try #require(loaded.rules.first { $0.descriptor.name == "CyclomaticComplexity" })
+    #expect(cc.priority == 1)
+    #expect(cc.properties.int("reportLevel", default: 0) == 15)
+
+    let unusedLocal = try #require(loaded.rules.first { $0.descriptor.name == "UnusedLocalVariable" })
+    #expect(unusedLocal.properties.string("exceptions", default: "") == "ignored,scratch")
+}
+
+@Test func explicitOverrideWinsRegardlessOfOrderAndConflictsAreRejected() throws {
+    let dir = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let overrideBefore = dir.appendingPathComponent("override-before.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Override First">
+            <rule ref="codesize/CyclomaticComplexity">
+                <priority>1</priority>
+                <properties>
+                    <property name="reportLevel" value="18"/>
+                </properties>
+            </rule>
+            <rule ref="codesize"/>
+        </ruleset>
+        """,
+        to: overrideBefore
+    )
+
+    let loadedBefore = try RulesetLoader.load(spec: overrideBefore.path)
+    let ccBefore = try #require(loadedBefore.rules.first { $0.descriptor.name == "CyclomaticComplexity" })
+    #expect(ccBefore.priority == 1)
+    #expect(ccBefore.properties.int("reportLevel", default: 0) == 18)
+
+    let identicalOverrides = dir.appendingPathComponent("identical.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Identical">
+            <rule ref="codesize/CyclomaticComplexity">
+                <priority>2</priority>
+                <properties><property name="reportLevel" value="14"/></properties>
+            </rule>
+            <rule ref="codesize/CyclomaticComplexity">
+                <priority>2</priority>
+                <properties><property name="reportLevel" value="14"/></properties>
+            </rule>
+        </ruleset>
+        """,
+        to: identicalOverrides
+    )
+    let loadedIdentical = try RulesetLoader.load(spec: identicalOverrides.path)
+    #expect(loadedIdentical.rules.count == 1)
+    #expect(loadedIdentical.rules[0].properties.int("reportLevel", default: 0) == 14)
+
+    let conflicting = dir.appendingPathComponent("conflicting.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Conflicting">
+            <rule ref="codesize/CyclomaticComplexity">
+                <properties><property name="reportLevel" value="12"/></properties>
+            </rule>
+            <rule ref="codesize/CyclomaticComplexity">
+                <properties><property name="reportLevel" value="20"/></properties>
+            </rule>
+        </ruleset>
+        """,
+        to: conflicting
+    )
+    #expect(throws: RulesetError.conflictingOverrides(rule: "CyclomaticComplexity")) {
+        try RulesetLoader.load(spec: conflicting.path)
+    }
+}
+
+@Test func detectsCyclesAllowsDiamondsAndRejectsInvalidXMLOrPriority() throws {
+    let dir = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let aFile = dir.appendingPathComponent("a.xml")
+    let bFile = dir.appendingPathComponent("b.xml")
+    try writeXML("<ruleset name=\"A\"><rule ref=\"b.xml\"/></ruleset>", to: aFile)
+    try writeXML("<ruleset name=\"B\"><rule ref=\"a.xml\"/></ruleset>", to: bFile)
+
+    var sawCycle = false
+    do {
+        _ = try RulesetLoader.load(spec: aFile.path)
+    } catch let error as RulesetError {
+        if case .cyclicReference(let chain) = error {
+            sawCycle = chain.count >= 3
+        }
+    }
+    #expect(sawCycle)
+
+    let leaf = dir.appendingPathComponent("leaf.xml")
+    let left = dir.appendingPathComponent("left.xml")
+    let right = dir.appendingPathComponent("right.xml")
+    let diamond = dir.appendingPathComponent("diamond.xml")
+    try writeXML("<ruleset name=\"Leaf\"><rule ref=\"codesize/CyclomaticComplexity\"/></ruleset>", to: leaf)
+    try writeXML("<ruleset name=\"Left\"><rule ref=\"leaf.xml\"/></ruleset>", to: left)
+    try writeXML("<ruleset name=\"Right\"><rule ref=\"leaf.xml\"/></ruleset>", to: right)
+    try writeXML("<ruleset name=\"Diamond\"><rule ref=\"left.xml\"/><rule ref=\"right.xml\"/></ruleset>", to: diamond)
+
+    let diamondLoaded = try RulesetLoader.load(spec: diamond.path)
+    #expect(diamondLoaded.rules.map(\.descriptor.name) == ["CyclomaticComplexity"])
+
+    let malformed = dir.appendingPathComponent("malformed.xml")
+    try writeXML("<ruleset><rule ref=\"codesize\"", to: malformed)
+    var sawMalformed = false
+    do {
+        _ = try RulesetLoader.load(spec: malformed.path)
+    } catch let error as RulesetError {
+        if case .malformedXML = error {
+            sawMalformed = true
+        }
+    }
+    #expect(sawMalformed)
+
+    let badRoot = dir.appendingPathComponent("bad-root.xml")
+    try writeXML("<notaruleset/>", to: badRoot)
+    #expect(throws: RulesetError.invalidRootElement(source: badRoot.path, actual: "notaruleset")) {
+        try RulesetLoader.load(spec: badRoot.path)
+    }
+
+    let badPriority = dir.appendingPathComponent("bad-priority.xml")
+    try writeXML(
+        """
+        <ruleset name="Bad">
+            <rule ref="codesize/CyclomaticComplexity">
+                <priority>9</priority>
+            </rule>
+        </ruleset>
+        """,
+        to: badPriority
+    )
+    #expect(throws: RulesetError.invalidPriority(rule: "codesize/CyclomaticComplexity", value: "9")) {
+        try RulesetLoader.load(spec: badPriority.path)
+    }
+}
+
+@Test func directDefinitionsUnknownPropertiesAndUnimplementedClasses() throws {
+    let dir = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let custom = dir.appendingPathComponent("direct.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Direct">
+            <rule name="CyclomaticComplexity"
+                  class="PHPMD\\Rule\\CyclomaticComplexity"
+                  message="Custom CC message {0} {1} {2} {3}">
+                <priority>2</priority>
+                <properties>
+                    <property name="reportLevel" value="11"/>
+                    <property name="bogusProp" value="99"/>
+                </properties>
+            </rule>
+            <rule name="FutureRule" class="PHPMD\\Rule\\CleanCode\\NotImplementedYet"/>
+        </ruleset>
+        """,
+        to: custom
+    )
+
+    let quiet = try RulesetLoader.load(spec: custom.path)
+    #expect(quiet.rules.count == 1)
+    #expect(quiet.rules[0].descriptor.messageTemplate == "Custom CC message {0} {1} {2} {3}")
+    #expect(quiet.rules[0].priority == 2)
+    #expect(quiet.rules[0].properties.int("reportLevel", default: 0) == 11)
+    #expect(quiet.warnings == [#"rule CyclomaticComplexity has no property "bogusProp"; ignored"#])
+
+    let verbose = try RulesetLoader.load(spec: custom.path, options: RulesetLoadOptions(verbose: true))
+    #expect(verbose.warnings.contains { $0.contains("skipping unimplemented rule FutureRule") })
+    #expect(verbose.warnings.contains(#"rule CyclomaticComplexity has no property "bogusProp"; ignored"#))
+}
+
+@Test func priorityBoundsAndEnableDisableFilters() throws {
+    let onlyHigh = try RulesetLoader.load(
+        spec: "design,codesize",
+        options: RulesetLoadOptions(minPriority: 1)
+    )
+    #expect(Set(onlyHigh.rules.map(\.descriptor.name)) == ["ExitExpression", "GotoStatement"])
+
+    let onlyPrio2 = try RulesetLoader.load(
+        spec: "design,codesize",
+        options: RulesetLoadOptions(minPriority: 2, maxPriority: 2)
+    )
+    #expect(!onlyPrio2.rules.isEmpty)
+    #expect(onlyPrio2.rules.allSatisfy { $0.priority == 2 })
+
+    let filtered = try RulesetLoader.load(
+        spec: "codesize",
+        options: RulesetLoadOptions(
+            enable: ["CyclomaticComplexity", "NPathComplexity"],
+            disable: ["NPathComplexity"],
+            verbose: true
+        )
+    )
+    #expect(filtered.rules.map(\.descriptor.name) == ["CyclomaticComplexity"])
+    #expect(filtered.warnings.isEmpty)
+
+    let disabledSingle = try RulesetLoader.load(
+        spec: "codesize/CyclomaticComplexity",
+        options: RulesetLoadOptions(
+            disable: ["CyclomaticComplexity", "NonExistentFilter"],
+            verbose: true
+        )
+    )
+    #expect(disabledSingle.rules.isEmpty)
+    #expect(disabledSingle.warnings.contains { $0.contains("no rules selected") })
+    #expect(disabledSingle.warnings.contains { $0.contains(#"no rule named "NonExistentFilter""#) })
+}
