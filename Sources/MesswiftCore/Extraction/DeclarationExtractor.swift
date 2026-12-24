@@ -200,27 +200,6 @@ enum DeclarationExtractor {
         )
     }
 
-    static func isCallableBinding(_ binding: PatternBindingSyntax) -> Bool {
-        TypeAliasExtractor.isCallableBinding(binding)
-    }
-
-    static func namedType(from type: TypeSyntax) -> String? {
-        TypeAliasExtractor.namedType(from: type)
-    }
-
-    static func recordTypeAlias(
-        _ alias: TypeAliasDeclSyntax,
-        ownerPrefix: String?,
-        defaultAccess: AccessLevel = .internal,
-        accumulator: inout DeclarationAccumulator
-    ) {
-        TypeAliasExtractor.recordTypeAlias(
-            alias,
-            ownerPrefix: ownerPrefix,
-            defaultAccess: defaultAccess,
-            accumulator: &accumulator
-        )
-    }
 
     static func isStoredBinding(_ binding: PatternBindingSyntax) -> Bool {
         guard let accessorBlock = binding.accessorBlock else { return true }
@@ -270,7 +249,7 @@ enum DeclarationExtractor {
             return
         }
         if let alias = decl.as(TypeAliasDeclSyntax.self) {
-            recordTypeAlias(alias, ownerPrefix: nil, accumulator: &accumulator)
+            TypeAliasExtractor.recordTypeAlias(alias, ownerKey: nil, accumulator: &accumulator)
             return
         }
         if let ifConfig = decl.as(IfConfigDeclSyntax.self) {
@@ -465,9 +444,9 @@ enum TypeFragmentBuilder {
             return
         }
         if let alias = decl.as(TypeAliasDeclSyntax.self) {
-            DeclarationExtractor.recordTypeAlias(
+            TypeAliasExtractor.recordTypeAlias(
                 alias,
-                ownerPrefix: scope.ownerKey.qualifiedName,
+                ownerKey: scope.ownerKey,
                 defaultAccess: scope.defaultAccess,
                 accumulator: &accumulator
             )
@@ -497,9 +476,9 @@ enum TypeFragmentBuilder {
 
         for binding in variable.bindings {
             let isStored = DeclarationExtractor.isStoredBinding(binding)
-            let isCallable = isStored && DeclarationExtractor.isCallableBinding(binding)
+            let isCallable = isStored && TypeAliasExtractor.isCallableBinding(binding)
             let typeName = isStored
-                ? binding.typeAnnotation.flatMap { DeclarationExtractor.namedType(from: $0.type) }
+                ? binding.typeAnnotation.flatMap { TypeAliasExtractor.namedType(from: $0.type) }
                 : nil
             let names = PatternNameExtractor.names(from: binding.pattern, converter: context.converter)
             for (name, line) in names {

@@ -27,14 +27,14 @@ enum TypeAliasExtractor {
 
     static func recordTypeAlias(
         _ alias: TypeAliasDeclSyntax,
-        ownerPrefix: String?,
+        ownerKey: TypeKey?,
         defaultAccess: AccessLevel = .internal,
         accumulator: inout DeclarationAccumulator
     ) {
         guard let target = typeAliasTarget(from: alias.initializer.value) else { return }
-        let key = ownerPrefix.map { "\($0).\(alias.name.text)" } ?? alias.name.text
+        let key = ownerKey.map { "\($0.qualifiedName).\(alias.name.text)" } ?? alias.name.text
         let access = SyntaxHelpers.accessLevel(from: alias.modifiers, defaultAccess: defaultAccess)
-        if access.isPrivateSurface {
+        if ownerKey?.privateFile != nil || access.isPrivateSurface {
             accumulator.privateTypeAliasTargets[key] = target
         } else {
             accumulator.typeAliasTargets[key] = target

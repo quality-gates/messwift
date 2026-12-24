@@ -964,3 +964,41 @@ private func analyzeUnusedMulti(
     #expect(report.violations[0].typeName == "DeadIntField")
     #expect(report.violations[0].description == "Avoid unused private fields such as 'work'.")
 }
+
+@Test func privateStructNestedAliasAndCrossFileAliasTargetScopeStayIsolated() throws {
+    let fileA = """
+    typealias Count = Int
+
+    private struct Helper {
+        typealias Handler = () -> Void
+    }
+    """
+    let fileB = """
+    private typealias Int = () -> Void
+
+    private struct Helper {
+        typealias Handler = Swift.Int
+        private let dead: Handler = 0
+        func dead(_ x: Swift.Int) -> Swift.Int { x }
+        func run() -> Swift.Int { dead(1) }
+    }
+
+    struct Counter {
+        private let total: Count = 0
+        func total(_ x: Swift.Int) -> Swift.Int { x }
+        func run() -> Swift.Int { total(1) }
+    }
+    """
+
+    let rule = try #require(RuleCatalog.configuredRule(named: "UnusedPrivateField"))
+    let report = Analyzer.analyze(
+        sources: [
+            (path: "Sources/Demo/A.swift", source: fileA),
+            (path: "Sources/Demo/B.swift", source: fileB),
+        ],
+        rules: [rule]
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.count == 2)
+    #expect(report.violations.map(\.typeName) == ["Helper", "Counter"])
+}

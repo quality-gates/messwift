@@ -351,30 +351,49 @@ public enum TypeMerger {
     }
 }
 
+private struct AliasBinding {
+    let target: String
+    let declaringFile: String
+}
+
+private struct AliasVisitKey: Hashable {
+    let name: String
+    let file: String
+}
+
 private struct ModuleAliasTable {
-    let moduleTargets: [String: String]
-    let privateTargetsByFile: [String: [String: String]]
+    let moduleTargets: [String: AliasBinding]
+    let privateTargetsByFile: [String: [String: AliasBinding]]
 
     static let empty = ModuleAliasTable(moduleTargets: [:], privateTargetsByFile: [:])
 
     var isEmpty: Bool {
         moduleTargets.isEmpty && privateTargetsByFile.isEmpty
     }
+
+    func lookup(_ name: String, inFile file: String) -> AliasBinding? {
+        privateTargetsByFile[file]?[name] ?? moduleTargets[name]
+    }
 }
 
 private enum CallableAliasResolver {
     static func buildTablesByModule(files: [FileFacts]) -> [String: ModuleAliasTable] {
-        var moduleTargets: [String: [String: String]] = [:]
-        var privateTargets: [String: [String: [String: String]]] = [:]
+        var moduleTargets: [String: [String: AliasBinding]] = [:]
+        var privateTargets: [String: [String: [String: AliasBinding]]] = [:]
         var modules: Set<String> = []
 
         for file in files {
             modules.insert(file.module)
             for (alias, target) in file.typeAliasTargets {
-                moduleTargets[file.module, default: [:]][alias] = target
+                moduleTargets[file.module, default: [:]][alias] = AliasBinding(
+                    target: target,
+                    declaringFile: file.path
+                )
             }
             if !file.privateTypeAliasTargets.isEmpty {
-                privateTargets[file.module, default: [:]][file.path] = file.privateTypeAliasTargets
+                privateTargets[file.module, default: [:]][file.path] = file.privateTypeAliasTargets.mapValues {
+                    AliasBinding(target: $0, declaringFile: file.path)
+                }
             }
         }
         var tables: [String: ModuleAliasTable] = [:]
@@ -394,18 +413,17 @@ private enum CallableAliasResolver {
         table: ModuleAliasTable
     ) -> [FieldFacts] {
         guard !table.isEmpty else { return fields }
-        var effectiveByFile: [String: [String: String]] = [:]
         return fields.map { field in
             guard !field.isCallable, let typeName = field.typeName else {
                 return field
             }
             let file = field.file.isEmpty ? primaryFile : field.file
-            let aliases = effectiveAliases(for: file, table: table, cache: &effectiveByFile)
             guard isCallableType(
                 typeName,
                 inOwner: ownerKey.qualifiedName,
+                file: file,
                 module: ownerKey.module,
-                aliases: aliases
+                table: table
             ) else {
                 return field
             }
@@ -423,61 +441,50 @@ private enum CallableAliasResolver {
         }
     }
 
-    private static func effectiveAliases(
-        for file: String,
-        table: ModuleAliasTable,
-        cache: inout [String: [String: String]]
-    ) -> [String: String] {
-        if let cached = cache[file] {
-            return cached
-        }
-        let merged = table.moduleTargets.merging(
-            table.privateTargetsByFile[file] ?? [:],
-            uniquingKeysWith: { _, local in local }
-        )
-        cache[file] = merged
-        return merged
-    }
-
     private static func isCallableType(
         _ typeName: String,
         inOwner ownerQualifiedName: String,
+        file: String,
         module: String,
-        aliases: [String: String]
+        table: ModuleAliasTable
     ) -> Bool {
         guard let resolved = resolveScopedName(
             typeName,
             fromScope: ownerQualifiedName,
             module: module,
-            contains: { aliases[$0] != nil }
+            contains: { table.lookup($0, inFile: file) != nil }
         ) else {
             return false
         }
-        return resolvesToFunction(resolved, in: aliases, module: module)
+        return resolvesToFunction(resolved, inFile: file, table: table, module: module)
     }
 
     private static func resolvesToFunction(
         _ start: String,
-        in aliases: [String: String],
+        inFile startFile: String,
+        table: ModuleAliasTable,
         module: String
     ) -> Bool {
-        var visited: Set<String> = []
+        var visited: Set<AliasVisitKey> = []
         var current = start
-        while visited.insert(current).inserted {
-            guard let target = aliases[current] else { return false }
-            if target == DeclarationExtractor.functionTypeSentinel {
+        var currentFile = startFile
+        while visited.insert(AliasVisitKey(name: current, file: currentFile)).inserted {
+            guard let binding = table.lookup(current, inFile: currentFile) else { return false }
+            if binding.target == DeclarationExtractor.functionTypeSentinel {
                 return true
             }
             let scope = enclosingPrefix(of: current)
+            let nextFile = binding.declaringFile
             guard let next = resolveScopedName(
-                target,
+                binding.target,
                 fromScope: scope,
                 module: module,
-                contains: { aliases[$0] != nil }
+                contains: { table.lookup($0, inFile: nextFile) != nil }
             ) else {
                 return false
             }
             current = next
+            currentFile = nextFile
         }
         return false
     }
