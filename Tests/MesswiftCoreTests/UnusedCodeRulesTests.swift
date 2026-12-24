@@ -914,3 +914,53 @@ private func analyzeUnusedMulti(
     #expect(violations[0].beginLine == 2)
     #expect(violations[0].description == "Avoid unused private fields such as 'foo'.")
 }
+
+@Test func privateClosureTypealiasDoesNotBleedAcrossFilesAndOptionalGenericUnwraps() throws {
+    let fileA = """
+    private typealias Handler = () -> Void
+
+    struct UsesClosure {
+        private let work: Optional<Handler>
+
+        init(work: Swift.Optional<Handler>) {
+            self.work = work
+        }
+
+        func work(_ x: Int) -> Int { x }
+
+        func run() -> Int {
+            work?()
+            return work(1)
+        }
+    }
+    """
+    let fileB = """
+    private typealias Handler = Int
+
+    struct DeadIntField {
+        fileprivate let work: Handler = 0
+    }
+
+    struct UnrelatedCaller {
+        func work() {}
+
+        func run() {
+            self.work()
+        }
+    }
+    """
+
+    let rule = try #require(RuleCatalog.configuredRule(named: "UnusedPrivateField"))
+    let report = Analyzer.analyze(
+        sources: [
+            (path: "Sources/Demo/A.swift", source: fileA),
+            (path: "Sources/Demo/B.swift", source: fileB),
+        ],
+        rules: [rule]
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.count == 1)
+    #expect(report.violations[0].file == "Sources/Demo/B.swift")
+    #expect(report.violations[0].typeName == "DeadIntField")
+    #expect(report.violations[0].description == "Avoid unused private fields such as 'work'.")
+}

@@ -179,6 +179,7 @@ public enum TypeMerger {
         let resolvedFields = CallableAliasResolver.upgradeCallableFields(
             fields,
             ownerKey: key,
+            primaryFile: primary.span.file,
             table: aliasTable
         )
 
@@ -351,28 +352,37 @@ public enum TypeMerger {
 }
 
 private struct ModuleAliasTable {
-    let targets: [String: String]
-    let callable: Set<String>
+    let moduleTargets: [String: String]
+    let privateTargetsByFile: [String: [String: String]]
 
-    static let empty = ModuleAliasTable(targets: [:], callable: [])
+    static let empty = ModuleAliasTable(moduleTargets: [:], privateTargetsByFile: [:])
+
+    var isEmpty: Bool {
+        moduleTargets.isEmpty && privateTargetsByFile.isEmpty
+    }
 }
 
 private enum CallableAliasResolver {
     static func buildTablesByModule(files: [FileFacts]) -> [String: ModuleAliasTable] {
-        var targetsByModule: [String: [String: String]] = [:]
+        var moduleTargets: [String: [String: String]] = [:]
+        var privateTargets: [String: [String: [String: String]]] = [:]
+        var modules: Set<String> = []
+
         for file in files {
+            modules.insert(file.module)
             for (alias, target) in file.typeAliasTargets {
-                if targetsByModule[file.module]?[alias] != DeclarationExtractor.functionTypeSentinel {
-                    targetsByModule[file.module, default: [:]][alias] = target
-                }
+                moduleTargets[file.module, default: [:]][alias] = target
+            }
+            if !file.privateTypeAliasTargets.isEmpty {
+                privateTargets[file.module, default: [:]][file.path] = file.privateTypeAliasTargets
             }
         }
         var tables: [String: ModuleAliasTable] = [:]
-        for (module, targets) in targetsByModule {
-            let callable = Set(
-                targets.keys.filter { resolvesToFunction($0, in: targets, module: module) }
+        for module in modules {
+            tables[module] = ModuleAliasTable(
+                moduleTargets: moduleTargets[module] ?? [:],
+                privateTargetsByFile: privateTargets[module] ?? [:]
             )
-            tables[module] = ModuleAliasTable(targets: targets, callable: callable)
         }
         return tables
     }
@@ -380,18 +390,23 @@ private enum CallableAliasResolver {
     static func upgradeCallableFields(
         _ fields: [FieldFacts],
         ownerKey: TypeKey,
+        primaryFile: String,
         table: ModuleAliasTable
     ) -> [FieldFacts] {
-        guard !table.callable.isEmpty else { return fields }
+        guard !table.isEmpty else { return fields }
+        var effectiveByFile: [String: [String: String]] = [:]
         return fields.map { field in
-            guard !field.isCallable,
-                  let typeName = field.typeName,
-                  isCallableType(
-                      typeName,
-                      inOwner: ownerKey.qualifiedName,
-                      module: ownerKey.module,
-                      table: table
-                  ) else {
+            guard !field.isCallable, let typeName = field.typeName else {
+                return field
+            }
+            let file = field.file.isEmpty ? primaryFile : field.file
+            let aliases = effectiveAliases(for: file, table: table, cache: &effectiveByFile)
+            guard isCallableType(
+                typeName,
+                inOwner: ownerKey.qualifiedName,
+                module: ownerKey.module,
+                aliases: aliases
+            ) else {
                 return field
             }
             return FieldFacts(
@@ -408,21 +423,37 @@ private enum CallableAliasResolver {
         }
     }
 
+    private static func effectiveAliases(
+        for file: String,
+        table: ModuleAliasTable,
+        cache: inout [String: [String: String]]
+    ) -> [String: String] {
+        if let cached = cache[file] {
+            return cached
+        }
+        let merged = table.moduleTargets.merging(
+            table.privateTargetsByFile[file] ?? [:],
+            uniquingKeysWith: { _, local in local }
+        )
+        cache[file] = merged
+        return merged
+    }
+
     private static func isCallableType(
         _ typeName: String,
         inOwner ownerQualifiedName: String,
         module: String,
-        table: ModuleAliasTable
+        aliases: [String: String]
     ) -> Bool {
         guard let resolved = resolveScopedName(
             typeName,
             fromScope: ownerQualifiedName,
             module: module,
-            contains: { table.targets[$0] != nil }
+            contains: { aliases[$0] != nil }
         ) else {
             return false
         }
-        return table.callable.contains(resolved)
+        return resolvesToFunction(resolved, in: aliases, module: module)
     }
 
     private static func resolvesToFunction(

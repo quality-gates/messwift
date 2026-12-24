@@ -5,6 +5,7 @@ struct DeclarationAccumulator {
     var freeFunctions: [FunctionFacts] = []
     var globals: [GlobalVarFacts] = []
     var typeAliasTargets: [String: String] = [:]
+    var privateTypeAliasTargets: [String: String] = [:]
 }
 
 struct TypeSignatureClauses {
@@ -194,68 +195,31 @@ enum DeclarationExtractor {
                 referencedPropertyNames: refs.referencedPropertyNames,
                 typeQualifiedCalls: refs.typeQualifiedCalls
             ),
-            typeAliasTargets: accumulator.typeAliasTargets
+            typeAliasTargets: accumulator.typeAliasTargets,
+            privateTypeAliasTargets: accumulator.privateTypeAliasTargets
         )
     }
 
     static func isCallableBinding(_ binding: PatternBindingSyntax) -> Bool {
-        if let type = binding.typeAnnotation?.type, unwrappedType(type).is(FunctionTypeSyntax.self) {
-            return true
-        }
-        if let initializer = binding.initializer?.value, initializer.is(ClosureExprSyntax.self) {
-            return true
-        }
-        return false
+        TypeAliasExtractor.isCallableBinding(binding)
     }
 
     static func namedType(from type: TypeSyntax) -> String? {
-        let base = unwrappedType(type)
-        if let ident = base.as(IdentifierTypeSyntax.self) {
-            return ident.name.text
-        }
-        if let member = base.as(MemberTypeSyntax.self) {
-            guard let prefix = namedType(from: member.baseType) else {
-                return member.name.text
-            }
-            return "\(prefix).\(member.name.text)"
-        }
-        return nil
-    }
-
-    static func typeAliasTarget(from type: TypeSyntax) -> String? {
-        let base = unwrappedType(type)
-        if base.is(FunctionTypeSyntax.self) {
-            return functionTypeSentinel
-        }
-        return namedType(from: base)
+        TypeAliasExtractor.namedType(from: type)
     }
 
     static func recordTypeAlias(
         _ alias: TypeAliasDeclSyntax,
         ownerPrefix: String?,
+        defaultAccess: AccessLevel = .internal,
         accumulator: inout DeclarationAccumulator
     ) {
-        guard let target = typeAliasTarget(from: alias.initializer.value) else { return }
-        let key = ownerPrefix.map { "\($0).\(alias.name.text)" } ?? alias.name.text
-        accumulator.typeAliasTargets[key] = target
-    }
-
-    private static func unwrappedType(_ type: TypeSyntax) -> TypeSyntax {
-        if let optional = type.as(OptionalTypeSyntax.self) {
-            return unwrappedType(optional.wrappedType)
-        }
-        if let implicit = type.as(ImplicitlyUnwrappedOptionalTypeSyntax.self) {
-            return unwrappedType(implicit.wrappedType)
-        }
-        if let attributed = type.as(AttributedTypeSyntax.self) {
-            return unwrappedType(attributed.baseType)
-        }
-        if let tuple = type.as(TupleTypeSyntax.self),
-           tuple.elements.count == 1,
-           let only = tuple.elements.first {
-            return unwrappedType(only.type)
-        }
-        return type
+        TypeAliasExtractor.recordTypeAlias(
+            alias,
+            ownerPrefix: ownerPrefix,
+            defaultAccess: defaultAccess,
+            accumulator: &accumulator
+        )
     }
 
     static func isStoredBinding(_ binding: PatternBindingSyntax) -> Bool {
@@ -504,6 +468,7 @@ enum TypeFragmentBuilder {
             DeclarationExtractor.recordTypeAlias(
                 alias,
                 ownerPrefix: scope.ownerKey.qualifiedName,
+                defaultAccess: scope.defaultAccess,
                 accumulator: &accumulator
             )
             return

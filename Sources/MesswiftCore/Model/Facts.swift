@@ -381,6 +381,7 @@ public struct FileFacts: Sendable, Hashable {
     public let referencedPropertyNames: Set<String>
     public let typeQualifiedCalls: Set<String>
     public let typeAliasTargets: [String: String]
+    public let privateTypeAliasTargets: [String: String]
 
     public init(
         path: String,
@@ -389,7 +390,8 @@ public struct FileFacts: Sendable, Hashable {
         freeFunctions: [FunctionFacts] = [],
         globals: [GlobalVarFacts] = [],
         references: FileReferenceFacts = FileReferenceFacts(),
-        typeAliasTargets: [String: String] = [:]
+        typeAliasTargets: [String: String] = [:],
+        privateTypeAliasTargets: [String: String] = [:]
     ) {
         self.path = path
         self.module = module
@@ -402,6 +404,7 @@ public struct FileFacts: Sendable, Hashable {
         self.referencedPropertyNames = references.referencedPropertyNames
         self.typeQualifiedCalls = references.typeQualifiedCalls
         self.typeAliasTargets = typeAliasTargets
+        self.privateTypeAliasTargets = privateTypeAliasTargets
     }
 }
 
