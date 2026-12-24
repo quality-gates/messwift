@@ -746,3 +746,62 @@ private func analyzeUnusedMulti(
     #expect(violations[0].methodName == "dead")
     #expect(violations[0].description == "Avoid unused private methods such as 'dead'.")
 }
+
+@Test func invokedPrivateClosurePropertySharingOverloadedMethodNameIsUsed() throws {
+    let source = """
+    struct Example {
+        private let size: (Int) -> Int = { $0 * 2 }
+
+        func size(_ a: Int, _ b: Int) -> Int {
+            a + b
+        }
+
+        func run() -> Int {
+            size(3) + size(1, 2)
+        }
+    }
+    """
+
+    let violations = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateField")
+    #expect(violations.isEmpty)
+}
+
+@Test func fileprivateNonCallableFieldIsNotMaskedBySameFileMethodCall() throws {
+    let source = """
+    struct Example {
+        fileprivate let size = 0
+
+        func size(_ n: Int) -> Int { n }
+    }
+
+    struct Caller {
+        func run(_ example: Example) -> Int {
+            example.size(1)
+        }
+    }
+    """
+
+    let violations = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateField")
+    #expect(violations.count == 1)
+    #expect(violations[0].beginLine == 2)
+    #expect(violations[0].description == "Avoid unused private fields such as 'size'.")
+}
+
+@Test func sameModuleQualifiedProtocolConformanceResolvesWitness() throws {
+    let source = """
+    protocol P {
+        func witness()
+    }
+
+    struct Example: Demo.P {
+        private func witness() {}
+    }
+    """
+
+    let violations = try analyzeUnusedSingle(
+        source,
+        ruleName: "UnusedPrivateMethod",
+        path: "Sources/Demo/App.swift"
+    )
+    #expect(violations.isEmpty)
+}

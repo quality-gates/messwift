@@ -174,7 +174,9 @@ enum CodeSizeTypeRules {
         return RuleEntry(descriptor: descriptor, evaluator: .type { type, context in
             guard type.kind != .protocolDecl else { return [] }
             let threshold = context.properties.int("maximum", default: 50)
-            let wmc = type.methods.reduce(0) { $0 + CyclomaticMetrics.complexity(of: $1.controlFlow) }
+            let wmc = (type.methods + type.propertyAccessors).reduce(0) {
+                $0 + CyclomaticMetrics.complexity(of: $1.controlFlow)
+            }
             guard ThresholdBoundary.atOrAbove.isViolated(value: wmc, threshold: threshold) else {
                 return []
             }

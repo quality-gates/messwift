@@ -52,9 +52,10 @@ public enum CouplingScanner {
         inheritance: InheritanceClauseSyntax?,
         genericParams: GenericParameterClauseSyntax?,
         genericWhere: GenericWhereClauseSyntax? = nil,
+        enclosingGenericParams: Set<String> = [],
         excluding: Set<String>
     ) -> Set<String> {
-        let genericNames = collectGenericParamNames(from: genericParams)
+        let genericNames = enclosingGenericParams.union(collectGenericParamNames(from: genericParams))
         let excluded = excluding.union(genericNames)
         var coupled: Set<String> = []
         if let inheritance {

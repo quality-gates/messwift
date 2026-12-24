@@ -60,6 +60,64 @@ private struct ExpandedRuleset {
     var candidates: [RuleCandidate] = []
     var knownRuleNames: Set<String> = []
     var warnings: [ScopedWarning] = []
+
+    func filtered(by filter: RuleFilter) -> ExpandedRuleset {
+        guard filter != .all else { return self }
+        return ExpandedRuleset(
+            candidates: candidates.filter { filter.allows($0.rule.descriptor.name) },
+            knownRuleNames: knownRuleNames.filter { filter.allows($0) },
+            warnings: warnings.filter { filter.allows($0.ruleName) }
+        )
+    }
+
+    static func deduplicateWarnings(_ items: [ScopedWarning]) -> [ScopedWarning] {
+        var seen: Set<ScopedWarning> = []
+        var result: [ScopedWarning] = []
+        for item in items where seen.insert(item).inserted {
+            result.append(item)
+        }
+        return result
+    }
+}
+
+private struct ExpansionMemo {
+    private var scoped: [ExpansionMemoKey: ExpandedRuleset] = [:]
+    private var unfiltered: [String: ExpandedRuleset] = [:]
+    private var unfilteredFailed: Set<String> = []
+
+    func lookup(sourceKey: String, filter: RuleFilter) -> ExpandedRuleset? {
+        if let full = unfiltered[sourceKey] {
+            return full.filtered(by: filter)
+        }
+        return scoped[ExpansionMemoKey(sourceKey: sourceKey, filter: filter)]
+    }
+
+    func canTryUnfiltered(sourceKey: String) -> Bool {
+        unfiltered[sourceKey] == nil && !unfilteredFailed.contains(sourceKey)
+    }
+
+    mutating func storeUnfiltered(_ result: ExpandedRuleset, for sourceKey: String) {
+        unfiltered[sourceKey] = result
+    }
+
+    mutating func markUnfilteredFailed(for sourceKey: String) {
+        unfilteredFailed.insert(sourceKey)
+    }
+
+    mutating func storeScoped(_ result: ExpandedRuleset, for sourceKey: String, filter: RuleFilter) {
+        scoped[ExpansionMemoKey(sourceKey: sourceKey, filter: filter)] = result
+    }
+}
+
+private extension RulesetError {
+    var isRecoverableByScoping: Bool {
+        switch self {
+        case .unknownRule, .conflictingOverrides, .conflictingDefinitions:
+            return true
+        case .unknownRuleset, .malformedXML, .invalidRootElement, .cyclicReference, .invalidPriority:
+            return false
+        }
+    }
 }
 
 private struct RulesetExpander {
@@ -71,7 +129,7 @@ private struct RulesetExpander {
     private var seenWarnings: Set<String> = []
     private var activeStack: [String] = []
     private var activeIndex: [String: Int] = [:]
-    private var expandedMemo: [ExpansionMemoKey: ExpandedRuleset] = [:]
+    private var memo = ExpansionMemo()
 
     init(options: RulesetLoadOptions) {
         self.options = options
@@ -107,34 +165,54 @@ private struct RulesetExpander {
         filter: RuleFilter
     ) throws -> ExpandedRuleset {
         let source = try resolver.loadSource(for: target)
-        let memoKey = ExpansionMemoKey(sourceKey: source.key, filter: filter)
-        if let cached = expandedMemo[memoKey] {
+        if let cached = memo.lookup(sourceKey: source.key, filter: filter) {
             return cached
         }
+        if filter == .all {
+            let result = try expandSource(target: target, filter: .all)
+            memo.storeUnfiltered(result, for: source.key)
+            return result
+        }
+        if memo.canTryUnfiltered(sourceKey: source.key) {
+            do {
+                let unfiltered = try expandSource(target: target, filter: .all)
+                memo.storeUnfiltered(unfiltered, for: source.key)
+                return unfiltered.filtered(by: filter)
+            } catch let error as RulesetError where error.isRecoverableByScoping {
+                memo.markUnfilteredFailed(for: source.key)
+            }
+        }
+        let result = try expandSource(target: target, filter: filter)
+        memo.storeScoped(result, for: source.key, filter: filter)
+        return result
+    }
+
+    private mutating func expandSource(
+        target: RulesetTarget,
+        filter: RuleFilter
+    ) throws -> ExpandedRuleset {
+        let source = try resolver.loadSource(for: target)
         try enter(source.key)
         defer { leave() }
 
         let dir = RulesetResolver.sourceDirectory(for: source.key)
-        let isBuiltin = target.isBuiltin
         var collected = ExpandedRuleset()
         for rule in source.ruleset.rules {
             try expandRule(
                 rule,
                 setName: source.ruleset.name,
                 dir: dir,
-                isBuiltin: isBuiltin,
+                isBuiltin: target.isBuiltin,
                 filter: filter,
                 into: &collected
             )
         }
         let merged = try RulesetMerger.mergeCandidates(collected.candidates)
-        let result = ExpandedRuleset(
+        return ExpandedRuleset(
             candidates: merged,
             knownRuleNames: collected.knownRuleNames,
-            warnings: Self.deduplicateWarnings(collected.warnings)
+            warnings: ExpandedRuleset.deduplicateWarnings(collected.warnings)
         )
-        expandedMemo[memoKey] = result
-        return result
     }
 
     private mutating func expandRule(
@@ -227,15 +305,6 @@ private struct RulesetExpander {
                 collected.warnings.append(ScopedWarning(ruleName: name, message: message))
             }
         }
-    }
-
-    private static func deduplicateWarnings(_ items: [ScopedWarning]) -> [ScopedWarning] {
-        var seen: Set<ScopedWarning> = []
-        var result: [ScopedWarning] = []
-        for item in items where seen.insert(item).inserted {
-            result.append(item)
-        }
-        return result
     }
 
     private mutating func recordWarnings(_ items: [ScopedWarning]) {

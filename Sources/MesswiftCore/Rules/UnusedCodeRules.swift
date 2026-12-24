@@ -88,14 +88,12 @@ enum UnusedMemberEvaluator {
     static func evaluatePrivateFields(project: ProjectFacts, context: RuleContext) -> [Violation] {
         var violations: [Violation] = []
         for type in project.types where type.kind != .protocolDecl && !type.conformsToSynthesizedProtocol {
-            let methodNames = Set(type.methods.map(\.name))
             for field in type.fields where isCheckablePrivateField(field) {
                 let fieldFile = field.file.isEmpty ? type.primarySpan.file : field.file
                 if !isPrivateFieldUsed(
                     field,
                     inFile: fieldFile,
                     on: type,
-                    methodNames: methodNames,
                     in: project
                 ) {
                     let span = SourceSpan(file: fieldFile, beginLine: field.line, endLine: field.line, effectiveLines: 1)
@@ -164,7 +162,15 @@ enum UnusedMemberEvaluator {
             }
             prefix = enclosingPrefix(of: prefix)
         }
-        return protocolMethods[ProtocolKey(module: module, name: inherited)] ?? []
+        if let direct = protocolMethods[ProtocolKey(module: module, name: inherited)] {
+            return direct
+        }
+        let modulePrefix = "\(module)."
+        if inherited.hasPrefix(modulePrefix) {
+            let stripped = String(inherited.dropFirst(modulePrefix.count))
+            return protocolMethods[ProtocolKey(module: module, name: stripped)] ?? []
+        }
+        return []
     }
 
     private static func enclosingPrefix(of qualifiedName: String) -> String {
@@ -182,19 +188,21 @@ enum UnusedMemberEvaluator {
         _ field: FieldFacts,
         inFile fieldFile: String,
         on type: TypeFacts,
-        methodNames: Set<String>,
         in project: ProjectFacts
     ) -> Bool {
         if type.readMemberNames.contains(field.name) {
             return true
         }
-        if !methodNames.contains(field.name), type.calledMemberNames.contains(field.name) {
+        if field.isCallable, type.calledMemberNames.contains(field.name) {
             return true
         }
         guard field.access == .fileprivate else {
             return false
         }
-        return project.referencedMembersByFile[fieldFile]?.contains(field.name) == true
+        let fileRefs = field.isCallable
+            ? project.referencedMembersByFile[fieldFile]
+            : project.referencedPropertiesByFile[fieldFile]
+        return fileRefs?.contains(field.name) == true
     }
 
     private static func isCheckablePrivateMethod(_ method: FunctionFacts) -> Bool {

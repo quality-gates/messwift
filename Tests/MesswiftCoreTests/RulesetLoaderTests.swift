@@ -632,3 +632,47 @@ private func writeXML(_ xml: String, to url: URL) throws {
     #expect(loadedDiamond.rules.map(\.descriptor.name) == ["CyclomaticComplexity"])
     #expect(loadedDiamond.warnings == [#"rule CyclomaticComplexity has no property "bogusProp"; ignored"#])
 }
+
+@Test func diamondWithDistinctIrrelevantExcludesExpandsLinearly() throws {
+    let dir = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let leaf = dir.appendingPathComponent("e0.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Leaf">
+            <rule ref="codesize/CyclomaticComplexity"/>
+            <rule ref="codesize/NPathComplexity"/>
+        </ruleset>
+        """,
+        to: leaf
+    )
+    for level in 1...10 {
+        let prev = "e\(level - 1).xml"
+        let current = dir.appendingPathComponent("e\(level).xml")
+        try writeXML(
+            """
+            <?xml version="1.0"?>
+            <ruleset name="Excluded Diamond \(level)">
+                <rule ref="\(prev)">
+                    <exclude name="Irrelevant\(level)A"/>
+                </rule>
+                <rule ref="\(prev)">
+                    <exclude name="Irrelevant\(level)B"/>
+                </rule>
+            </ruleset>
+            """,
+            to: current
+        )
+    }
+
+    let top = dir.appendingPathComponent("e10.xml")
+    let clock = ContinuousClock()
+    var loaded = LoadedRuleSet(rules: [])
+    let elapsed = try clock.measure {
+        loaded = try RulesetLoader.load(spec: top.path)
+    }
+    #expect(loaded.rules.map(\.descriptor.name) == ["CyclomaticComplexity", "NPathComplexity"])
+    #expect(elapsed < .seconds(2))
+}

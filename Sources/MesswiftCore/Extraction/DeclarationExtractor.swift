@@ -184,11 +184,45 @@ enum DeclarationExtractor {
             typeFragments: accumulator.typeFragments,
             freeFunctions: accumulator.freeFunctions,
             globals: accumulator.globals,
-            mutatedIdentifiers: refs.mutatedIdentifiers,
-            mutatedQualifiedMembers: refs.mutatedQualifiedMembers,
-            referencedMemberNames: refs.referencedMemberNames,
-            typeQualifiedCalls: refs.typeQualifiedCalls
+            references: FileReferenceFacts(
+                mutatedIdentifiers: refs.mutatedIdentifiers,
+                mutatedQualifiedMembers: refs.mutatedQualifiedMembers,
+                referencedMemberNames: refs.referencedMemberNames,
+                referencedPropertyNames: refs.referencedPropertyNames,
+                typeQualifiedCalls: refs.typeQualifiedCalls
+            )
         )
+    }
+
+    static func isCallableBinding(_ binding: PatternBindingSyntax) -> Bool {
+        if let type = binding.typeAnnotation?.type, isFunctionType(type) {
+            return true
+        }
+        if let initializer = binding.initializer?.value, initializer.is(ClosureExprSyntax.self) {
+            return true
+        }
+        return false
+    }
+
+    private static func isFunctionType(_ type: TypeSyntax) -> Bool {
+        if type.is(FunctionTypeSyntax.self) {
+            return true
+        }
+        if let optional = type.as(OptionalTypeSyntax.self) {
+            return isFunctionType(optional.wrappedType)
+        }
+        if let implicit = type.as(ImplicitlyUnwrappedOptionalTypeSyntax.self) {
+            return isFunctionType(implicit.wrappedType)
+        }
+        if let attributed = type.as(AttributedTypeSyntax.self) {
+            return isFunctionType(attributed.baseType)
+        }
+        if let tuple = type.as(TupleTypeSyntax.self),
+           tuple.elements.count == 1,
+           let only = tuple.elements.first {
+            return isFunctionType(only.type)
+        }
+        return false
     }
 
     static func isStoredBinding(_ binding: PatternBindingSyntax) -> Bool {
@@ -279,8 +313,15 @@ struct TypeMemberAccumulator {
 }
 
 enum TypeFragmentBuilder {
+    private struct MemberScope {
+        let ownerKey: TypeKey
+        let defaultAccess: AccessLevel
+        let genericParams: Set<String>
+    }
+
     static func build(
         header: TypeHeader,
+        enclosingGenericParams: Set<String> = [],
         context: ExtractionContext,
         accumulator: inout DeclarationAccumulator
     ) {
@@ -292,22 +333,29 @@ enum TypeFragmentBuilder {
         )
         let inherited = CouplingScanner.collectInheritedNames(from: header.clauses.inheritance)
         let synthesized = CouplingScanner.conformsToSynthesizedProtocol(inherited)
-        let genericParameterNames = CouplingScanner.collectGenericParamNames(from: header.clauses.genericParams)
+        let genericParameterNames = enclosingGenericParams.union(
+            CouplingScanner.collectGenericParamNames(from: header.clauses.genericParams)
+        )
         let shortName = header.qualifiedName.split(separator: ".").last.map(String.init) ?? header.qualifiedName
         let coupled = CouplingScanner.scanTypeCoupling(
             members: header.memberBlock,
             inheritance: header.clauses.inheritance,
             genericParams: header.clauses.genericParams,
             genericWhere: header.clauses.genericWhere,
+            enclosingGenericParams: enclosingGenericParams,
             excluding: [header.qualifiedName, shortName]
         )
         let defaultAccess = defaultMemberAccess(for: header)
+        let scope = MemberScope(
+            ownerKey: key,
+            defaultAccess: defaultAccess,
+            genericParams: genericParameterNames
+        )
 
         var members = TypeMemberAccumulator()
         processMemberList(
             header.memberBlock.members,
-            ownerKey: key,
-            defaultAccess: defaultAccess,
+            scope: scope,
             context: context,
             members: &members,
             accumulator: &accumulator
@@ -342,8 +390,7 @@ enum TypeFragmentBuilder {
 
     private static func processMemberList(
         _ list: MemberBlockItemListSyntax,
-        ownerKey: TypeKey,
-        defaultAccess: AccessLevel,
+        scope: MemberScope,
         context: ExtractionContext,
         members: inout TypeMemberAccumulator,
         accumulator: inout DeclarationAccumulator
@@ -351,8 +398,7 @@ enum TypeFragmentBuilder {
         for item in list {
             processMember(
                 item.decl,
-                ownerKey: ownerKey,
-                defaultAccess: defaultAccess,
+                scope: scope,
                 context: context,
                 members: &members,
                 accumulator: &accumulator
@@ -362,8 +408,7 @@ enum TypeFragmentBuilder {
 
     private static func processMember(
         _ decl: DeclSyntax,
-        ownerKey: TypeKey,
-        defaultAccess: AccessLevel,
+        scope: MemberScope,
         context: ExtractionContext,
         members: inout TypeMemberAccumulator,
         accumulator: inout DeclarationAccumulator
@@ -373,8 +418,7 @@ enum TypeFragmentBuilder {
                 if case .decls(let nested) = clause.elements {
                     processMemberList(
                         nested,
-                        ownerKey: ownerKey,
-                        defaultAccess: defaultAccess,
+                        scope: scope,
                         context: context,
                         members: &members,
                         accumulator: &accumulator
@@ -385,17 +429,22 @@ enum TypeFragmentBuilder {
         }
         if let nested = TypeHeaderFactory.make(
             from: decl,
-            parentPrefix: ownerKey.qualifiedName,
+            parentPrefix: scope.ownerKey.qualifiedName,
             context: context
         ) {
-            build(header: nested, context: context, accumulator: &accumulator)
+            build(
+                header: nested,
+                enclosingGenericParams: scope.genericParams,
+                context: context,
+                accumulator: &accumulator
+            )
             return
         }
         if let variable = decl.as(VariableDeclSyntax.self) {
             extractProperty(
                 variable,
-                ownerKey: ownerKey,
-                defaultAccess: defaultAccess,
+                ownerKey: scope.ownerKey,
+                defaultAccess: scope.defaultAccess,
                 context: context,
                 members: &members,
                 accumulator: &accumulator
@@ -404,8 +453,8 @@ enum TypeFragmentBuilder {
         }
         extractCallableMember(
             decl,
-            ownerKey: ownerKey,
-            defaultAccess: defaultAccess,
+            ownerKey: scope.ownerKey,
+            defaultAccess: scope.defaultAccess,
             context: context,
             members: &members
         )
@@ -426,6 +475,7 @@ enum TypeFragmentBuilder {
 
         for binding in variable.bindings {
             let isStored = DeclarationExtractor.isStoredBinding(binding)
+            let isCallable = isStored && DeclarationExtractor.isCallableBinding(binding)
             let names = PatternNameExtractor.names(from: binding.pattern, converter: context.converter)
             for (name, line) in names {
                 members.fields.append(
@@ -436,7 +486,8 @@ enum TypeFragmentBuilder {
                         isStatic: isStatic,
                         isMutable: isMutable,
                         isStored: isStored,
-                        file: context.path
+                        file: context.path,
+                        isCallable: isCallable
                     )
                 )
                 if isStatic && isMutable && isStored {
@@ -522,13 +573,8 @@ enum TypeFragmentBuilder {
                 defaultAccess: defaultAccess,
                 context: context
             )
-            for (index, item) in results.enumerated() {
-                let (facts, usageResult) = item
-                if index == 0 {
-                    members.methods.append(facts)
-                } else {
-                    members.propertyAccessors.append(facts)
-                }
+            for (facts, usageResult) in results {
+                members.propertyAccessors.append(facts)
                 members.readMemberNames.formUnion(usageResult.readMemberNames)
                 members.calledMemberNames.formUnion(usageResult.calledMemberNames)
             }

@@ -4,6 +4,7 @@ struct FileReferenceSummary {
     var mutatedIdentifiers: Set<String> = []
     var mutatedQualifiedMembers: Set<String> = []
     var referencedMemberNames: Set<String> = []
+    var referencedPropertyNames: Set<String> = []
     var typeQualifiedCalls: Set<String> = []
 }
 
@@ -91,25 +92,66 @@ enum FileReferenceScanner {
         into summary: inout FileReferenceSummary
     ) {
         if let member = node.as(MemberAccessExprSyntax.self) {
-            summary.referencedMemberNames.insert(member.declName.baseName.text)
+            let name = member.declName.baseName.text
+            summary.referencedMemberNames.insert(name)
+            if !CallReferenceScanner.isDirectCallTarget(member) {
+                summary.referencedPropertyNames.insert(name)
+            }
             return
         }
         if let keyPath = node.as(KeyPathExprSyntax.self) {
             for component in keyPath.components {
                 if case .property(let prop) = component.component {
-                    summary.referencedMemberNames.insert(prop.declName.baseName.text)
+                    let name = prop.declName.baseName.text
+                    summary.referencedMemberNames.insert(name)
+                    summary.referencedPropertyNames.insert(name)
                 }
             }
             return
         }
         if let call = node.as(FunctionCallExprSyntax.self) {
-            recordTypeQualifiedCall(call, into: &summary)
+            CallReferenceScanner.recordTypeQualifiedCall(call, into: &summary)
             return
         }
         FileMutationScanner.inspectMutation(node, enclosingType: enclosingType, into: &summary)
     }
 
-    private static func recordTypeQualifiedCall(
+    private static func updatedEnclosingType(for node: Syntax, current: String?) -> String? {
+        guard let name = declaredTypeName(of: node) else { return current }
+        if let current {
+            return "\(current).\(name)"
+        }
+        return name
+    }
+
+    private static func declaredTypeName(of node: Syntax) -> String? {
+        if let decl = node.as(ClassDeclSyntax.self) { return decl.name.text }
+        if let decl = node.as(StructDeclSyntax.self) { return decl.name.text }
+        if let decl = node.as(EnumDeclSyntax.self) { return decl.name.text }
+        if let decl = node.as(ActorDeclSyntax.self) { return decl.name.text }
+        if let decl = node.as(ProtocolDeclSyntax.self) { return decl.name.text }
+        if let decl = node.as(ExtensionDeclSyntax.self) { return decl.extendedType.trimmedDescription }
+        return nil
+    }
+}
+
+private enum CallReferenceScanner {
+    static func isDirectCallTarget(_ member: MemberAccessExprSyntax) -> Bool {
+        var current = Syntax(member)
+        while let parent = current.parent {
+            if let call = parent.as(FunctionCallExprSyntax.self) {
+                return call.calledExpression.id == current.id
+            }
+            if parent.is(OptionalChainingExprSyntax.self) || parent.is(ForceUnwrapExprSyntax.self) {
+                current = parent
+                continue
+            }
+            return false
+        }
+        return false
+    }
+
+    static func recordTypeQualifiedCall(
         _ call: FunctionCallExprSyntax,
         into summary: inout FileReferenceSummary
     ) {
@@ -134,24 +176,6 @@ enum FileReferenceScanner {
            first.isUppercase {
             return "\(parent).\(member.declName.baseName.text)"
         }
-        return nil
-    }
-
-    private static func updatedEnclosingType(for node: Syntax, current: String?) -> String? {
-        guard let name = declaredTypeName(of: node) else { return current }
-        if let current {
-            return "\(current).\(name)"
-        }
-        return name
-    }
-
-    private static func declaredTypeName(of node: Syntax) -> String? {
-        if let decl = node.as(ClassDeclSyntax.self) { return decl.name.text }
-        if let decl = node.as(StructDeclSyntax.self) { return decl.name.text }
-        if let decl = node.as(EnumDeclSyntax.self) { return decl.name.text }
-        if let decl = node.as(ActorDeclSyntax.self) { return decl.name.text }
-        if let decl = node.as(ProtocolDeclSyntax.self) { return decl.name.text }
-        if let decl = node.as(ExtensionDeclSyntax.self) { return decl.extendedType.trimmedDescription }
         return nil
     }
 }

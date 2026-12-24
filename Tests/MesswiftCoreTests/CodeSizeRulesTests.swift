@@ -808,3 +808,69 @@ private func makeStructWithMethods(count: Int, access: String = "", prefix: Stri
     #expect(violations[0].description.contains("NPath complexity of 256"))
 }
 
+@Test func subscriptAccessorOrderDoesNotChangeExcessiveClassComplexity() throws {
+    let getFirst = """
+    struct Table {
+        private var data: [Int] = []
+
+        subscript(index: Int) -> Int {
+            get {
+                if index < 0 { return 0 }
+                if index >= data.count { return -1 }
+                return data[index]
+            }
+            set {
+                if index >= 0 && index < data.count {
+                    data[index] = newValue
+                }
+            }
+        }
+    }
+    """
+
+    let setFirst = """
+    struct Table {
+        private var data: [Int] = []
+
+        subscript(index: Int) -> Int {
+            set {
+                if index >= 0 && index < data.count {
+                    data[index] = newValue
+                }
+            }
+            get {
+                if index < 0 { return 0 }
+                if index >= data.count { return -1 }
+                return data[index]
+            }
+        }
+    }
+    """
+
+    let getFirstViolations = try analyzeSingle(
+        getFirst,
+        ruleName: "ExcessiveClassComplexity",
+        overrides: ["maximum": "6"]
+    )
+    let setFirstViolations = try analyzeSingle(
+        setFirst,
+        ruleName: "ExcessiveClassComplexity",
+        overrides: ["maximum": "6"]
+    )
+    #expect(getFirstViolations.count == 1)
+    #expect(setFirstViolations.count == 1)
+    #expect(getFirstViolations[0].description == setFirstViolations[0].description)
+    #expect(getFirstViolations[0].description.contains("overall complexity of 6"))
+
+    #expect(try analyzeSingle(
+        getFirst,
+        ruleName: "ExcessiveClassComplexity",
+        overrides: ["maximum": "7"]
+    ).isEmpty)
+    #expect(try analyzeSingle(
+        setFirst,
+        ruleName: "ExcessiveClassComplexity",
+        overrides: ["maximum": "7"]
+    ).isEmpty)
+}
+

@@ -28,6 +28,7 @@ public struct FieldFacts: Sendable, Hashable {
     public let isStatic: Bool
     public let isMutable: Bool
     public let isStored: Bool
+    public let isCallable: Bool
 
     public init(
         name: String,
@@ -36,7 +37,8 @@ public struct FieldFacts: Sendable, Hashable {
         isStatic: Bool,
         isMutable: Bool,
         isStored: Bool,
-        file: String = ""
+        file: String = "",
+        isCallable: Bool = false
     ) {
         self.name = name
         self.file = file
@@ -45,6 +47,7 @@ public struct FieldFacts: Sendable, Hashable {
         self.isStatic = isStatic
         self.isMutable = isMutable
         self.isStored = isStored
+        self.isCallable = isCallable
     }
 }
 
@@ -336,6 +339,28 @@ public struct GlobalVarFacts: Sendable, Hashable {
     }
 }
 
+public struct FileReferenceFacts: Sendable, Hashable {
+    public let mutatedIdentifiers: Set<String>
+    public let mutatedQualifiedMembers: Set<String>
+    public let referencedMemberNames: Set<String>
+    public let referencedPropertyNames: Set<String>
+    public let typeQualifiedCalls: Set<String>
+
+    public init(
+        mutatedIdentifiers: Set<String> = [],
+        mutatedQualifiedMembers: Set<String> = [],
+        referencedMemberNames: Set<String> = [],
+        referencedPropertyNames: Set<String> = [],
+        typeQualifiedCalls: Set<String> = []
+    ) {
+        self.mutatedIdentifiers = mutatedIdentifiers
+        self.mutatedQualifiedMembers = mutatedQualifiedMembers
+        self.referencedMemberNames = referencedMemberNames
+        self.referencedPropertyNames = referencedPropertyNames
+        self.typeQualifiedCalls = typeQualifiedCalls
+    }
+}
+
 public struct FileFacts: Sendable, Hashable {
     public let path: String
     public let module: String
@@ -345,6 +370,7 @@ public struct FileFacts: Sendable, Hashable {
     public let mutatedIdentifiers: Set<String>
     public let mutatedQualifiedMembers: Set<String>
     public let referencedMemberNames: Set<String>
+    public let referencedPropertyNames: Set<String>
     public let typeQualifiedCalls: Set<String>
 
     public init(
@@ -353,20 +379,18 @@ public struct FileFacts: Sendable, Hashable {
         typeFragments: [TypeFragment] = [],
         freeFunctions: [FunctionFacts] = [],
         globals: [GlobalVarFacts] = [],
-        mutatedIdentifiers: Set<String> = [],
-        mutatedQualifiedMembers: Set<String> = [],
-        referencedMemberNames: Set<String> = [],
-        typeQualifiedCalls: Set<String> = []
+        references: FileReferenceFacts = FileReferenceFacts()
     ) {
         self.path = path
         self.module = module
         self.typeFragments = typeFragments
         self.freeFunctions = freeFunctions
         self.globals = globals
-        self.mutatedIdentifiers = mutatedIdentifiers
-        self.mutatedQualifiedMembers = mutatedQualifiedMembers
-        self.referencedMemberNames = referencedMemberNames
-        self.typeQualifiedCalls = typeQualifiedCalls
+        self.mutatedIdentifiers = references.mutatedIdentifiers
+        self.mutatedQualifiedMembers = references.mutatedQualifiedMembers
+        self.referencedMemberNames = references.referencedMemberNames
+        self.referencedPropertyNames = references.referencedPropertyNames
+        self.typeQualifiedCalls = references.typeQualifiedCalls
     }
 }
 
@@ -378,6 +402,7 @@ public struct ProjectFacts: Sendable {
     public let mutatedStaticMembersByModule: [String: Set<String>]
     public let protocolMethodsByProtocol: [ProtocolKey: Set<String>]
     public let referencedMembersByFile: [String: Set<String>]
+    public let referencedPropertiesByFile: [String: Set<String>]
 
     public init(
         files: [FileFacts],
@@ -386,7 +411,8 @@ public struct ProjectFacts: Sendable {
         mutatedGlobalsByModule: [String: Set<String>],
         mutatedStaticMembersByModule: [String: Set<String>],
         protocolMethodsByProtocol: [ProtocolKey: Set<String>],
-        referencedMembersByFile: [String: Set<String>]
+        referencedMembersByFile: [String: Set<String>],
+        referencedPropertiesByFile: [String: Set<String>] = [:]
     ) {
         self.files = files
         self.types = types
@@ -395,5 +421,6 @@ public struct ProjectFacts: Sendable {
         self.mutatedStaticMembersByModule = mutatedStaticMembersByModule
         self.protocolMethodsByProtocol = protocolMethodsByProtocol
         self.referencedMembersByFile = referencedMembersByFile
+        self.referencedPropertiesByFile = referencedPropertiesByFile
     }
 }

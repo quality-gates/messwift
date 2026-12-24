@@ -625,3 +625,36 @@ private func analyzeDesignMulti(
     )
     #expect(atTwo.isEmpty)
 }
+
+@Test func nestedTypeConstrainedExtensionExcludesEnclosingGenericParametersFromCoupling() throws {
+    let source = """
+    struct Outer<T> {
+        struct Inner {}
+    }
+
+    extension Outer.Inner where T == Payload {
+        func extract(_ value: T) -> Payload { value }
+    }
+    """
+
+    let facts = try SourceParser.parse(source: source, path: "Sources/Demo/Nested.swift").get()
+    let project = TypeMerger.merge(files: [facts])
+    let inner = try #require(project.types.first { $0.name == "Outer.Inner" })
+    #expect(inner.coupledTypes == ["Payload"])
+
+    let atOne = try analyzeDesignSingle(
+        source,
+        ruleName: "CouplingBetweenObjects",
+        overrides: ["maximum": "1"]
+    )
+    #expect(atOne.count == 1)
+    #expect(atOne[0].typeName == "Outer.Inner")
+    #expect(atOne[0].description.contains("value of 1."))
+
+    let atTwo = try analyzeDesignSingle(
+        source,
+        ruleName: "CouplingBetweenObjects",
+        overrides: ["maximum": "2"]
+    )
+    #expect(atTwo.isEmpty)
+}

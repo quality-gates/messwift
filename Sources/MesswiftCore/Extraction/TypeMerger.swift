@@ -13,7 +13,8 @@ public enum TypeMerger {
             mutatedGlobalsByModule: aggregates.mutatedGlobalsByModule,
             mutatedStaticMembersByModule: aggregates.mutatedStaticMembersByModule,
             protocolMethodsByProtocol: aggregates.protocolMethodsByProtocol,
-            referencedMembersByFile: aggregates.referencedMembersByFile
+            referencedMembersByFile: aggregates.referencedMembersByFile,
+            referencedPropertiesByFile: aggregates.referencedPropertiesByFile
         )
     }
 
@@ -33,6 +34,7 @@ public enum TypeMerger {
         var mutatedStaticMembersByModule: [String: Set<String>] = [:]
         var protocolMethodsByProtocol: [ProtocolKey: Set<String>] = [:]
         var referencedMembersByFile: [String: Set<String>] = [:]
+        var referencedPropertiesByFile: [String: Set<String>] = [:]
     }
 
     private static func resolveKeys(for fragments: [TypeFragment]) -> [TypeKey] {
@@ -95,11 +97,41 @@ public enum TypeMerger {
 
         return order.compactMap { key in
             guard let group = grouped[key], !group.isEmpty else { return nil }
-            return mergeGroup(key: key, fragments: group)
+            return mergeGroup(
+                key: key,
+                fragments: group,
+                inheritedGenerics: enclosingGenericParams(for: key, in: grouped)
+            )
         }
     }
 
-    private static func mergeGroup(key: TypeKey, fragments: [TypeFragment]) -> TypeFacts {
+    private static func enclosingGenericParams(
+        for key: TypeKey,
+        in grouped: [TypeKey: [TypeFragment]]
+    ) -> Set<String> {
+        var result: Set<String> = []
+        var prefix = enclosingPrefix(of: key.qualifiedName)
+        while !prefix.isEmpty {
+            let publicKey = TypeKey(module: key.module, qualifiedName: prefix, privateFile: nil)
+            for fragment in grouped[publicKey] ?? [] {
+                result.formUnion(fragment.genericParameterNames)
+            }
+            if let privateFile = key.privateFile {
+                let privateKey = TypeKey(module: key.module, qualifiedName: prefix, privateFile: privateFile)
+                for fragment in grouped[privateKey] ?? [] {
+                    result.formUnion(fragment.genericParameterNames)
+                }
+            }
+            prefix = enclosingPrefix(of: prefix)
+        }
+        return result
+    }
+
+    private static func mergeGroup(
+        key: TypeKey,
+        fragments: [TypeFragment],
+        inheritedGenerics: Set<String>
+    ) -> TypeFacts {
         let primary = fragments.first(where: { !$0.isExtension }) ?? fragments[0]
         let shortName = key.qualifiedName.split(separator: ".").last.map(String.init) ?? key.qualifiedName
 
@@ -108,7 +140,7 @@ public enum TypeMerger {
         var propertyAccessors: [FunctionFacts] = []
         var coupledTypes: Set<String> = []
         var inheritedTypes: Set<String> = []
-        var genericParameterNames: Set<String> = []
+        var genericParameterNames = inheritedGenerics
         var readMemberNames: Set<String> = []
         var calledMemberNames: Set<String> = []
         var synthesized = false
@@ -195,11 +227,14 @@ public enum TypeMerger {
             aggregates.mutatedGlobalsByModule[file.module, default: []].formUnion(file.mutatedIdentifiers)
             aggregates.mutatedStaticMembersByModule[file.module, default: []].formUnion(file.mutatedQualifiedMembers)
             var fileRefs = file.referencedMemberNames
+            var filePropRefs = file.referencedPropertyNames
             for fragment in file.typeFragments {
                 fileRefs.formUnion(fragment.readMemberNames)
                 fileRefs.formUnion(fragment.calledMemberNames)
+                filePropRefs.formUnion(fragment.readMemberNames)
             }
             aggregates.referencedMembersByFile[file.path, default: []].formUnion(fileRefs)
+            aggregates.referencedPropertiesByFile[file.path, default: []].formUnion(filePropRefs)
         }
         aggregates.protocolMethodsByProtocol = buildProtocolMethods(from: types)
         return aggregates
@@ -266,7 +301,17 @@ public enum TypeMerger {
             prefix = enclosingPrefix(of: prefix)
         }
         let topLevel = ProtocolKey(module: module, name: name)
-        return directMethods[topLevel] != nil ? topLevel : nil
+        if directMethods[topLevel] != nil {
+            return topLevel
+        }
+        let modulePrefix = "\(module)."
+        if name.hasPrefix(modulePrefix) {
+            let stripped = ProtocolKey(module: module, name: String(name.dropFirst(modulePrefix.count)))
+            if directMethods[stripped] != nil {
+                return stripped
+            }
+        }
+        return nil
     }
 
     private static func enclosingPrefix(of qualifiedName: String) -> String {
