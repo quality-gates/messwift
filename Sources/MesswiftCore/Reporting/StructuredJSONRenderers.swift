@@ -23,7 +23,8 @@ enum StructuredJSONRenderers {
 
     static func renderGitLab(_ report: AnalysisReport) throws -> Data {
         var issues: [GitLabIssuePayload] = report.violations.map { violation in
-            let seed = "\(violation.file):\(violation.beginLine):\(violation.rule):\(violation.description)"
+            let normalizedFile = MarkupEscaping.normalizedPath(violation.file)
+            let seed = "\(normalizedFile):\(violation.beginLine):\(violation.rule):\(violation.description)"
             return GitLabIssuePayload(
                 type: "issue",
                 checkName: violation.rule,
@@ -37,7 +38,8 @@ enum StructuredJSONRenderers {
             )
         }
         for error in report.errors {
-            let seed = "\(error.file):\(error.message)"
+            let normalizedFile = MarkupEscaping.normalizedPath(error.file)
+            let seed = "\(normalizedFile):\(error.message)"
             issues.append(
                 GitLabIssuePayload(
                     type: "issue",

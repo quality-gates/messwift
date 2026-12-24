@@ -99,6 +99,14 @@ enum MarkupEscaping {
         return String(repeating: "0", count: padding) + hex
     }
 
+    static func normalizedPath(_ raw: String) -> String {
+        var result = raw.replacingOccurrences(of: "\\", with: "/")
+        while result.hasPrefix("./") {
+            result = String(result.dropFirst(2))
+        }
+        return result
+    }
+
     static func groupConsecutiveByFile(_ violations: [Violation]) -> [FileViolationGroup] {
         var groups: [FileViolationGroup] = []
         var currentFile: String?

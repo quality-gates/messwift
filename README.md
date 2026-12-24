@@ -47,7 +47,7 @@ Start with `swift`. Add `opinionated` when you want the stricter checks the reco
 
 ```xml
 <ruleset name="team policy">
-  <exclude-pattern>*/Generated/*</exclude-pattern>
+  <exclude-pattern>**/Generated/**</exclude-pattern>
   <rule ref="swift">
     <exclude name="DevelopmentCodeFragment" />
   </rule>

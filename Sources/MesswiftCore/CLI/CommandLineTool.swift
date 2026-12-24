@@ -140,11 +140,11 @@ private enum CLIUsage {
           --enable, --only <list>        Run only these rules (comma-separated names).
           --disable <list>               Skip these rules (comma-separated names).
           --ignore-tests                 Skip *Tests.swift, *Test.swift, and Tests/ paths.
-          --strict                       Also report suppressed violations.
+          --strict                       Reserved for future source suppressions.
           --color                        Colorize text output.
           --verbose, -v                  Verbose diagnostics.
-          --ignore-errors-on-exit        Exit 0 even if parse errors occurred.
-          --ignore-violations-on-exit    Exit 0 even if violations were found.
+          --ignore-errors-on-exit        Do not exit 3 on parse errors.
+          --ignore-violations-on-exit    Do not exit 2 on violations.
           --version                      Print version.
           --help, -h                     Show this help.
 

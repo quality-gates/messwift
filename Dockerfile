@@ -4,6 +4,7 @@ WORKDIR /src
 COPY Package.swift Package.resolved ./
 RUN swift package resolve
 COPY Sources ./Sources
+COPY Tests ./Tests
 RUN swift build -c release --product messwift
 
 FROM swift:6.0-noble-slim

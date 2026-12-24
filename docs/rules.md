@@ -4,13 +4,13 @@ Pass rulesets by name (comma-separated) or pass a path to a PHPMD-format ruleset
 
 ## Built-in rulesets
 
-| Ruleset | Rules | Purpose |
-| :--- | :---: | :--- |
-| `swift` | 21 | Recommended low-noise default. Combines `codesize`, `design` (excluding `ExitExpression`, `CountInLoopExpression`, `GlobalVariable`), and `unusedcode` (excluding `UnusedFormalParameter`). |
-| `codesize` | 13 | Complexity, length, nesting, parameter count, return arity, and type size rules. |
-| `design` | 8 | Cohesion, coupling, mutable globals, empty catch blocks, debug calls, loop counts, and exit calls. |
-| `unusedcode` | 4 | Dead private stored properties, private methods, local variables, and formal parameters. |
-| `opinionated` | 4 | Opt-in stricter band containing the four rules omitted from `swift`: `ExitExpression`, `CountInLoopExpression`, `GlobalVariable`, and `UnusedFormalParameter`. |
+| Ruleset | Membership | Purpose |
+| :--- | :--- | :--- |
+| `swift` | `codesize`, `design` (excluding `ExitExpression`, `CountInLoopExpression`, `GlobalVariable`), and `unusedcode` (excluding `UnusedFormalParameter`). | Recommended low-noise default. |
+| `codesize` | `CyclomaticComplexity`, `NPathComplexity`, `ExcessiveMethodLength`, `ExcessiveClassLength`, `ExcessiveParameterList`, `ExcessivePublicCount`, `TooManyFields`, `TooManyMethods`, `TooManyPublicMethods`, `ExcessiveClassComplexity`, `NestingDepth`, `CognitiveComplexity`, `ExcessiveReturnCount`. | Complexity, length, nesting, parameter count, return arity, and type size rules. |
+| `design` | `ExitExpression`, `GotoStatement`, `CountInLoopExpression`, `DevelopmentCodeFragment`, `EmptyCatchBlock`, `CouplingBetweenObjects`, `GlobalVariable`, `LackOfCohesionOfMethods`. | Cohesion, coupling, mutable globals, empty catch blocks, debug calls, loop counts, and exit calls. |
+| `unusedcode` | `UnusedPrivateField`, `UnusedLocalVariable`, `UnusedPrivateMethod`, `UnusedFormalParameter`. | Dead private stored properties, private methods, local variables, and formal parameters. |
+| `opinionated` | `ExitExpression`, `CountInLoopExpression`, `GlobalVariable`, `UnusedFormalParameter`. | Opt-in stricter band containing the rules omitted from `swift`. |
 
 ## Code Size rules (`codesize`)
 
@@ -32,6 +32,8 @@ All `codesize` rules default to priority `3`.
 | `CognitiveComplexity` | `reportLevel` | `20` | `>=` | Functions, methods, initializers, subscripts (SonarSource algorithm) |
 | `ExcessiveReturnCount` | `maxresults` | `3` | `>` | Functions and methods returning tuples with more than `maxresults` elements |
 
+`CyclomaticComplexity` accepts `showClassesComplexity` for PHPMD compatibility (mirroring `messgo`). Per-type aggregate complexity is reported by `ExcessiveClassComplexity`.
+
 ## Design rules (`design`)
 
 | Rule | Priority | Property | Default | Trigger / Semantics |
@@ -42,7 +44,7 @@ All `codesize` rules default to priority `3`.
 | `DevelopmentCodeFragment` | `2` | `unwanted-functions`, `ignore-namespaces` | `print,debugPrint,dump,NSLog`, `false` | Flags debug calls inside callables, including `Swift.` and `Foundation.` qualified calls. |
 | `EmptyCatchBlock` | `2` | — | — | Flags `catch` clauses with zero statements, including comment-only catch bodies. |
 | `CouplingBetweenObjects` | `2` | `maximum` | `13` (`>=`) | Counts distinct non-builtin external types referenced in property types, method signatures, inheritance clauses, and generic arguments. Excludes Swift standard library primitives, core protocols, generic type parameters, and self-references. |
-| `GlobalVariable` | `2` | `report-immutable` | `false` | Mutation-aware across the module. Flags top-level `var` and `static var` declarations mutated anywhere in the module. `let` and `static let` never fire. Set `report-immutable=true` to flag unmutated `var` declarations as well. |
+| `GlobalVariable` | `2` | `report-immutable` | `false` | Mutation-aware across the module. Flags top-level `var` and `static var` declarations mutated anywhere in the module. Mutation tracking covers syntax-level assignments, compound assignments, and `inout` (`&x`) expressions, without type-inferred mutating method calls such as `.append()`. `let` and `static let` never fire. Set `report-immutable=true` to flag unmutated `var` declarations as well. |
 | `LackOfCohesionOfMethods` | `2` | `maximum` | `1` (`>`) | Computes LCOM4 connected components across instance methods linked by shared stored properties or intra-type calls. Excludes `init`, `deinit`, `static` methods, pure stateless helpers, and trivial single-field accessors (while counting calls to trivial accessors as uses of their wrapped field). |
 
 ## Unused Code rules (`unusedcode`)

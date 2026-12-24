@@ -12,6 +12,7 @@ struct RuleCandidate {
 
 enum RuleCandidateBuilder {
     struct BuildResult {
+        let ruleName: String
         let candidate: RuleCandidate?
         let warnings: [String]
     }
@@ -19,35 +20,24 @@ enum RuleCandidateBuilder {
     static func build(
         from definition: ParsedRuleDef,
         setName: String,
-        overrideSpec: ParsedRuleOverride,
         kind: RuleCandidateKind,
-        filter: inout RuleSelectionFilter
+        verbose: Bool
     ) -> BuildResult {
         let entry = RuleCatalog.entry(named: definition.phpmdClass)
         let ruleName = resolveRuleName(definition: definition, entry: entry)
-        let priority = overrideSpec.priority ?? definition.priority ?? 3
+        let priority = definition.priority ?? 3
 
         guard let entry else {
-            let warnings = filter.options.verbose
+            let warnings = verbose
                 ? ["skipping unimplemented rule \(ruleName) (\(definition.phpmdClass))"]
                 : []
-            return BuildResult(candidate: nil, warnings: warnings)
-        }
-
-        guard filter.withinPriority(priority) else {
-            return BuildResult(candidate: nil, warnings: [])
-        }
-        filter.markLoaded(ruleName)
-
-        guard filter.selects(ruleName) else {
-            return BuildResult(candidate: nil, warnings: [])
+            return BuildResult(ruleName: ruleName, candidate: nil, warnings: warnings)
         }
 
         let ruleSetName = effectiveRuleSetName(definition: definition, setName: setName, entry: entry)
         let mergedProperties = mergeProperties(
             defaults: entry.descriptor.defaultProperties,
-            definition: definition.properties,
-            overrideProps: overrideSpec.properties
+            overrides: definition.properties
         )
         let descriptor = buildDescriptor(
             entry: entry,
@@ -62,14 +52,40 @@ enum RuleCandidateBuilder {
             properties: mergedProperties,
             evaluator: entry.evaluator
         )
-        let checkedProps = overrideSpec.properties.isEmpty ? definition.properties : overrideSpec.properties
         let warnings = unknownPropertyWarnings(
             ruleName: ruleName,
             known: entry.descriptor.knownProperties,
-            properties: checkedProps
+            properties: definition.properties
         )
         let candidate = RuleCandidate(rule: configured, phpmdClass: definition.phpmdClass, kind: kind)
-        return BuildResult(candidate: candidate, warnings: warnings)
+        return BuildResult(ruleName: ruleName, candidate: candidate, warnings: warnings)
+    }
+
+    static func applyOverride(
+        _ overrideSpec: ParsedRuleOverride,
+        to candidate: RuleCandidate,
+        kind: RuleCandidateKind
+    ) -> (candidate: RuleCandidate, warnings: [String]) {
+        let existing = candidate.rule
+        let priority = overrideSpec.priority ?? existing.priority
+        let properties = mergeProperties(
+            defaults: existing.properties,
+            overrides: overrideSpec.properties
+        )
+        let configured = ConfiguredRule(
+            descriptor: existing.descriptor,
+            ruleSetName: existing.ruleSetName,
+            priority: priority,
+            properties: properties,
+            evaluator: existing.evaluator
+        )
+        let warnings = unknownPropertyWarnings(
+            ruleName: configured.descriptor.name,
+            known: configured.descriptor.knownProperties,
+            properties: overrideSpec.properties
+        )
+        let updated = RuleCandidate(rule: configured, phpmdClass: candidate.phpmdClass, kind: kind)
+        return (updated, warnings)
     }
 
     private static func resolveRuleName(definition: ParsedRuleDef, entry: RuleEntry?) -> String {
@@ -120,14 +136,10 @@ enum RuleCandidateBuilder {
 
     private static func mergeProperties(
         defaults: RuleProperties,
-        definition: [ParsedProperty],
-        overrideProps: [ParsedProperty]
+        overrides: [ParsedProperty]
     ) -> RuleProperties {
         var values = defaults.values
-        for prop in definition {
-            values[prop.name] = prop.value
-        }
-        for prop in overrideProps {
+        for prop in overrides {
             values[prop.name] = prop.value
         }
         return RuleProperties(values)
@@ -154,13 +166,24 @@ enum RuleCandidateBuilder {
 
 struct RuleSelectionFilter {
     let options: RulesetLoadOptions
-    private var loadedNames: Set<String> = []
 
     init(options: RulesetLoadOptions) {
         self.options = options
     }
 
-    func withinPriority(_ priority: Int) -> Bool {
+    func apply(to rules: [ConfiguredRule]) -> (rules: [ConfiguredRule], warnings: [String]) {
+        let availableNames = Set(rules.map(\.descriptor.name))
+        let selected = rules.filter { rule in
+            withinPriority(rule.priority) && selects(rule.descriptor.name)
+        }
+        let warnings = collectWarnings(
+            selectedCount: selected.count,
+            availableNames: availableNames
+        )
+        return (selected, warnings)
+    }
+
+    private func withinPriority(_ priority: Int) -> Bool {
         if options.minPriority > 0 && priority > options.minPriority {
             return false
         }
@@ -170,18 +193,14 @@ struct RuleSelectionFilter {
         return true
     }
 
-    func selects(_ name: String) -> Bool {
+    private func selects(_ name: String) -> Bool {
         if !options.enable.isEmpty && !options.enable.contains(name) {
             return false
         }
         return !options.disable.contains(name)
     }
 
-    mutating func markLoaded(_ name: String) {
-        loadedNames.insert(name)
-    }
-
-    func collectWarnings(selectedCount: Int) -> [String] {
+    private func collectWarnings(selectedCount: Int, availableNames: Set<String>) -> [String] {
         guard !options.enable.isEmpty || !options.disable.isEmpty else {
             return []
         }
@@ -194,7 +213,7 @@ struct RuleSelectionFilter {
         }
         var seen: Set<String> = []
         for name in options.enable + options.disable {
-            guard !loadedNames.contains(name), seen.insert(name).inserted else {
+            guard !availableNames.contains(name), seen.insert(name).inserted else {
                 continue
             }
             warnings.append("no rule named \"\(name)\" (check --enable/--only/--disable)")
@@ -210,6 +229,10 @@ enum RulesetMerger {
     }
 
     static func merge(_ candidates: [RuleCandidate]) throws -> [ConfiguredRule] {
+        try mergeCandidates(candidates).map(\.rule)
+    }
+
+    static func mergeCandidates(_ candidates: [RuleCandidate]) throws -> [RuleCandidate] {
         var selectedByName: [String: SelectedSlot] = [:]
 
         for (index, incoming) in candidates.enumerated() {
@@ -225,7 +248,7 @@ enum RulesetMerger {
 
         return selectedByName.values
             .sorted { $0.order < $1.order }
-            .map(\.candidate.rule)
+            .map(\.candidate)
     }
 
     private static func mergePair(

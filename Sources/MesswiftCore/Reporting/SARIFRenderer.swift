@@ -4,6 +4,9 @@ enum SARIFRenderer {
     private static let schemaURI = "https://json.schemastore.org/sarif-2.1.0.json"
     private static let sarifVersion = "2.1.0"
     private static let forbiddenURIChars: Set<Character> = [" ", "\t", "\r", "\n"]
+    private static let uriPathAllowed = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+,;=@/"
+    )
 
     static func render(_ report: AnalysisReport) throws -> Data {
         let rules = buildRules(from: report.violations)
@@ -58,7 +61,7 @@ enum SARIFRenderer {
             : nil
         let location = SARIFLocation(
             physicalLocation: SARIFPhysicalLocation(
-                artifactLocation: SARIFArtifactLocation(uri: violation.file),
+                artifactLocation: SARIFArtifactLocation(uri: encodeArtifactURI(violation.file)),
                 region: region
             )
         )
@@ -73,7 +76,7 @@ enum SARIFRenderer {
     private static func buildErrorResult(_ error: ProcessingError) -> SARIFResult {
         let location = SARIFLocation(
             physicalLocation: SARIFPhysicalLocation(
-                artifactLocation: SARIFArtifactLocation(uri: error.file),
+                artifactLocation: SARIFArtifactLocation(uri: encodeArtifactURI(error.file)),
                 region: nil
             )
         )
@@ -83,6 +86,11 @@ enum SARIFRenderer {
             message: SARIFMessage(text: error.message),
             locations: [location]
         )
+    }
+
+    static func encodeArtifactURI(_ path: String) -> String {
+        let normalized = path.replacingOccurrences(of: "\\", with: "/")
+        return normalized.addingPercentEncoding(withAllowedCharacters: uriPathAllowed) ?? normalized
     }
 
     static func validatedHelpURI(_ raw: String) -> String? {

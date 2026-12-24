@@ -120,4 +120,11 @@ enum RulesetTarget: Hashable {
             return ruleName
         }
     }
+
+    var isBuiltin: Bool {
+        if case .builtin = self {
+            return true
+        }
+        return false
+    }
 }

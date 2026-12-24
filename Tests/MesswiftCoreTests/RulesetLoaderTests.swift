@@ -363,3 +363,164 @@ private func writeXML(_ xml: String, to url: URL) throws {
     #expect(disabledSingle.warnings.contains { $0.contains("no rules selected") })
     #expect(disabledSingle.warnings.contains { $0.contains(#"no rule named "NonExistentFilter""#) })
 }
+
+@Test func priorityFilteringRunsAfterMergingXMLOverrides() throws {
+    let dir = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let demoted = dir.appendingPathComponent("demoted.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Demote Debug">
+            <rule ref="design"/>
+            <rule ref="design/DevelopmentCodeFragment">
+                <priority>4</priority>
+            </rule>
+        </ruleset>
+        """,
+        to: demoted
+    )
+
+    let filtered = try RulesetLoader.load(
+        spec: demoted.path,
+        options: RulesetLoadOptions(minPriority: 2)
+    )
+    let names = Set(filtered.rules.map(\.descriptor.name))
+    #expect(!names.contains("DevelopmentCodeFragment"))
+    #expect(names.contains("ExitExpression"))
+    #expect(names.contains("CouplingBetweenObjects"))
+
+    let filteredWithEnable = try RulesetLoader.load(
+        spec: demoted.path,
+        options: RulesetLoadOptions(
+            minPriority: 2,
+            enable: ["DevelopmentCodeFragment", "GhostRule"],
+            verbose: true
+        )
+    )
+    #expect(filteredWithEnable.rules.isEmpty)
+    #expect(filteredWithEnable.warnings.contains { $0.contains("no rules selected") })
+    #expect(filteredWithEnable.warnings.contains { $0.contains(#"no rule named "GhostRule""#) })
+    #expect(!filteredWithEnable.warnings.contains { $0.contains(#"no rule named "DevelopmentCodeFragment""#) })
+}
+
+@Test func nestedXMLExclusionsAndOverridesComposeCleanly() throws {
+    let dir = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let innerSingles = dir.appendingPathComponent("inner-singles.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Inner Singles">
+            <rule ref="codesize/CyclomaticComplexity"/>
+            <rule ref="codesize/NPathComplexity"/>
+        </ruleset>
+        """,
+        to: innerSingles
+    )
+
+    let outerExcluding = dir.appendingPathComponent("outer-excluding.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Outer Excluding">
+            <rule ref="inner-singles.xml">
+                <exclude name="CyclomaticComplexity"/>
+            </rule>
+        </ruleset>
+        """,
+        to: outerExcluding
+    )
+
+    let excludedLoaded = try RulesetLoader.load(spec: outerExcluding.path)
+    #expect(excludedLoaded.rules.map(\.descriptor.name) == ["NPathComplexity"])
+
+    let innerWithOverride = dir.appendingPathComponent("inner-override.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Inner Override">
+            <rule ref="codesize"/>
+            <rule ref="codesize/ExcessiveMethodLength">
+                <properties>
+                    <property name="minimum" value="15"/>
+                </properties>
+            </rule>
+        </ruleset>
+        """,
+        to: innerWithOverride
+    )
+
+    let outerReplacingOverride = dir.appendingPathComponent("outer-replace.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Outer Replace">
+            <rule ref="inner-override.xml"/>
+            <rule ref="codesize/ExcessiveMethodLength">
+                <properties>
+                    <property name="minimum" value="20"/>
+                </properties>
+            </rule>
+        </ruleset>
+        """,
+        to: outerReplacingOverride
+    )
+
+    let replaced = try RulesetLoader.load(spec: outerReplacingOverride.path)
+    let replacedMethodLen = try #require(
+        replaced.rules.first { $0.descriptor.name == "ExcessiveMethodLength" }
+    )
+    #expect(replacedMethodLen.properties.int("minimum", default: 0) == 20)
+
+    let outerMergedPriority = dir.appendingPathComponent("outer-merge-priority.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Outer Merge Priority">
+            <rule ref="inner-override.xml"/>
+            <rule ref="inner-override.xml/ExcessiveMethodLength">
+                <priority>2</priority>
+            </rule>
+        </ruleset>
+        """,
+        to: outerMergedPriority
+    )
+
+    let mergedPriority = try RulesetLoader.load(spec: outerMergedPriority.path)
+    let mergedMethodLen = try #require(
+        mergedPriority.rules.first { $0.descriptor.name == "ExcessiveMethodLength" }
+    )
+    #expect(mergedMethodLen.priority == 2)
+    #expect(mergedMethodLen.properties.int("minimum", default: 0) == 15)
+
+    let topA = dir.appendingPathComponent("top-a.xml")
+    let topB = dir.appendingPathComponent("top-b.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Top A">
+            <rule ref="codesize/CyclomaticComplexity">
+                <properties><property name="reportLevel" value="12"/></properties>
+            </rule>
+        </ruleset>
+        """,
+        to: topA
+    )
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Top B">
+            <rule ref="codesize/CyclomaticComplexity">
+                <properties><property name="reportLevel" value="20"/></properties>
+            </rule>
+        </ruleset>
+        """,
+        to: topB
+    )
+    #expect(throws: RulesetError.conflictingOverrides(rule: "CyclomaticComplexity")) {
+        try RulesetLoader.load(spec: "\(topA.path),\(topB.path)")
+    }
+}

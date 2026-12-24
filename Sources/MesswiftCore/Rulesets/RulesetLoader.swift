@@ -10,7 +10,7 @@ public enum RulesetLoader {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
 
-        var expander = RulesetExpander(filter: RuleSelectionFilter(options: options))
+        var expander = RulesetExpander(options: options)
         for token in tokens {
             try expander.loadTopLevel(token)
         }
@@ -18,68 +18,25 @@ public enum RulesetLoader {
     }
 }
 
-private struct ExpansionRequest {
-    let target: RulesetTarget
-    let wantRule: String?
-    let excluded: Set<String>
-    let overrideSpec: ParsedRuleOverride
-    let kind: RuleCandidateKind
-
-    func childRequest(for refSpec: ParsedRuleRef, target: RulesetTarget) -> ExpansionRequest {
-        let effectiveWant = target.ruleName ?? wantRule
-        return ExpansionRequest(
-            target: target,
-            wantRule: effectiveWant,
-            excluded: excluded.union(refSpec.excludes),
-            overrideSpec: resolveChildOverride(refSpec: refSpec, wantRule: effectiveWant),
-            kind: resolveChildKind(refSpec: refSpec, targetRule: target.ruleName)
-        )
-    }
-
-    private func resolveChildKind(
-        refSpec: ParsedRuleRef,
-        targetRule: String?
-    ) -> RuleCandidateKind {
-        if kind == .override {
-            return .override
-        }
-        if targetRule != nil && (!refSpec.overrideSpec.isEmpty || !refSpec.excludes.isEmpty) {
-            return .override
-        }
-        return .inherited
-    }
-
-    private func resolveChildOverride(
-        refSpec: ParsedRuleRef,
-        wantRule: String?
-    ) -> ParsedRuleOverride {
-        guard wantRule != nil else { return .empty }
-        if !overrideSpec.isEmpty {
-            return overrideSpec
-        }
-        return refSpec.overrideSpec
-    }
-}
-
-private struct ExpansionMemoKey: Hashable {
-    let locationKey: String
-    let wantRule: String?
-    let excluded: Set<String>
-    let overrideSpec: ParsedRuleOverride
+private struct ExpandedRuleset {
+    var candidates: [RuleCandidate] = []
+    var knownRuleNames: Set<String> = []
+    var warnings: [(ruleName: String, message: String)] = []
 }
 
 private struct RulesetExpander {
+    private let options: RulesetLoadOptions
     private var resolver = RulesetResolver()
-    private var filter: RuleSelectionFilter
     private var candidates: [RuleCandidate] = []
     private var excludePatterns: [String] = []
     private var warnings: [String] = []
+    private var seenWarnings: Set<String> = []
     private var activeStack: [String] = []
     private var activeIndex: [String: Int] = [:]
-    private var expandedMemo: [ExpansionMemoKey: Bool] = [:]
+    private var expandedMemo: [String: ExpandedRuleset] = [:]
 
-    init(filter: RuleSelectionFilter) {
-        self.filter = filter
+    init(options: RulesetLoadOptions) {
+        self.options = options
     }
 
     mutating func loadTopLevel(_ token: String) throws {
@@ -87,130 +44,165 @@ private struct RulesetExpander {
         let source = try resolver.loadSource(for: target)
         excludePatterns.append(contentsOf: source.ruleset.excludePatterns)
 
-        let request = ExpansionRequest(
-            target: target,
-            wantRule: target.ruleName,
-            excluded: [],
-            overrideSpec: .empty,
-            kind: .inherited
-        )
-        let found = try expandTarget(request, recordMemo: false)
-        if target.ruleName != nil && !found {
-            throw RulesetError.unknownRule(token)
+        let expanded = try expandRuleset(for: target)
+        if let wantRule = target.ruleName {
+            guard expanded.knownRuleNames.contains(wantRule) else {
+                throw RulesetError.unknownRule(token)
+            }
+            candidates.append(contentsOf: expanded.candidates.filter {
+                $0.rule.descriptor.name == wantRule
+            })
+            recordWarnings(expanded.warnings.filter { $0.ruleName == wantRule })
+            return
         }
+        candidates.append(contentsOf: expanded.candidates)
+        recordWarnings(expanded.warnings)
     }
 
     func finalize() throws -> LoadedRuleSet {
         let merged = try RulesetMerger.merge(candidates)
-        let selectionWarnings = filter.collectWarnings(selectedCount: merged.count)
+        let filter = RuleSelectionFilter(options: options)
+        let selection = filter.apply(to: merged)
         return LoadedRuleSet(
-            rules: merged,
+            rules: selection.rules,
             excludePatterns: excludePatterns,
-            warnings: warnings + selectionWarnings
+            warnings: warnings + selection.warnings
         )
     }
 
-    private mutating func expandTarget(_ request: ExpansionRequest, recordMemo: Bool) throws -> Bool {
-        let source = try resolver.loadSource(for: request.target)
-        let memoKey = ExpansionMemoKey(
-            locationKey: source.key,
-            wantRule: request.wantRule,
-            excluded: request.excluded,
-            overrideSpec: request.wantRule == nil ? .empty : request.overrideSpec
-        )
-        if recordMemo, let previous = expandedMemo[memoKey] {
-            return previous
+    private mutating func expandRuleset(for target: RulesetTarget) throws -> ExpandedRuleset {
+        let source = try resolver.loadSource(for: target)
+        if let cached = expandedMemo[source.key] {
+            return cached
         }
         try enter(source.key)
         defer { leave() }
 
         let dir = RulesetResolver.sourceDirectory(for: source.key)
-        let found = try importRules(from: source.ruleset, dir: dir, request: request)
-        if recordMemo {
-            expandedMemo[memoKey] = found
-        }
-        return found
-    }
-
-    private mutating func importRules(
-        from ruleset: ParsedRuleset,
-        dir: String,
-        request: ExpansionRequest
-    ) throws -> Bool {
-        var anyFound = false
-        for rule in ruleset.rules {
-            let found = try expandRule(
+        let isBuiltin = target.isBuiltin
+        var collected = ExpandedRuleset()
+        for rule in source.ruleset.rules {
+            try expandRule(
                 rule,
-                setName: ruleset.name,
+                setName: source.ruleset.name,
                 dir: dir,
-                request: request
+                isBuiltin: isBuiltin,
+                into: &collected
             )
-            if found {
-                anyFound = true
-            }
         }
-        return anyFound
+        let merged = try RulesetMerger.mergeCandidates(collected.candidates)
+        let result = ExpandedRuleset(
+            candidates: merged,
+            knownRuleNames: collected.knownRuleNames,
+            warnings: collected.warnings
+        )
+        expandedMemo[source.key] = result
+        return result
     }
 
     private mutating func expandRule(
         _ rule: ParsedRule,
         setName: String,
         dir: String,
-        request: ExpansionRequest
-    ) throws -> Bool {
+        isBuiltin: Bool,
+        into collected: inout ExpandedRuleset
+    ) throws {
         switch rule {
         case .reference(let refSpec):
-            return try expandReference(refSpec, dir: dir, parent: request)
+            try expandReference(refSpec, dir: dir, into: &collected)
         case .definition(let defSpec):
-            return expandDefinition(defSpec, setName: setName, request: request)
+            expandDefinition(defSpec, setName: setName, isBuiltin: isBuiltin, into: &collected)
+        }
+    }
+
+    private func expandDefinition(
+        _ defSpec: ParsedRuleDef,
+        setName: String,
+        isBuiltin: Bool,
+        into collected: inout ExpandedRuleset
+    ) {
+        let kind: RuleCandidateKind = isBuiltin ? .inherited : .definition
+        let built = RuleCandidateBuilder.build(
+            from: defSpec,
+            setName: setName,
+            kind: kind,
+            verbose: options.verbose
+        )
+        collected.knownRuleNames.insert(built.ruleName)
+        if let candidate = built.candidate {
+            collected.candidates.append(candidate)
+        }
+        for message in built.warnings {
+            collected.warnings.append((ruleName: built.ruleName, message: message))
         }
     }
 
     private mutating func expandReference(
         _ refSpec: ParsedRuleRef,
         dir: String,
-        parent: ExpansionRequest
-    ) throws -> Bool {
+        into collected: inout ExpandedRuleset
+    ) throws {
         let target = try RulesetResolver.resolveTarget(refSpec.ref, fromDir: dir)
-        if let parentWant = parent.wantRule,
-           let targetRule = target.ruleName,
-           targetRule != parentWant {
-            return false
-        }
-        let childRequest = parent.childRequest(for: refSpec, target: target)
-        let found = try expandTarget(childRequest, recordMemo: true)
-        if parent.wantRule == nil && target.ruleName != nil && !found {
+        let expanded = try expandRuleset(for: target)
+        if let wantRule = target.ruleName, !expanded.knownRuleNames.contains(wantRule) {
             throw RulesetError.unknownRule(refSpec.ref)
         }
-        return found
+
+        for name in expanded.knownRuleNames
+        where matchesSelection(name: name, wantRule: target.ruleName, excludes: refSpec.excludes) {
+            collected.knownRuleNames.insert(name)
+        }
+        for item in expanded.warnings
+        where matchesSelection(name: item.ruleName, wantRule: target.ruleName, excludes: refSpec.excludes) {
+            collected.warnings.append(item)
+        }
+        appendImportedCandidates(
+            expanded.candidates,
+            refSpec: refSpec,
+            targetRule: target.ruleName,
+            into: &collected
+        )
     }
 
-    private mutating func expandDefinition(
-        _ defSpec: ParsedRuleDef,
-        setName: String,
-        request: ExpansionRequest
-    ) -> Bool {
-        if request.excluded.contains(defSpec.name) {
+    private func appendImportedCandidates(
+        _ imported: [RuleCandidate],
+        refSpec: ParsedRuleRef,
+        targetRule: String?,
+        into collected: inout ExpandedRuleset
+    ) {
+        let importedKind: RuleCandidateKind =
+            targetRule != nil && (!refSpec.overrideSpec.isEmpty || !refSpec.excludes.isEmpty)
+            ? .override
+            : .inherited
+        let overrideSpec = targetRule == nil ? .empty : refSpec.overrideSpec
+        for candidate in imported {
+            let name = candidate.rule.descriptor.name
+            guard matchesSelection(name: name, wantRule: targetRule, excludes: refSpec.excludes) else {
+                continue
+            }
+            let applied = RuleCandidateBuilder.applyOverride(
+                overrideSpec,
+                to: candidate,
+                kind: importedKind
+            )
+            collected.candidates.append(applied.candidate)
+            for message in applied.warnings {
+                collected.warnings.append((ruleName: name, message: message))
+            }
+        }
+    }
+
+    private func matchesSelection(name: String, wantRule: String?, excludes: Set<String>) -> Bool {
+        if let wantRule, name != wantRule {
             return false
         }
-        if let wantRule = request.wantRule, defSpec.name != wantRule {
-            return false
+        return !excludes.contains(name)
+    }
+
+    private mutating func recordWarnings(_ items: [(ruleName: String, message: String)]) {
+        for item in items where seenWarnings.insert(item.message).inserted {
+            warnings.append(item.message)
         }
-        let kind: RuleCandidateKind = activeStack.count == 1 && request.wantRule == nil
-            ? .definition
-            : request.kind
-        let result = RuleCandidateBuilder.build(
-            from: defSpec,
-            setName: setName,
-            overrideSpec: request.overrideSpec,
-            kind: kind,
-            filter: &filter
-        )
-        warnings.append(contentsOf: result.warnings)
-        if let candidate = result.candidate {
-            candidates.append(candidate)
-        }
-        return true
     }
 
     private mutating func enter(_ key: String) throws {

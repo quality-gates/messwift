@@ -293,3 +293,96 @@ private func sampleReport() -> AnalysisReport {
     #expect((emptyDriver["rules"] as? [Any])?.isEmpty == true)
     #expect((emptyRun["results"] as? [Any])?.isEmpty == true)
 }
+
+@Test func sarifEncodesArtifactURIsAndGitLabNormalizesDotSlashFingerprints() throws {
+    let specialReport = AnalysisReport(
+        violations: [
+            Violation(
+                rule: "DevelopmentCodeFragment",
+                ruleSet: "Design Rules",
+                priority: 2,
+                description: "Avoid print().",
+                externalInfoURL: "",
+                location: ViolationLocation(
+                    file: "Sources/My App/Issue #1?v=100%.swift",
+                    beginLine: 3,
+                    endLine: 3,
+                    packageName: "App"
+                )
+            ),
+        ],
+        errors: [
+            ProcessingError(
+                file: "Sources/Broken Dir/File #2.swift",
+                message: "unexpected token"
+            ),
+        ]
+    )
+
+    let sarifData = try ReportRenderer.render(specialReport, format: .sarif)
+    let sarifDoc = try #require(try JSONSerialization.jsonObject(with: sarifData) as? [String: Any])
+    let runs = try #require(sarifDoc["runs"] as? [[String: Any]])
+    let results = try #require(runs[0]["results"] as? [[String: Any]])
+
+    let violationURI = try #require(
+        (((results[0]["locations"] as? [[String: Any]])?.first?["physicalLocation"] as? [String: Any])?["artifactLocation"] as? [String: Any])?["uri"] as? String
+    )
+    #expect(violationURI == "Sources/My%20App/Issue%20%231%3Fv=100%25.swift")
+    #expect(URL(string: violationURI) != nil)
+
+    let errorURI = try #require(
+        (((results[1]["locations"] as? [[String: Any]])?.first?["physicalLocation"] as? [String: Any])?["artifactLocation"] as? [String: Any])?["uri"] as? String
+    )
+    #expect(errorURI == "Sources/Broken%20Dir/File%20%232.swift")
+    #expect(URL(string: errorURI) != nil)
+
+    let plainReport = AnalysisReport(
+        violations: [
+            Violation(
+                rule: "DevelopmentCodeFragment",
+                ruleSet: "Design Rules",
+                priority: 2,
+                description: "Avoid print().",
+                externalInfoURL: "",
+                location: ViolationLocation(
+                    file: "Sources/Foo.swift",
+                    beginLine: 7,
+                    endLine: 7,
+                    packageName: "App"
+                )
+            ),
+        ],
+        errors: [
+            ProcessingError(file: "Sources/Broken.swift", message: "syntax error"),
+        ]
+    )
+    let dotSlashReport = AnalysisReport(
+        violations: [
+            Violation(
+                rule: "DevelopmentCodeFragment",
+                ruleSet: "Design Rules",
+                priority: 2,
+                description: "Avoid print().",
+                externalInfoURL: "",
+                location: ViolationLocation(
+                    file: "./Sources/Foo.swift",
+                    beginLine: 7,
+                    endLine: 7,
+                    packageName: "App"
+                )
+            ),
+        ],
+        errors: [
+            ProcessingError(file: "././Sources/Broken.swift", message: "syntax error"),
+        ]
+    )
+
+    let plainItems = try #require(
+        try JSONSerialization.jsonObject(with: ReportRenderer.render(plainReport, format: .gitlab)) as? [[String: Any]]
+    )
+    let dotSlashItems = try #require(
+        try JSONSerialization.jsonObject(with: ReportRenderer.render(dotSlashReport, format: .gitlab)) as? [[String: Any]]
+    )
+    #expect(plainItems[0]["fingerprint"] as? String == dotSlashItems[0]["fingerprint"] as? String)
+    #expect(plainItems[1]["fingerprint"] as? String == dotSlashItems[1]["fingerprint"] as? String)
+}

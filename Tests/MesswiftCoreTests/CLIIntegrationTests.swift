@@ -209,6 +209,9 @@ private func utf8String(_ data: Data) -> String {
         for ruleset in RuleCatalog.builtinRulesetNames {
             #expect(text.contains(ruleset))
         }
+        #expect(text.contains("Reserved for future source suppressions."))
+        #expect(text.contains("Do not exit 3 on parse errors."))
+        #expect(text.contains("Do not exit 2 on violations."))
         #expect(help.stderr.isEmpty)
     }
 
