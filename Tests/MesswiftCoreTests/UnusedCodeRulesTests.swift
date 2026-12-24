@@ -1,0 +1,366 @@
+import Foundation
+import MesswiftCore
+import Testing
+
+private func analyzeUnusedSingle(
+    _ source: String,
+    ruleName: String,
+    overrides: [String: String] = [:],
+    path: String = "Sources/Fixture/Sample.swift"
+) throws -> [Violation] {
+    let rule = try #require(
+        RuleCatalog.configuredRule(named: ruleName, propertyOverrides: RuleProperties(overrides))
+    )
+    let report = Analyzer.analyze(sources: [(path: path, source: source)], rules: [rule])
+    #expect(report.errors.isEmpty, "Unexpected parse errors: \(report.errors)")
+    return report.violations
+}
+
+private func analyzeUnusedMulti(
+    _ sources: [(path: String, source: String)],
+    ruleName: String,
+    overrides: [String: String] = [:]
+) throws -> [Violation] {
+    let rule = try #require(
+        RuleCatalog.configuredRule(named: ruleName, propertyOverrides: RuleProperties(overrides))
+    )
+    let report = Analyzer.analyze(sources: sources, rules: [rule])
+    #expect(report.errors.isEmpty, "Unexpected parse errors: \(report.errors)")
+    return report.violations
+}
+
+@Test func ruleCatalogPresetsAndUnusedCodeMetadata() {
+    #expect(RuleCatalog.builtinRulesetNames == ["codesize", "design", "opinionated", "swift", "unusedcode"])
+    #expect(RuleCatalog.allEntries.count == 25)
+
+    let codesize = RuleCatalog.defaultRules(for: "codesize")
+    let design = RuleCatalog.defaultRules(for: "design")
+    let unusedcode = RuleCatalog.defaultRules(for: "unusedcode")
+    let swift = RuleCatalog.defaultRules(for: "swift")
+    let opinionated = RuleCatalog.defaultRules(for: "opinionated")
+
+    #expect(codesize.count == 13)
+    #expect(design.count == 8)
+    #expect(unusedcode.count == 4)
+    #expect(swift.count == 21)
+    #expect(opinionated.count == 4)
+
+    #expect(RuleCatalog.defaultRules(for: "Unused Code Rules").count == 4)
+    #expect(RuleCatalog.defaultRules(for: "Swift Rules").count == 21)
+    #expect(RuleCatalog.defaultRules(for: "Opinionated Rules").count == 4)
+
+    let expectedUnusedNames: Set<String> = [
+        "UnusedPrivateField",
+        "UnusedLocalVariable",
+        "UnusedPrivateMethod",
+        "UnusedFormalParameter",
+    ]
+    #expect(Set(unusedcode.map(\.descriptor.name)) == expectedUnusedNames)
+
+    let expectedClasses: [String: String] = [
+        "UnusedPrivateField": #"PHPMD\Rule\UnusedPrivateField"#,
+        "UnusedLocalVariable": #"PHPMD\Rule\UnusedLocalVariable"#,
+        "UnusedPrivateMethod": #"PHPMD\Rule\UnusedPrivateMethod"#,
+        "UnusedFormalParameter": #"PHPMD\Rule\UnusedFormalParameter"#,
+    ]
+    for rule in unusedcode {
+        #expect(rule.ruleSetName == "Unused Code Rules")
+        #expect(rule.priority == 3)
+        #expect(rule.descriptor.phpmdClass == expectedClasses[rule.descriptor.name])
+        #expect(RuleCatalog.entry(named: rule.descriptor.name)?.descriptor == rule.descriptor)
+        #expect(RuleCatalog.entry(named: rule.descriptor.phpmdClass)?.descriptor == rule.descriptor)
+    }
+
+    let swiftNames = Set(swift.map(\.descriptor.name))
+    let opinionatedNames = Set(opinionated.map(\.descriptor.name))
+    let allNames = Set(RuleCatalog.allEntries.map(\.descriptor.name))
+
+    #expect(opinionatedNames == [
+        "ExitExpression",
+        "CountInLoopExpression",
+        "GlobalVariable",
+        "UnusedFormalParameter",
+    ])
+    #expect(swiftNames.isDisjoint(with: opinionatedNames))
+    #expect(swiftNames.union(opinionatedNames) == allNames)
+}
+
+@Test func unusedPrivateFieldFlagsUnusedAndWriteOnlyAndRespectsReadsAndSynthesis() throws {
+    let source = """
+    struct Holder {
+        private var neverUsed: Int = 0
+        private var writeOnlyInInit: Int
+        fileprivate var fileWriteOnly: Int
+        fileprivate var siblingWriteOnly: Int = 0
+
+        private var readViaSelf: Int = 1
+        private var readImplicit: Int = 2
+        private var readViaKeyPath: Int = 3
+        private var readViaCompound: Int = 4
+        private var readInExtension: Int = 5
+        private static let staticReadViaSelf: Int = 6
+        private static let staticReadViaType: Int = 7
+        fileprivate var readBySibling: Int = 8
+        fileprivate var keyPathBySibling: Int = 9
+
+        private var computedUnused: Int { 42 }
+        internal var internalUnused: Int = 10
+        public var publicUnused: Int = 11
+
+        init() {
+            self.writeOnlyInInit = 1
+            self.fileWriteOnly = 2
+        }
+
+        mutating func work() -> Int {
+            readViaCompound += 1
+            let kp = \\Holder.readViaKeyPath
+            return self.readViaSelf
+                + readImplicit
+                + self[keyPath: kp]
+                + readViaCompound
+                + Self.staticReadViaSelf
+                + Holder.staticReadViaType
+        }
+    }
+
+    extension Holder {
+        func readExtended() -> Int {
+            readInExtension
+        }
+    }
+
+    struct Sibling {
+        var neverUsed: Int = 99
+
+        func touch(_ holder: inout Holder) -> Int {
+            holder.siblingWriteOnly = 123
+            let kp = \\Holder.keyPathBySibling
+            return holder.readBySibling + holder[keyPath: kp] + self.neverUsed
+        }
+    }
+
+    struct EncodableModel: Codable {
+        private var id: Int = 1
+    }
+
+    struct EquatableModel: Equatable {
+        private var token: String = "abc"
+    }
+
+    struct HashableModel: Hashable {
+        private var hashKey: Int = 7
+    }
+    """
+
+    let violations = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateField")
+    #expect(violations.count == 4)
+
+    let byLine = Dictionary(uniqueKeysWithValues: violations.map { ($0.beginLine, $0) })
+    #expect(byLine[2]?.description == "Avoid unused private fields such as 'neverUsed'.")
+    #expect(byLine[2]?.typeName == "Holder")
+    #expect(byLine[3]?.description == "Avoid unused private fields such as 'writeOnlyInInit'.")
+    #expect(byLine[4]?.description == "Avoid unused private fields such as 'fileWriteOnly'.")
+    #expect(byLine[5]?.description == "Avoid unused private fields such as 'siblingWriteOnly'.")
+}
+
+@Test func unusedLocalVariableFlagsWriteOnlyShadowedAndRespectsExceptionsAndForeachOption() throws {
+    let source = """
+    func sample(_ items: [Int]) -> Int {
+        let unusedLet = 1
+        var writeOnly = 0
+        writeOnly = 2
+
+        let _ = 3
+
+        let readVal = 4
+        var compound = 5
+        compound += 1
+
+        var captured = 6
+        let closure = { captured + 1 }
+
+        var passedInOut = 7
+        mutate(&passedInOut)
+
+        let shadowed = 10
+        if readVal > 0 {
+            let shadowed = 20
+            _ = shadowed
+        }
+
+        for unusedLoop in items {
+            _ = 1
+        }
+
+        for usedLoop in items {
+            _ = usedLoop
+        }
+
+        let skipped = 99
+
+        return readVal + compound + closure() + passedInOut
+    }
+    """
+
+    let defaultViolations = try analyzeUnusedSingle(source, ruleName: "UnusedLocalVariable")
+    #expect(defaultViolations.map(\.description) == [
+        "Avoid unused local variables such as 'unusedLet'.",
+        "Avoid unused local variables such as 'writeOnly'.",
+        "Avoid unused local variables such as 'shadowed'.",
+        "Avoid unused local variables such as 'unusedLoop'.",
+        "Avoid unused local variables such as 'skipped'.",
+    ])
+    #expect(defaultViolations.map(\.beginLine) == [2, 3, 18, 24, 32])
+
+    let allowForeachViolations = try analyzeUnusedSingle(
+        source,
+        ruleName: "UnusedLocalVariable",
+        overrides: ["allow-unused-foreach-variables": "true"]
+    )
+    #expect(allowForeachViolations.map(\.description) == [
+        "Avoid unused local variables such as 'unusedLet'.",
+        "Avoid unused local variables such as 'writeOnly'.",
+        "Avoid unused local variables such as 'shadowed'.",
+        "Avoid unused local variables such as 'skipped'.",
+    ])
+
+    let exceptionViolations = try analyzeUnusedSingle(
+        source,
+        ruleName: "UnusedLocalVariable",
+        overrides: ["exceptions": "skipped, unusedLet"]
+    )
+    #expect(exceptionViolations.map(\.description) == [
+        "Avoid unused local variables such as 'writeOnly'.",
+        "Avoid unused local variables such as 'shadowed'.",
+        "Avoid unused local variables such as 'unusedLoop'.",
+    ])
+}
+
+@Test func unusedPrivateMethodDetectsDeadMethodsAndAllowsAllCallFormsAndProtocolWitnesses() throws {
+    let protocolSource = """
+    protocol Lifecycle {
+        func didAttach()
+    }
+    """
+
+    let mainSource = """
+    class Base {
+        func hook() {}
+    }
+
+    class Worker: Base, Lifecycle {
+        static let initialTable: [Int] = buildTable()
+
+        private func deadPrivate() {}
+        fileprivate func deadFilePrivate() {}
+
+        private func calledBare() {}
+        private func calledViaSelf() {}
+        private static func calledViaSelfType() {}
+        private static func calledViaTypeName() {}
+        private func usedAsMethodRef(_ x: Int) -> Int { x + 1 }
+        private func calledFromExtension() {}
+        private static func buildTable() -> [Int] { [1, 2] }
+        fileprivate func calledBySibling() {}
+        private func didAttach() {}
+
+        public func publicUnused() {}
+        func internalUnused() {}
+        private init() {}
+        override func hook() {}
+
+        func run(_ items: [Int]) -> [Int] {
+            calledBare()
+            self.calledViaSelf()
+            Self.calledViaSelfType()
+            Worker.calledViaTypeName()
+            return items.map(usedAsMethodRef)
+        }
+    }
+
+    extension Worker {
+        func triggerExtensionCall() {
+            calledFromExtension()
+        }
+    }
+
+    struct Outer {
+        struct Inner {
+            private static func nestedStatic() {}
+            private static func unusedNestedStatic() {}
+        }
+
+        func invokeNested() {
+            Outer.Inner.nestedStatic()
+        }
+    }
+
+    struct Sibling {
+        func deadPrivate() {}
+
+        func poke(_ worker: Worker) {
+            worker.calledBySibling()
+            self.deadPrivate()
+        }
+    }
+    """
+
+    let violations = try analyzeUnusedMulti(
+        [
+            (path: "Sources/Demo/Lifecycle.swift", source: protocolSource),
+            (path: "Sources/Demo/Worker.swift", source: mainSource),
+        ],
+        ruleName: "UnusedPrivateMethod"
+    )
+    #expect(violations.count == 3)
+    #expect(violations.map(\.description) == [
+        "Avoid unused private methods such as 'deadPrivate'.",
+        "Avoid unused private methods such as 'deadFilePrivate'.",
+        "Avoid unused private methods such as 'unusedNestedStatic'.",
+    ])
+    #expect(violations[0].typeName == "Worker")
+    #expect(violations[0].methodName == "deadPrivate")
+    #expect(violations[2].typeName == "Outer.Inner")
+    #expect(violations[2].methodName == "unusedNestedStatic")
+}
+
+@Test func unusedFormalParameterFlagsUnreadAndRespectsWildcardInOutOverridesAndProtocols() throws {
+    let source = """
+    protocol Service {
+        func fetch(id: Int, token: String)
+    }
+
+    class Base {
+        func handle(event: String) {
+            _ = event
+        }
+    }
+
+    class Child: Base {
+        override func handle(event: String) {}
+    }
+
+    func check(
+        used: Int,
+        unused: Int,
+        label _: Int,
+        _ alsoUnused: String,
+        captured: Int,
+        outValue: inout Int,
+        untouchedInOut: inout Int
+    ) -> () -> Int {
+        outValue = used
+        return { captured }
+    }
+    """
+
+    let violations = try analyzeUnusedSingle(source, ruleName: "UnusedFormalParameter")
+    #expect(violations.count == 3)
+    #expect(violations.map(\.description) == [
+        "Avoid unused parameters such as 'unused'.",
+        "Avoid unused parameters such as 'alsoUnused'.",
+        "Avoid unused parameters such as 'untouchedInOut'.",
+    ])
+    #expect(violations.map(\.beginLine) == [17, 19, 22])
+}

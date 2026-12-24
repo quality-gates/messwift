@@ -118,7 +118,10 @@ struct UsageScopeState {
     }
 
     mutating func markIdentifierWrite(_ name: String) {
-        if resolve(name) != nil {
+        if let entry = resolve(name) {
+            if case .binding(let index) = entry, bindings[index].isInOut {
+                bindings[index].isRead = true
+            }
             return
         }
         guard ownerType != nil, Self.isCandidateMember(name) else { return }
@@ -132,6 +135,15 @@ struct UsageScopeState {
 
     mutating func markSelfFieldWrite(_ name: String) {
         selfFieldAccesses.insert(name)
+    }
+
+    mutating func markTypeMemberRead(_ name: String) {
+        readMemberNames.insert(name)
+    }
+
+    mutating func markTypeMemberCall(name: String, qualifiedName: String, line: Int) {
+        calls.append(CallFact(name: name, qualifiedName: qualifiedName, line: line, isSelfCall: false))
+        calledMemberNames.insert(name)
     }
 
     mutating func markCall(
@@ -588,7 +600,7 @@ enum UsageExprScanner {
             return
         }
         if let member = expr.as(MemberAccessExprSyntax.self) {
-            scanMemberAccess(member, state: &state)
+            UsageMemberScanner.scanMemberAccess(member, state: &state)
             return
         }
         scanComplexExpr(expr, state: &state)
@@ -600,7 +612,7 @@ enum UsageExprScanner {
             return
         }
         if let member = expr.as(MemberAccessExprSyntax.self) {
-            scanMemberWriteTarget(member, state: &state)
+            UsageMemberScanner.scanMemberWriteTarget(member, state: &state)
             return
         }
         if let tuple = expr.as(TupleExprSyntax.self) {
@@ -619,12 +631,13 @@ enum UsageExprScanner {
         scanWrappedWriteTarget(expr, state: &state)
     }
 
-    private static func scanMemberWriteTarget(_ member: MemberAccessExprSyntax, state: inout UsageScopeState) {
-        guard let base = member.base else { return }
-        if isSelfReference(base) {
-            state.markSelfFieldWrite(member.declName.baseName.text)
-        } else {
-            scanRead(base, state: &state)
+    static func scanChildren(_ node: Syntax, state: inout UsageScopeState) {
+        for child in node.children(viewMode: .sourceAccurate) {
+            if let expr = child.as(ExprSyntax.self) {
+                scanRead(expr, state: &state)
+            } else {
+                scanChildren(child, state: &state)
+            }
         }
     }
 
@@ -656,6 +669,10 @@ enum UsageExprScanner {
             UsageBranchScanner.scanClosure(closure, state: &state)
             return
         }
+        if let keyPath = expr.as(KeyPathExprSyntax.self) {
+            UsageMemberScanner.scanKeyPath(keyPath, state: &state)
+            return
+        }
         if let infix = expr.as(InfixOperatorExprSyntax.self), infix.operator.is(AssignmentExprSyntax.self) {
             scanWriteTarget(infix.leftOperand, state: &state)
             scanRead(infix.rightOperand, state: &state)
@@ -680,17 +697,8 @@ enum UsageExprScanner {
         }
     }
 
-    private static func scanMemberAccess(_ member: MemberAccessExprSyntax, state: inout UsageScopeState) {
-        guard let base = member.base else { return }
-        if isSelfReference(base) {
-            state.markSelfFieldRead(member.declName.baseName.text)
-            return
-        }
-        scanRead(base, state: &state)
-    }
-
     private static func scanCall(_ call: FunctionCallExprSyntax, state: inout UsageScopeState) {
-        scanCallTarget(call.calledExpression, state: &state)
+        UsageMemberScanner.scanCallTarget(call.calledExpression, state: &state)
         for arg in call.arguments {
             scanRead(arg.expression, state: &state)
         }
@@ -701,8 +709,45 @@ enum UsageExprScanner {
             UsageBranchScanner.scanClosure(extra.closure, state: &state)
         }
     }
+}
 
-    private static func scanCallTarget(_ target: ExprSyntax, state: inout UsageScopeState) {
+enum UsageMemberScanner {
+    static func scanMemberAccess(_ member: MemberAccessExprSyntax, state: inout UsageScopeState) {
+        guard let base = member.base else { return }
+        let name = member.declName.baseName.text
+        if isSelfReference(base) {
+            state.markSelfFieldRead(name)
+            return
+        }
+        if isSelfTypeReference(base, ownerType: state.ownerType) {
+            state.markTypeMemberRead(name)
+            return
+        }
+        UsageExprScanner.scanRead(base, state: &state)
+    }
+
+    static func scanMemberWriteTarget(_ member: MemberAccessExprSyntax, state: inout UsageScopeState) {
+        guard let base = member.base else { return }
+        if isSelfReference(base) {
+            state.markSelfFieldWrite(member.declName.baseName.text)
+            return
+        }
+        if isSelfTypeReference(base, ownerType: state.ownerType) {
+            return
+        }
+        UsageExprScanner.scanRead(base, state: &state)
+    }
+
+    static func scanKeyPath(_ keyPath: KeyPathExprSyntax, state: inout UsageScopeState) {
+        for component in keyPath.components {
+            if case .property(let prop) = component.component {
+                state.markTypeMemberRead(prop.declName.baseName.text)
+            }
+        }
+        UsageExprScanner.scanChildren(Syntax(keyPath), state: &state)
+    }
+
+    static func scanCallTarget(_ target: ExprSyntax, state: inout UsageScopeState) {
         let line = SyntaxHelpers.line(of: target, converter: state.converter)
         if let ref = target.as(DeclReferenceExprSyntax.self) {
             let name = ref.baseName.text
@@ -710,38 +755,53 @@ enum UsageExprScanner {
             return
         }
         if let member = target.as(MemberAccessExprSyntax.self) {
-            let name = member.declName.baseName.text
-            if let base = member.base, isSelfReference(base) {
-                state.markCall(name: name, qualifiedName: "self.\(name)", line: line, isSelfCall: true, isUnqualified: false)
-            } else {
-                state.markCall(
-                    name: name,
-                    qualifiedName: member.trimmedDescription,
-                    line: line,
-                    isSelfCall: false,
-                    isUnqualified: false
-                )
-                if let base = member.base {
-                    scanRead(base, state: &state)
-                }
-            }
+            scanMemberCallTarget(member, line: line, state: &state)
             return
         }
-        scanRead(target, state: &state)
+        UsageExprScanner.scanRead(target, state: &state)
     }
 
-    private static func scanChildren(_ node: Syntax, state: inout UsageScopeState) {
-        for child in node.children(viewMode: .sourceAccurate) {
-            if let expr = child.as(ExprSyntax.self) {
-                scanRead(expr, state: &state)
-            } else {
-                scanChildren(child, state: &state)
-            }
+    private static func scanMemberCallTarget(
+        _ member: MemberAccessExprSyntax,
+        line: Int,
+        state: inout UsageScopeState
+    ) {
+        let name = member.declName.baseName.text
+        if let base = member.base, isSelfReference(base) {
+            state.markCall(name: name, qualifiedName: "self.\(name)", line: line, isSelfCall: true, isUnqualified: false)
+            return
+        }
+        if let base = member.base, isSelfTypeReference(base, ownerType: state.ownerType) {
+            state.markTypeMemberCall(name: name, qualifiedName: member.trimmedDescription, line: line)
+            return
+        }
+        state.markCall(
+            name: name,
+            qualifiedName: member.trimmedDescription,
+            line: line,
+            isSelfCall: false,
+            isUnqualified: false
+        )
+        if let base = member.base {
+            UsageExprScanner.scanRead(base, state: &state)
         }
     }
 
     private static func isSelfReference(_ expr: ExprSyntax) -> Bool {
         expr.as(DeclReferenceExprSyntax.self)?.baseName.text == "self"
+    }
+
+    private static func isSelfTypeReference(_ expr: ExprSyntax, ownerType: String?) -> Bool {
+        guard let ownerType else { return false }
+        let trimmed = expr.trimmedDescription
+        if trimmed == "Self" || trimmed == ownerType {
+            return true
+        }
+        if let lastDot = ownerType.lastIndex(of: ".") {
+            let shortName = String(ownerType[ownerType.index(after: lastDot)...])
+            return trimmed == shortName
+        }
+        return false
     }
 }
 

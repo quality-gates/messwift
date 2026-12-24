@@ -23,8 +23,44 @@ public struct RuleEntry: Sendable {
 }
 
 public enum RuleCatalog {
+    private enum BuiltinRuleset {
+        case codesize
+        case design
+        case unusedcode
+        case swift
+        case opinionated
+    }
+
+    public static let builtinRulesetNames: [String] = [
+        "codesize",
+        "design",
+        "opinionated",
+        "swift",
+        "unusedcode",
+    ]
+
+    private static let rulesetAliases: [String: BuiltinRuleset] = [
+        "codesize": .codesize,
+        "code size rules": .codesize,
+        "design": .design,
+        "design rules": .design,
+        "unusedcode": .unusedcode,
+        "unused code rules": .unusedcode,
+        "swift": .swift,
+        "swift rules": .swift,
+        "opinionated": .opinionated,
+        "opinionated rules": .opinionated,
+    ]
+
+    private static let opinionatedRuleNames: Set<String> = [
+        "ExitExpression",
+        "CountInLoopExpression",
+        "GlobalVariable",
+        "UnusedFormalParameter",
+    ]
+
     public static let allEntries: [RuleEntry] =
-        CodeSizeRules.allEntries + DesignRules.allEntries
+        CodeSizeRules.allEntries + DesignRules.allEntries + UnusedCodeRules.allEntries
 
     public static let entriesByName: [String: RuleEntry] = Dictionary(
         uniqueKeysWithValues: allEntries.map { ($0.descriptor.name, $0) }
@@ -46,13 +82,24 @@ public enum RuleCatalog {
     }
 
     public static func defaultRules(for rulesetName: String) -> [ConfiguredRule] {
-        switch rulesetName.lowercased() {
-        case "codesize", "code size rules":
-            return CodeSizeRules.defaultRules
-        case "design", "design rules":
-            return DesignRules.defaultRules
-        default:
+        guard let preset = rulesetAliases[rulesetName.lowercased()] else {
             return []
+        }
+        switch preset {
+        case .codesize:
+            return CodeSizeRules.defaultRules
+        case .design:
+            return DesignRules.defaultRules
+        case .unusedcode:
+            return UnusedCodeRules.defaultRules
+        case .swift:
+            return allEntries
+                .filter { !opinionatedRuleNames.contains($0.descriptor.name) }
+                .map { $0.makeConfiguredRule() }
+        case .opinionated:
+            return allEntries
+                .filter { opinionatedRuleNames.contains($0.descriptor.name) }
+                .map { $0.makeConfiguredRule() }
         }
     }
 }

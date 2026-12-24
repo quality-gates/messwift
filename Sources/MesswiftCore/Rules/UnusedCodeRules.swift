@@ -1,0 +1,260 @@
+import Foundation
+
+public enum UnusedCodeRules {
+    public static let ruleSetName = "Unused Code Rules"
+
+    public static let allEntries: [RuleEntry] = [
+        unusedPrivateField(),
+        unusedLocalVariable(),
+        unusedPrivateMethod(),
+        unusedFormalParameter(),
+    ]
+
+    public static var defaultRules: [ConfiguredRule] {
+        allEntries.map { $0.makeConfiguredRule() }
+    }
+
+    private static func unusedPrivateField() -> RuleEntry {
+        let descriptor = RuleDescriptor(
+            name: "UnusedPrivateField",
+            phpmdClass: #"PHPMD\Rule\UnusedPrivateField"#,
+            defaultRuleSet: ruleSetName,
+            priority: 3,
+            documentation: RuleDocumentation(
+                messageTemplate: "Avoid unused private fields such as '{0}'.",
+                externalInfoURL: "https://phpmd.org/rules/unusedcode.html#unusedprivatefield",
+                description: "Detects when a private field is declared and/or assigned a value, but not used.",
+                since: "0.2"
+            )
+        )
+        return RuleEntry(descriptor: descriptor, evaluator: .project(UnusedMemberEvaluator.evaluatePrivateFields))
+    }
+
+    private static func unusedLocalVariable() -> RuleEntry {
+        let descriptor = RuleDescriptor(
+            name: "UnusedLocalVariable",
+            phpmdClass: #"PHPMD\Rule\UnusedLocalVariable"#,
+            defaultRuleSet: ruleSetName,
+            priority: 3,
+            documentation: RuleDocumentation(
+                messageTemplate: "Avoid unused local variables such as '{0}'.",
+                externalInfoURL: "https://phpmd.org/rules/unusedcode.html#unusedlocalvariable",
+                description: "Detects when a local variable is declared and/or assigned, but not used.",
+                since: "0.2"
+            ),
+            defaultProperties: RuleProperties([
+                "exceptions": "",
+                "allow-unused-foreach-variables": "false",
+            ]),
+            knownProperties: ["exceptions", "allow-unused-foreach-variables"]
+        )
+        return RuleEntry(descriptor: descriptor, evaluator: .function(UnusedBindingEvaluator.evaluateLocalVariables))
+    }
+
+    private static func unusedPrivateMethod() -> RuleEntry {
+        let descriptor = RuleDescriptor(
+            name: "UnusedPrivateMethod",
+            phpmdClass: #"PHPMD\Rule\UnusedPrivateMethod"#,
+            defaultRuleSet: ruleSetName,
+            priority: 3,
+            documentation: RuleDocumentation(
+                messageTemplate: "Avoid unused private methods such as '{0}'.",
+                externalInfoURL: "https://phpmd.org/rules/unusedcode.html#unusedprivatemethod",
+                description: "Detects when a private method is declared but never called or referenced.",
+                since: "0.2"
+            )
+        )
+        return RuleEntry(descriptor: descriptor, evaluator: .project(UnusedMemberEvaluator.evaluatePrivateMethods))
+    }
+
+    private static func unusedFormalParameter() -> RuleEntry {
+        let descriptor = RuleDescriptor(
+            name: "UnusedFormalParameter",
+            phpmdClass: #"PHPMD\Rule\UnusedFormalParameter"#,
+            defaultRuleSet: ruleSetName,
+            priority: 3,
+            documentation: RuleDocumentation(
+                messageTemplate: "Avoid unused parameters such as '{0}'.",
+                externalInfoURL: "https://phpmd.org/rules/unusedcode.html#unusedformalparameter",
+                description: "Avoid passing parameters to functions or methods that are never used inside the body.",
+                since: "0.2"
+            )
+        )
+        return RuleEntry(descriptor: descriptor, evaluator: .function(UnusedBindingEvaluator.evaluateFormalParameters))
+    }
+}
+
+enum UnusedMemberEvaluator {
+    static func evaluatePrivateFields(project: ProjectFacts, context: RuleContext) -> [Violation] {
+        var violations: [Violation] = []
+        for type in project.types where type.kind != .protocolDecl && !type.conformsToSynthesizedProtocol {
+            for field in type.fields where isCheckablePrivateField(field) {
+                if !isPrivateFieldUsed(field, on: type, in: project) {
+                    let span = SourceSpan(file: type.primarySpan.file, beginLine: field.line, endLine: field.line, effectiveLines: 1)
+                    violations.append(context.makeTypeViolation(for: type, span: span, args: [field.name]))
+                }
+            }
+        }
+        return violations
+    }
+
+    static func evaluatePrivateMethods(project: ProjectFacts, context: RuleContext) -> [Violation] {
+        let typeCallsByFile = Dictionary(
+            project.files.map { ($0.path, $0.typeQualifiedCalls) },
+            uniquingKeysWith: { $0.union($1) }
+        )
+        var violations: [Violation] = []
+
+        for type in project.types where type.kind != .protocolDecl {
+            let protocolMethods = project.protocolMethodNamesByModule[type.key.module] ?? []
+            let shortName = shortTypeName(of: type.name)
+            for method in type.methods where isCheckablePrivateMethod(method) {
+                if !isPrivateMethodUsed(
+                    method,
+                    on: type,
+                    shortTypeName: shortName,
+                    protocolMethods: protocolMethods,
+                    typeCallsByFile: typeCallsByFile,
+                    referencedMembersByFile: project.referencedMembersByFile
+                ) {
+                    violations.append(context.makeFunctionViolation(for: method, args: [method.name]))
+                }
+            }
+        }
+        return violations
+    }
+
+    private static func isCheckablePrivateField(_ field: FieldFacts) -> Bool {
+        field.isStored && field.access.isPrivateSurface && field.name != "_"
+    }
+
+    private static func isPrivateFieldUsed(
+        _ field: FieldFacts,
+        on type: TypeFacts,
+        in project: ProjectFacts
+    ) -> Bool {
+        if type.readMemberNames.contains(field.name) {
+            return true
+        }
+        guard field.access == .fileprivate else {
+            return false
+        }
+        if project.referencedMembersByFile[type.primarySpan.file]?.contains(field.name) == true {
+            return true
+        }
+        guard field.isStatic else {
+            return false
+        }
+        return type.allSpans.contains { span in
+            project.referencedMembersByFile[span.file]?.contains(field.name) == true
+        }
+    }
+
+    private static func isCheckablePrivateMethod(_ method: FunctionFacts) -> Bool {
+        method.kind == .method
+            && method.signature.access.isPrivateSurface
+            && !method.signature.isOverride
+            && method.name != "_"
+    }
+
+    private static func isPrivateMethodUsed(
+        _ method: FunctionFacts,
+        on type: TypeFacts,
+        shortTypeName: String,
+        protocolMethods: Set<String>,
+        typeCallsByFile: [String: Set<String>],
+        referencedMembersByFile: [String: Set<String>]
+    ) -> Bool {
+        if type.calledMemberNames.contains(method.name)
+            || type.readMemberNames.contains(method.name)
+            || protocolMethods.contains(method.name) {
+            return true
+        }
+        let fileCalls = typeCallsByFile[method.span.file] ?? []
+        if fileCalls.contains("\(type.name).\(method.name)")
+            || fileCalls.contains("\(shortTypeName).\(method.name)") {
+            return true
+        }
+        if method.signature.access == .fileprivate,
+           referencedMembersByFile[method.span.file]?.contains(method.name) == true {
+            return true
+        }
+        return false
+    }
+
+    private static func shortTypeName(of qualifiedName: String) -> String {
+        guard let dot = qualifiedName.lastIndex(of: ".") else {
+            return qualifiedName
+        }
+        return String(qualifiedName[qualifiedName.index(after: dot)...])
+    }
+}
+
+enum UnusedBindingEvaluator {
+    private struct LocalLocationKey: Hashable {
+        let name: String
+        let line: Int
+    }
+
+    static func evaluateLocalVariables(function: FunctionFacts, context: RuleContext) -> [Violation] {
+        let exceptions = parseExceptions(from: context.properties)
+        let allowUnusedForeach = context.properties.bool("allow-unused-foreach-variables", default: false)
+        var seen: Set<LocalLocationKey> = []
+        var violations: [Violation] = []
+
+        for local in function.usage.locals {
+            guard shouldReportLocal(
+                local,
+                exceptions: exceptions,
+                allowUnusedForeach: allowUnusedForeach
+            ) else {
+                continue
+            }
+            let key = LocalLocationKey(name: local.name, line: local.line)
+            guard seen.insert(key).inserted else { continue }
+            let span = SourceSpan(file: function.span.file, beginLine: local.line, endLine: local.line, effectiveLines: 1)
+            violations.append(context.makeFunctionViolation(for: function, span: span, args: [local.name]))
+        }
+        return violations
+    }
+
+    static func evaluateFormalParameters(function: FunctionFacts, context: RuleContext) -> [Violation] {
+        guard function.signature.hasBody, !function.signature.isOverride else {
+            return []
+        }
+        return function.usage.unreadParameters.compactMap { param in
+            guard !param.isWildcard, param.name != "_" else { return nil }
+            let span = SourceSpan(file: function.span.file, beginLine: param.line, endLine: param.line, effectiveLines: 1)
+            return context.makeFunctionViolation(for: function, span: span, args: [param.name])
+        }
+    }
+
+    private static func shouldReportLocal(
+        _ local: LocalBindingFacts,
+        exceptions: Set<String>,
+        allowUnusedForeach: Bool
+    ) -> Bool {
+        guard !local.isRead, local.name != "_" else {
+            return false
+        }
+        if exceptions.contains(local.name) {
+            return false
+        }
+        if allowUnusedForeach && local.isLoopVariable {
+            return false
+        }
+        return true
+    }
+
+    private static func parseExceptions(from properties: RuleProperties) -> Set<String> {
+        let raw = properties.string("exceptions", default: "")
+        var result: Set<String> = []
+        for token in raw.split(separator: ",") {
+            let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                result.insert(trimmed)
+            }
+        }
+        return result
+    }
+}

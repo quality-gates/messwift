@@ -20,10 +20,69 @@ enum FileReferenceScanner {
         into summary: inout FileReferenceSummary
     ) {
         let nextOwner = updatedEnclosingType(for: node, current: enclosingType)
+        if handlePureAssignment(node, enclosingType: nextOwner, into: &summary) {
+            return
+        }
         inspectNode(node, enclosingType: nextOwner, into: &summary)
         for child in node.children(viewMode: .sourceAccurate) {
             walk(child, enclosingType: nextOwner, into: &summary)
         }
+    }
+
+    private static func handlePureAssignment(
+        _ node: Syntax,
+        enclosingType: String?,
+        into summary: inout FileReferenceSummary
+    ) -> Bool {
+        if let seq = node.as(SequenceExprSyntax.self) {
+            let elements = Array(seq.elements)
+            guard let eqIndex = elements.firstIndex(where: { $0.is(AssignmentExprSyntax.self) }) else {
+                return false
+            }
+            FileMutationScanner.inspectMutation(node, enclosingType: enclosingType, into: &summary)
+            for index in 0..<eqIndex {
+                walkWriteTarget(Syntax(elements[index]), enclosingType: enclosingType, into: &summary)
+            }
+            for index in (eqIndex + 1)..<elements.count {
+                walk(Syntax(elements[index]), enclosingType: enclosingType, into: &summary)
+            }
+            return true
+        }
+        if let infix = node.as(InfixOperatorExprSyntax.self), infix.operator.is(AssignmentExprSyntax.self) {
+            FileMutationScanner.inspectMutation(node, enclosingType: enclosingType, into: &summary)
+            walkWriteTarget(Syntax(infix.leftOperand), enclosingType: enclosingType, into: &summary)
+            walk(Syntax(infix.rightOperand), enclosingType: enclosingType, into: &summary)
+            return true
+        }
+        return false
+    }
+
+    private static func walkWriteTarget(
+        _ node: Syntax,
+        enclosingType: String?,
+        into summary: inout FileReferenceSummary
+    ) {
+        if let member = node.as(MemberAccessExprSyntax.self) {
+            if let base = member.base {
+                walk(Syntax(base), enclosingType: enclosingType, into: &summary)
+            }
+            return
+        }
+        if let tuple = node.as(TupleExprSyntax.self) {
+            for elem in tuple.elements {
+                walkWriteTarget(Syntax(elem.expression), enclosingType: enclosingType, into: &summary)
+            }
+            return
+        }
+        if let opt = node.as(OptionalChainingExprSyntax.self) {
+            walkWriteTarget(Syntax(opt.expression), enclosingType: enclosingType, into: &summary)
+            return
+        }
+        if let forced = node.as(ForceUnwrapExprSyntax.self) {
+            walkWriteTarget(Syntax(forced.expression), enclosingType: enclosingType, into: &summary)
+            return
+        }
+        walk(node, enclosingType: enclosingType, into: &summary)
     }
 
     private static func inspectNode(
@@ -55,15 +114,27 @@ enum FileReferenceScanner {
         into summary: inout FileReferenceSummary
     ) {
         guard let member = call.calledExpression.as(MemberAccessExprSyntax.self),
-              let base = member.base else {
+              let base = member.base,
+              let typePrefix = qualifiedTypePrefix(of: base) else {
             return
         }
         let memberName = member.declName.baseName.text
-        if let ref = base.as(DeclReferenceExprSyntax.self),
-           let first = ref.baseName.text.first,
-           first.isUppercase {
-            summary.typeQualifiedCalls.insert("\(ref.baseName.text).\(memberName)")
+        summary.typeQualifiedCalls.insert("\(typePrefix).\(memberName)")
+    }
+
+    private static func qualifiedTypePrefix(of expr: ExprSyntax) -> String? {
+        if let ref = expr.as(DeclReferenceExprSyntax.self) {
+            guard let first = ref.baseName.text.first, first.isUppercase else { return nil }
+            return ref.baseName.text
         }
+        if let member = expr.as(MemberAccessExprSyntax.self),
+           let base = member.base,
+           let parent = qualifiedTypePrefix(of: base),
+           let first = member.declName.baseName.text.first,
+           first.isUppercase {
+            return "\(parent).\(member.declName.baseName.text)"
+        }
+        return nil
     }
 
     private static func updatedEnclosingType(for node: Syntax, current: String?) -> String? {
