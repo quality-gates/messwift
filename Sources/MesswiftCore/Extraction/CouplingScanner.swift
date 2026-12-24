@@ -26,11 +26,20 @@ public enum CouplingScanner {
             if let qualified = CouplingTypeCollector.qualifiedTypeName(of: inherited.type) {
                 names.insert(qualified)
             }
-            if let leaf = CouplingTypeCollector.baseTypeName(of: inherited.type) {
-                names.insert(leaf)
-            }
         }
         return names
+    }
+
+    static func conformsToSynthesizedProtocol(_ inherited: Set<String>) -> Bool {
+        inherited.contains { name in
+            if synthesizedProtocols.contains(name) {
+                return true
+            }
+            if name.hasPrefix("Swift.") {
+                return synthesizedProtocols.contains(String(name.dropFirst("Swift.".count)))
+            }
+            return false
+        }
     }
 
     static func collectGenericParamNames(from clause: GenericParameterClauseSyntax?) -> Set<String> {
@@ -337,16 +346,6 @@ private enum CouplingTypeCollector {
             if let base = qualifiedTypeName(of: member.baseType) {
                 return "\(base).\(member.name.text)"
             }
-            return member.name.text
-        }
-        return nil
-    }
-
-    static func baseTypeName(of type: TypeSyntax) -> String? {
-        if let ident = type.as(IdentifierTypeSyntax.self) {
-            return ident.name.text
-        }
-        if let member = type.as(MemberTypeSyntax.self) {
             return member.name.text
         }
         return nil

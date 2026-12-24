@@ -734,3 +734,77 @@ private func makeStructWithMethods(count: Int, access: String = "", prefix: Stri
     #expect(ccnViolations[0].description.contains("Cyclomatic Complexity of 10"))
 }
 
+@Test func propertyAndSubscriptAccessorsEvaluateNPathIndependently() throws {
+    let cleanSource = """
+    struct Holder {
+        var backing: Int = 0
+
+        var value: Int {
+            get {
+                var result = backing
+                if result > 1 { result += 1 }
+                if result > 2 { result += 2 }
+                if result > 3 { result += 3 }
+                if result > 4 { result += 4 }
+                return result
+            }
+            set {
+                var next = newValue
+                if next > 1 { next += 1 }
+                if next > 2 { next += 2 }
+                if next > 3 { next += 3 }
+                if next > 4 { next += 4 }
+                backing = next
+            }
+        }
+
+        subscript(index: Int) -> Int {
+            get {
+                var result = backing + index
+                if result > 1 { result += 1 }
+                if result > 2 { result += 2 }
+                if result > 3 { result += 3 }
+                if result > 4 { result += 4 }
+                return result
+            }
+            set {
+                var next = newValue + index
+                if next > 1 { next += 1 }
+                if next > 2 { next += 2 }
+                if next > 3 { next += 3 }
+                if next > 4 { next += 4 }
+                backing = next
+            }
+        }
+    }
+    """
+    #expect(try analyzeSingle(cleanSource, ruleName: "NPathComplexity").isEmpty)
+
+    let complexGetter = """
+    struct ComplexHolder {
+        var backing: Int = 0
+
+        var value: Int {
+            get {
+                var result = backing
+                if result > 1 { result += 1 }
+                if result > 2 { result += 2 }
+                if result > 3 { result += 3 }
+                if result > 4 { result += 4 }
+                if result > 5 { result += 5 }
+                if result > 6 { result += 6 }
+                if result > 7 { result += 7 }
+                if result > 8 { result += 8 }
+                return result
+            }
+            set {
+                backing = newValue
+            }
+        }
+    }
+    """
+    let violations = try analyzeSingle(complexGetter, ruleName: "NPathComplexity")
+    #expect(violations.count == 1)
+    #expect(violations[0].description.contains("NPath complexity of 256"))
+}
+

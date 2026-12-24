@@ -88,9 +88,17 @@ enum UnusedMemberEvaluator {
     static func evaluatePrivateFields(project: ProjectFacts, context: RuleContext) -> [Violation] {
         var violations: [Violation] = []
         for type in project.types where type.kind != .protocolDecl && !type.conformsToSynthesizedProtocol {
+            let methodNames = Set(type.methods.map(\.name))
             for field in type.fields where isCheckablePrivateField(field) {
-                if !isPrivateFieldUsed(field, on: type, in: project) {
-                    let span = SourceSpan(file: type.primarySpan.file, beginLine: field.line, endLine: field.line, effectiveLines: 1)
+                let fieldFile = field.file.isEmpty ? type.primarySpan.file : field.file
+                if !isPrivateFieldUsed(
+                    field,
+                    inFile: fieldFile,
+                    on: type,
+                    methodNames: methodNames,
+                    in: project
+                ) {
+                    let span = SourceSpan(file: fieldFile, beginLine: field.line, endLine: field.line, effectiveLines: 1)
                     violations.append(context.makeTypeViolation(for: type, span: span, args: [field.name]))
                 }
             }
@@ -130,12 +138,40 @@ enum UnusedMemberEvaluator {
     ) -> Set<String> {
         var result: Set<String> = []
         for inherited in type.inheritedTypes {
-            let key = ProtocolKey(module: type.key.module, name: inherited)
-            if let names = project.protocolMethodsByProtocol[key] {
-                result.formUnion(names)
-            }
+            result.formUnion(
+                resolveProtocolMethods(
+                    for: inherited,
+                    ownerQualifiedName: type.key.qualifiedName,
+                    module: type.key.module,
+                    in: project.protocolMethodsByProtocol
+                )
+            )
         }
         return result
+    }
+
+    private static func resolveProtocolMethods(
+        for inherited: String,
+        ownerQualifiedName: String,
+        module: String,
+        in protocolMethods: [ProtocolKey: Set<String>]
+    ) -> Set<String> {
+        var prefix = enclosingPrefix(of: ownerQualifiedName)
+        while !prefix.isEmpty {
+            let scopedKey = ProtocolKey(module: module, name: "\(prefix).\(inherited)")
+            if let names = protocolMethods[scopedKey] {
+                return names
+            }
+            prefix = enclosingPrefix(of: prefix)
+        }
+        return protocolMethods[ProtocolKey(module: module, name: inherited)] ?? []
+    }
+
+    private static func enclosingPrefix(of qualifiedName: String) -> String {
+        guard let dot = qualifiedName.lastIndex(of: ".") else {
+            return ""
+        }
+        return String(qualifiedName[..<dot])
     }
 
     private static func isCheckablePrivateField(_ field: FieldFacts) -> Bool {
@@ -144,25 +180,21 @@ enum UnusedMemberEvaluator {
 
     private static func isPrivateFieldUsed(
         _ field: FieldFacts,
+        inFile fieldFile: String,
         on type: TypeFacts,
+        methodNames: Set<String>,
         in project: ProjectFacts
     ) -> Bool {
-        if type.readMemberNames.contains(field.name)
-            || type.calledMemberNames.contains(field.name) {
+        if type.readMemberNames.contains(field.name) {
+            return true
+        }
+        if !methodNames.contains(field.name), type.calledMemberNames.contains(field.name) {
             return true
         }
         guard field.access == .fileprivate else {
             return false
         }
-        if project.referencedMembersByFile[type.primarySpan.file]?.contains(field.name) == true {
-            return true
-        }
-        guard field.isStatic else {
-            return false
-        }
-        return type.allSpans.contains { span in
-            project.referencedMembersByFile[span.file]?.contains(field.name) == true
-        }
+        return project.referencedMembersByFile[fieldFile]?.contains(field.name) == true
     }
 
     private static func isCheckablePrivateMethod(_ method: FunctionFacts) -> Bool {

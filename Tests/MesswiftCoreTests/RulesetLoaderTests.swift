@@ -524,3 +524,111 @@ private func writeXML(_ xml: String, to url: URL) throws {
         try RulesetLoader.load(spec: "\(topA.path),\(topB.path)")
     }
 }
+
+@Test func scopedRuleSelectionAndExcludesSkipUnrelatedConflictsAndDiamondWarningsStayLinear() throws {
+    let dir = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let innerConflict = dir.appendingPathComponent("inner-conflict.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Inner With Conflict">
+            <rule ref="codesize/CyclomaticComplexity">
+                <properties><property name="reportLevel" value="12"/></properties>
+            </rule>
+            <rule ref="codesize/CyclomaticComplexity">
+                <properties><property name="reportLevel" value="20"/></properties>
+            </rule>
+            <rule ref="codesize/NoSuchRule"/>
+            <rule ref="codesize/NPathComplexity">
+                <properties><property name="minimum" value="50"/></properties>
+            </rule>
+        </ruleset>
+        """,
+        to: innerConflict
+    )
+
+    let outerSelectSingle = dir.appendingPathComponent("outer-select-single.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Outer Select Single">
+            <rule ref="inner-conflict.xml/NPathComplexity"/>
+        </ruleset>
+        """,
+        to: outerSelectSingle
+    )
+
+    let selectedViaXML = try RulesetLoader.load(spec: outerSelectSingle.path)
+    #expect(selectedViaXML.rules.map(\.descriptor.name) == ["NPathComplexity"])
+    #expect(selectedViaXML.rules[0].properties.int("minimum", default: 0) == 50)
+
+    let selectedTopLevel = try RulesetLoader.load(spec: "\(innerConflict.path)/NPathComplexity")
+    #expect(selectedTopLevel.rules.map(\.descriptor.name) == ["NPathComplexity"])
+    #expect(selectedTopLevel.rules[0].properties.int("minimum", default: 0) == 50)
+
+    let innerConflictOnly = dir.appendingPathComponent("inner-conflict-only.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Inner Conflict Only">
+            <rule ref="codesize/CyclomaticComplexity">
+                <properties><property name="reportLevel" value="12"/></properties>
+            </rule>
+            <rule ref="codesize/CyclomaticComplexity">
+                <properties><property name="reportLevel" value="20"/></properties>
+            </rule>
+            <rule ref="codesize/NPathComplexity"/>
+        </ruleset>
+        """,
+        to: innerConflictOnly
+    )
+
+    let outerExcludingConflict = dir.appendingPathComponent("outer-exclude-conflict.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Outer Exclude Conflict">
+            <rule ref="inner-conflict-only.xml">
+                <exclude name="CyclomaticComplexity"/>
+            </rule>
+        </ruleset>
+        """,
+        to: outerExcludingConflict
+    )
+
+    let excludedConflict = try RulesetLoader.load(spec: outerExcludingConflict.path)
+    #expect(excludedConflict.rules.map(\.descriptor.name) == ["NPathComplexity"])
+
+    let leafWarn = dir.appendingPathComponent("d0.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Leaf Warning">
+            <rule ref="codesize/CyclomaticComplexity">
+                <properties><property name="bogusProp" value="1"/></properties>
+            </rule>
+        </ruleset>
+        """,
+        to: leafWarn
+    )
+    for level in 1...20 {
+        let prev = "d\(level - 1).xml"
+        let current = dir.appendingPathComponent("d\(level).xml")
+        try writeXML(
+            """
+            <?xml version="1.0"?>
+            <ruleset name="Diamond \(level)">
+                <rule ref="\(prev)"/>
+                <rule ref="\(prev)"/>
+            </ruleset>
+            """,
+            to: current
+        )
+    }
+    let diamondTop = dir.appendingPathComponent("d20.xml")
+    let loadedDiamond = try RulesetLoader.load(spec: diamondTop.path)
+    #expect(loadedDiamond.rules.map(\.descriptor.name) == ["CyclomaticComplexity"])
+    #expect(loadedDiamond.warnings == [#"rule CyclomaticComplexity has no property "bogusProp"; ignored"#])
+}

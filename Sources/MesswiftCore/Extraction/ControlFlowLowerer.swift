@@ -31,28 +31,6 @@ enum ControlFlowLowerer {
         )
     }
 
-    static func lower(accessorBlock: AccessorBlockSyntax, context: LoweringContext) -> ControlFlowResult {
-        var accumulator = LoweringAccumulator()
-        let node: ControlNode
-        switch accessorBlock.accessors {
-        case .getter(let stmts):
-            node = lowerStatements(stmts, context: context, accumulator: &accumulator)
-        case .accessors(let list):
-            var nodes: [ControlNode] = []
-            for accessor in list {
-                if let body = accessor.body {
-                    nodes.append(lowerStatements(body.statements, context: context, accumulator: &accumulator))
-                }
-            }
-            node = collapse(nodes)
-        }
-        return ControlFlowResult(
-            node: node,
-            emptyCatchLines: accumulator.emptyCatchLines,
-            loopCountHits: accumulator.loopCountHits
-        )
-    }
-
     static func lowerStatements(
         _ statements: CodeBlockItemListSyntax,
         context: LoweringContext,

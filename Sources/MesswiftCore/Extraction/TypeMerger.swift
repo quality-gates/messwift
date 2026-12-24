@@ -108,6 +108,7 @@ public enum TypeMerger {
         var propertyAccessors: [FunctionFacts] = []
         var coupledTypes: Set<String> = []
         var inheritedTypes: Set<String> = []
+        var genericParameterNames: Set<String> = []
         var readMemberNames: Set<String> = []
         var calledMemberNames: Set<String> = []
         var synthesized = false
@@ -118,6 +119,7 @@ public enum TypeMerger {
             propertyAccessors.append(contentsOf: rekeyMethods(fragment.propertyAccessors, to: key))
             coupledTypes.formUnion(fragment.coupledTypes)
             inheritedTypes.formUnion(fragment.inheritedTypes)
+            genericParameterNames.formUnion(fragment.genericParameterNames)
             readMemberNames.formUnion(fragment.readMemberNames)
             calledMemberNames.formUnion(fragment.calledMemberNames)
             synthesized = synthesized || fragment.conformsToSynthesizedProtocol
@@ -125,6 +127,12 @@ public enum TypeMerger {
 
         coupledTypes.remove(key.qualifiedName)
         coupledTypes.remove(shortName)
+        if !genericParameterNames.isEmpty {
+            coupledTypes = coupledTypes.filter { name in
+                let root = name.split(separator: ".").first.map(String.init) ?? name
+                return !genericParameterNames.contains(root)
+            }
+        }
 
         return TypeFacts(
             key: key,
@@ -139,6 +147,7 @@ public enum TypeMerger {
                 propertyAccessors: propertyAccessors,
                 coupledTypes: coupledTypes,
                 inheritedTypes: inheritedTypes,
+                genericParameterNames: genericParameterNames,
                 conformsToSynthesizedProtocol: synthesized,
                 readMemberNames: readMemberNames,
                 calledMemberNames: calledMemberNames
@@ -200,7 +209,7 @@ public enum TypeMerger {
         var directMethods: [ProtocolKey: Set<String>] = [:]
         var inherits: [ProtocolKey: Set<String>] = [:]
         for type in types where type.kind == .protocolDecl {
-            let key = ProtocolKey(module: type.key.module, name: type.name)
+            let key = ProtocolKey(module: type.key.module, name: type.key.qualifiedName)
             directMethods[key, default: []].formUnion(type.methods.map(\.name))
             inherits[key, default: []].formUnion(type.inheritedTypes)
         }
@@ -229,9 +238,41 @@ public enum TypeMerger {
                 methods.formUnion(names)
             }
             for parent in inherits[current] ?? [] {
-                queue.append(ProtocolKey(module: current.module, name: parent))
+                if let resolvedParent = resolveProtocolKey(
+                    parent,
+                    fromScope: current.name,
+                    module: current.module,
+                    in: directMethods
+                ) {
+                    queue.append(resolvedParent)
+                }
             }
         }
         return methods
+    }
+
+    private static func resolveProtocolKey(
+        _ name: String,
+        fromScope scopeName: String,
+        module: String,
+        in directMethods: [ProtocolKey: Set<String>]
+    ) -> ProtocolKey? {
+        var prefix = enclosingPrefix(of: scopeName)
+        while !prefix.isEmpty {
+            let candidate = ProtocolKey(module: module, name: "\(prefix).\(name)")
+            if directMethods[candidate] != nil {
+                return candidate
+            }
+            prefix = enclosingPrefix(of: prefix)
+        }
+        let topLevel = ProtocolKey(module: module, name: name)
+        return directMethods[topLevel] != nil ? topLevel : nil
+    }
+
+    private static func enclosingPrefix(of qualifiedName: String) -> String {
+        guard let dot = qualifiedName.lastIndex(of: ".") else {
+            return ""
+        }
+        return String(qualifiedName[..<dot])
     }
 }

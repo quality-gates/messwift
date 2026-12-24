@@ -18,9 +18,9 @@ All `codesize` rules default to priority `3`.
 
 | Rule | Property | Default | Trigger | Scope |
 | :--- | :--- | :---: | :---: | :--- |
-| `CyclomaticComplexity` | `reportLevel`, `showMethodsComplexity`, `showClassesComplexity` | `10`, `true`, `true` | `>=` | Functions, methods, initializers, subscripts |
-| `NPathComplexity` | `minimum` | `200` | `>=` | Functions, methods, initializers, subscripts |
-| `ExcessiveMethodLength` | `minimum`, `ignore-whitespace` | `100`, `false` | `>=` | Functions, methods, initializers, subscripts |
+| `CyclomaticComplexity` | `reportLevel`, `showMethodsComplexity`, `showClassesComplexity` | `10`, `true`, `true` | `>=` | Functions, methods, initializers, subscripts, accessors |
+| `NPathComplexity` | `minimum` | `200` | `>=` | Functions, methods, initializers, subscripts, accessors |
+| `ExcessiveMethodLength` | `minimum`, `ignore-whitespace` | `100`, `false` | `>=` | Functions, methods, initializers, subscripts, accessors |
 | `ExcessiveClassLength` | `minimum`, `ignore-whitespace` | `1000`, `false` | `>=` | Nominal types (including merged same-module extensions) |
 | `ExcessiveParameterList` | `minimum` | `10` | `>=` | Functions, methods, initializers, subscripts |
 | `ExcessivePublicCount` | `minimum` | `45` | `>=` | Nominal types (`open`/`public` fields + methods; skips protocols) |
@@ -28,8 +28,8 @@ All `codesize` rules default to priority `3`.
 | `TooManyMethods` | `maxmethods`, `maxifacemethods`, `ignorepattern` | `25`, `10`, `(^(set\|get\|is\|has\|with))i` | `>` | Nominal types (`maxmethods`) and protocols (`maxifacemethods`) |
 | `TooManyPublicMethods` | `maxmethods`, `ignorepattern` | `10`, `(^(set\|get\|is\|has\|with))i` | `>` | Nominal types (`open`/`public` methods; skips protocols) |
 | `ExcessiveClassComplexity` | `maximum` | `50` | `>=` | Nominal types (Weighted Method Count: sum of method CCNs; skips protocols) |
-| `NestingDepth` | `maxdepth` | `5` | `>` | Functions, methods, initializers, subscripts (`else if` chains do not add depth) |
-| `CognitiveComplexity` | `reportLevel` | `20` | `>=` | Functions, methods, initializers, subscripts (SonarSource algorithm) |
+| `NestingDepth` | `maxdepth` | `5` | `>` | Functions, methods, initializers, subscripts, accessors (`else if` chains do not add depth) |
+| `CognitiveComplexity` | `reportLevel` | `20` | `>=` | Functions, methods, initializers, subscripts, accessors (SonarSource algorithm) |
 | `ExcessiveReturnCount` | `maxresults` | `3` | `>` | Functions and methods returning tuples with more than `maxresults` elements |
 
 `CyclomaticComplexity` accepts `showClassesComplexity` for PHPMD compatibility (mirroring `messgo`). Per-type aggregate complexity is reported by `ExcessiveClassComplexity`.

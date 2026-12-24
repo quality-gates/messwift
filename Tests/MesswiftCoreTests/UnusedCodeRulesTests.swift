@@ -476,8 +476,7 @@ private func analyzeUnusedMulti(
         case empty
     }
 
-    func handleCatch(error: String) {
-        let localError = "outer"
+    func handleBareCatch(error: String) {
         do {
             try performWork()
         } catch {
@@ -486,15 +485,18 @@ private func analyzeUnusedMulti(
 
         do {
             try performWork()
-        } catch is MyError {
-            log(error)
-        }
+        } catch {}
+    }
 
+    func handlePatternedCatch(error: String) {
+        let localError = "outer"
         do {
             try performWork()
-        } catch {}
-
-        _ = localError
+        } catch is MyError {
+            log(error)
+        } catch _ {
+            log(localError)
+        }
     }
 
     func handleCatchOuterLocal() {
@@ -502,6 +504,15 @@ private func analyzeUnusedMulti(
         do {
             try performWork()
         } catch {
+            log(error)
+        }
+    }
+
+    func handlePatternedCatchOuterLocal() {
+        let error = "used outer"
+        do {
+            try performWork()
+        } catch MyError.failed {
             log(error)
         }
     }
@@ -529,12 +540,14 @@ private func analyzeUnusedMulti(
     #expect(paramViolations.map(\.description) == [
         "Avoid unused parameters such as 'error'.",
     ])
+    #expect(paramViolations.map(\.functionName) == ["handleBareCatch"])
 
     let localViolations = try analyzeUnusedSingle(source, ruleName: "UnusedLocalVariable")
     #expect(localViolations.map(\.description) == [
         "Avoid unused local variables such as 'error'.",
         "Avoid unused local variables such as 'unused'.",
     ])
+    #expect(localViolations.map(\.functionName) == ["handleCatchOuterLocal", "handleSwitchUnused"])
 }
 
 @Test func subscriptAndComputedPropertyAccessorsIsolateScopesAndReportRealLines() throws {
@@ -617,4 +630,119 @@ private func analyzeUnusedMulti(
     #expect(violations[0].typeName == "Unrelated")
     #expect(violations[0].methodName == "handle")
     #expect(violations[0].description == "Avoid unused private methods such as 'handle'.")
+}
+
+@Test func ifConfigWithoutElsePreservesOuterParameterAndLocalReads() throws {
+    let source = """
+    func example(_ x: Int) -> Int {
+        #if DEBUG
+        let x = 1
+        #endif
+        return x
+    }
+
+    func shadowedByBothBranches(_ y: Int) -> Int {
+        #if DEBUG
+        let y = 1
+        #else
+        let y = 2
+        #endif
+        return y
+    }
+    """
+
+    let paramViolations = try analyzeUnusedSingle(source, ruleName: "UnusedFormalParameter")
+    #expect(paramViolations.map(\.description) == [
+        "Avoid unused parameters such as 'y'.",
+    ])
+
+    let localViolations = try analyzeUnusedSingle(source, ruleName: "UnusedLocalVariable")
+    #expect(localViolations.isEmpty)
+}
+
+@Test func extensionFieldReportsDeclaringFileAndIsolatesFileprivateLookup() throws {
+    let fileA = """
+    struct Foo {}
+
+    struct Unrelated {
+        var dead: Int = 1
+        func readDead() -> Int { dead }
+    }
+    """
+    let fileB = """
+    private extension Foo {
+        static let dead = 1
+        static let usedInB = 2
+    }
+
+    struct HelperInB {
+        func readUsed() -> Int { Foo.usedInB }
+    }
+    """
+
+    let violations = try analyzeUnusedMulti(
+        [
+            (path: "Sources/Demo/A.swift", source: fileA),
+            (path: "Sources/Demo/B.swift", source: fileB),
+        ],
+        ruleName: "UnusedPrivateField"
+    )
+    #expect(violations.count == 1)
+    #expect(violations[0].file == "Sources/Demo/B.swift")
+    #expect(violations[0].beginLine == 2)
+    #expect(violations[0].description == "Avoid unused private fields such as 'dead'.")
+}
+
+@Test func sameNamedMethodCallDoesNotMarkUnusedPrivateFieldAsUsed() throws {
+    let source = """
+    struct Example {
+        private let size = 0
+        private let callback: () -> Void
+
+        init(callback: @escaping () -> Void) {
+            self.callback = callback
+        }
+
+        func size(_ n: Int) -> Int { n }
+
+        func run() -> Int {
+            callback()
+            return size(1)
+        }
+    }
+    """
+
+    let violations = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateField")
+    #expect(violations.count == 1)
+    #expect(violations[0].beginLine == 2)
+    #expect(violations[0].description == "Avoid unused private fields such as 'size'.")
+}
+
+@Test func qualifiedProtocolConformanceDoesNotMatchTopLevelProtocolName() throws {
+    let source = """
+    protocol P {
+        func dead()
+    }
+
+    enum Namespace {
+        protocol P {}
+        protocol Q {
+            func live()
+        }
+    }
+
+    struct Example: Namespace.P {
+        private func dead() {}
+    }
+
+    struct Conforming: Namespace.Q {
+        private func live() {}
+    }
+    """
+
+    let violations = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateMethod")
+    #expect(violations.count == 1)
+    #expect(violations[0].typeName == "Example")
+    #expect(violations[0].methodName == "dead")
+    #expect(violations[0].description == "Avoid unused private methods such as 'dead'.")
 }

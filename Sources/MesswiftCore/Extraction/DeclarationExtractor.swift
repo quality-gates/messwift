@@ -291,7 +291,8 @@ enum TypeFragmentBuilder {
             privateFile: privateFile
         )
         let inherited = CouplingScanner.collectInheritedNames(from: header.clauses.inheritance)
-        let synthesized = !inherited.isDisjoint(with: CouplingScanner.synthesizedProtocols)
+        let synthesized = CouplingScanner.conformsToSynthesizedProtocol(inherited)
+        let genericParameterNames = CouplingScanner.collectGenericParamNames(from: header.clauses.genericParams)
         let shortName = header.qualifiedName.split(separator: ".").last.map(String.init) ?? header.qualifiedName
         let coupled = CouplingScanner.scanTypeCoupling(
             members: header.memberBlock,
@@ -325,6 +326,7 @@ enum TypeFragmentBuilder {
                 propertyAccessors: members.propertyAccessors,
                 coupledTypes: coupled,
                 inheritedTypes: inherited,
+                genericParameterNames: genericParameterNames,
                 conformsToSynthesizedProtocol: synthesized,
                 readMemberNames: members.readMemberNames,
                 calledMemberNames: members.calledMemberNames
@@ -433,7 +435,8 @@ enum TypeFragmentBuilder {
                         access: access,
                         isStatic: isStatic,
                         isMutable: isMutable,
-                        isStored: isStored
+                        isStored: isStored,
+                        file: context.path
                     )
                 )
                 if isStatic && isMutable && isStored {
@@ -492,14 +495,16 @@ enum TypeFragmentBuilder {
                 signature: signature,
                 recursionName: nil
             )
-            let (facts, usageResult) = CallableFinalizer.finalize(
+            let results = CallableFinalizer.finalizeAccessors(
                 descriptor: descriptor,
                 accessorBlock: accessorBlock,
                 context: context
             )
-            members.propertyAccessors.append(facts)
-            members.readMemberNames.formUnion(usageResult.readMemberNames)
-            members.calledMemberNames.formUnion(usageResult.calledMemberNames)
+            for (facts, usageResult) in results {
+                members.propertyAccessors.append(facts)
+                members.readMemberNames.formUnion(usageResult.readMemberNames)
+                members.calledMemberNames.formUnion(usageResult.calledMemberNames)
+            }
         }
     }
 
@@ -510,6 +515,26 @@ enum TypeFragmentBuilder {
         context: ExtractionContext,
         members: inout TypeMemberAccumulator
     ) {
+        if let sub = decl.as(SubscriptDeclSyntax.self) {
+            let results = CallableExtractor.extractSubscript(
+                sub,
+                ownerKey: ownerKey,
+                defaultAccess: defaultAccess,
+                context: context
+            )
+            for (index, item) in results.enumerated() {
+                let (facts, usageResult) = item
+                if index == 0 {
+                    members.methods.append(facts)
+                } else {
+                    members.propertyAccessors.append(facts)
+                }
+                members.readMemberNames.formUnion(usageResult.readMemberNames)
+                members.calledMemberNames.formUnion(usageResult.calledMemberNames)
+            }
+            return
+        }
+
         let extracted: (FunctionFacts, UsageScanResult)?
         if let fn = decl.as(FunctionDeclSyntax.self) {
             extracted = CallableExtractor.extractFunction(
@@ -529,13 +554,6 @@ enum TypeFragmentBuilder {
             extracted = CallableExtractor.extractDeinitializer(
                 deinitializer,
                 ownerKey: ownerKey,
-                context: context
-            )
-        } else if let sub = decl.as(SubscriptDeclSyntax.self) {
-            extracted = CallableExtractor.extractSubscript(
-                sub,
-                ownerKey: ownerKey,
-                defaultAccess: defaultAccess,
                 context: context
             )
         } else {
@@ -648,7 +666,7 @@ enum CallableExtractor {
         ownerKey: TypeKey,
         defaultAccess: AccessLevel,
         context: ExtractionContext
-    ) -> (FunctionFacts, UsageScanResult) {
+    ) -> [(FunctionFacts, UsageScanResult)] {
         let params = SyntaxHelpers.parameters(
             from: decl.parameterClause,
             converter: context.converter
@@ -669,11 +687,21 @@ enum CallableExtractor {
             signature: signature,
             recursionName: nil
         )
-        return CallableFinalizer.finalize(descriptor: descriptor, accessorBlock: decl.accessorBlock, context: context)
+        return CallableFinalizer.finalizeAccessors(
+            descriptor: descriptor,
+            accessorBlock: decl.accessorBlock,
+            context: context
+        )
     }
 }
 
 enum CallableFinalizer {
+    private struct RawAccessorScan {
+        let accessor: AccessorDeclSyntax
+        let controlFlow: ControlFlowResult
+        let usageResult: UsageScanResult
+    }
+
     static func hasAccessorBody(_ block: AccessorBlockSyntax?) -> Bool {
         guard let block else { return false }
         switch block.accessors {
@@ -708,27 +736,122 @@ enum CallableFinalizer {
         return makeResult(descriptor: descriptor, controlFlow: controlResult.node, usageResult: usageResult)
     }
 
-    static func finalize(
+    static func finalizeAccessors(
         descriptor: CallableDescriptor,
         accessorBlock: AccessorBlockSyntax?,
         context: ExtractionContext
-    ) -> (FunctionFacts, UsageScanResult) {
+    ) -> [(FunctionFacts, UsageScanResult)] {
         guard let accessorBlock, hasAccessorBody(accessorBlock) else {
-            return makeEmpty(descriptor: descriptor)
+            return [makeEmpty(descriptor: descriptor)]
         }
-        let loweringCtx = LoweringContext(
-            functionName: descriptor.recursionName,
-            converter: context.converter
+        switch accessorBlock.accessors {
+        case .getter(let statements):
+            return [finalize(descriptor: descriptor, statements: statements, context: context)]
+        case .accessors(let list):
+            let bodied = list.filter { $0.body != nil }
+            return finalizeAccessorList(bodied, descriptor: descriptor, context: context)
+        }
+    }
+
+    private static func finalizeAccessorList(
+        _ accessors: AccessorDeclListSyntax,
+        descriptor: CallableDescriptor,
+        context: ExtractionContext
+    ) -> [(FunctionFacts, UsageScanResult)] {
+        var scans: [RawAccessorScan] = []
+        var readParamNames: Set<String> = []
+        for accessor in accessors {
+            guard let body = accessor.body else { continue }
+            let loweringCtx = LoweringContext(
+                functionName: descriptor.recursionName,
+                converter: context.converter
+            )
+            let controlResult = ControlFlowLowerer.lower(statements: body.statements, context: loweringCtx)
+            let usageResult = UsageScanner.scanAccessor(
+                accessor,
+                parameters: descriptor.signature.parameters,
+                ownerType: descriptor.ownerKey?.qualifiedName,
+                controlFlow: controlResult,
+                converter: context.converter
+            )
+            recordReadParams(
+                descriptor.signature.parameters,
+                unread: usageResult.usage.unreadParameters,
+                into: &readParamNames
+            )
+            scans.append(RawAccessorScan(accessor: accessor, controlFlow: controlResult, usageResult: usageResult))
+        }
+        let combinedUnread = descriptor.signature.parameters.filter {
+            !$0.isWildcard && !readParamNames.contains($0.name)
+        }
+        return scans.enumerated().map { index, scan in
+            buildAccessorResult(
+                scan: scan,
+                isPrimary: index == 0,
+                descriptor: descriptor,
+                combinedUnread: combinedUnread,
+                context: context
+            )
+        }
+    }
+
+    private static func recordReadParams(
+        _ parameters: [ParameterFacts],
+        unread: [ParameterFacts],
+        into readNames: inout Set<String>
+    ) {
+        let unreadNames = Set(unread.map(\.name))
+        for param in parameters where !param.isWildcard && !unreadNames.contains(param.name) {
+            readNames.insert(param.name)
+        }
+    }
+
+    private static func buildAccessorResult(
+        scan: RawAccessorScan,
+        isPrimary: Bool,
+        descriptor: CallableDescriptor,
+        combinedUnread: [ParameterFacts],
+        context: ExtractionContext
+    ) -> (FunctionFacts, UsageScanResult) {
+        let signature = isPrimary
+            ? descriptor.signature
+            : FunctionSignatureFacts(
+                access: descriptor.signature.access,
+                isStatic: descriptor.signature.isStatic,
+                isOverride: descriptor.signature.isOverride,
+                hasBody: true,
+                returnCount: 0,
+                parameters: []
+            )
+        let accessorDescriptor = CallableDescriptor(
+            name: "\(descriptor.name).\(scan.accessor.accessorSpecifier.text)",
+            ownerKey: descriptor.ownerKey,
+            kind: isPrimary ? descriptor.kind : .accessor,
+            span: SyntaxHelpers.span(for: scan.accessor, context: context),
+            signature: signature,
+            recursionName: nil
         )
-        let controlResult = ControlFlowLowerer.lower(accessorBlock: accessorBlock, context: loweringCtx)
-        let usageResult = UsageScanner.scanAccessorBlock(
-            accessorBlock,
-            parameters: descriptor.signature.parameters,
-            ownerType: descriptor.ownerKey?.qualifiedName,
-            controlFlow: controlResult,
-            converter: context.converter
+        let baseUsage = scan.usageResult.usage
+        let adjustedUsage = FunctionUsageFacts(
+            unreadParameters: isPrimary ? combinedUnread : [],
+            locals: baseUsage.locals,
+            calls: baseUsage.calls,
+            selfFieldAccesses: baseUsage.selfFieldAccesses,
+            selfMethodCalls: baseUsage.selfMethodCalls,
+            wrappedAccessorField: baseUsage.wrappedAccessorField,
+            emptyCatchLines: baseUsage.emptyCatchLines,
+            loopCountHits: baseUsage.loopCountHits
         )
-        return makeResult(descriptor: descriptor, controlFlow: controlResult.node, usageResult: usageResult)
+        let adjustedScan = UsageScanResult(
+            usage: adjustedUsage,
+            readMemberNames: scan.usageResult.readMemberNames,
+            calledMemberNames: scan.usageResult.calledMemberNames
+        )
+        return makeResult(
+            descriptor: accessorDescriptor,
+            controlFlow: scan.controlFlow.node,
+            usageResult: adjustedScan
+        )
     }
 
     private static func makeEmpty(descriptor: CallableDescriptor) -> (FunctionFacts, UsageScanResult) {

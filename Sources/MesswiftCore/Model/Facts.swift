@@ -22,6 +22,7 @@ public struct ProtocolKey: Sendable, Hashable {
 
 public struct FieldFacts: Sendable, Hashable {
     public let name: String
+    public let file: String
     public let line: Int
     public let access: AccessLevel
     public let isStatic: Bool
@@ -34,9 +35,11 @@ public struct FieldFacts: Sendable, Hashable {
         access: AccessLevel,
         isStatic: Bool,
         isMutable: Bool,
-        isStored: Bool
+        isStored: Bool,
+        file: String = ""
     ) {
         self.name = name
+        self.file = file
         self.line = line
         self.access = access
         self.isStatic = isStatic
@@ -203,6 +206,7 @@ public struct TypeMembers: Sendable, Hashable {
     public let propertyAccessors: [FunctionFacts]
     public let coupledTypes: Set<String>
     public let inheritedTypes: Set<String>
+    public let genericParameterNames: Set<String>
     public let conformsToSynthesizedProtocol: Bool
     public let readMemberNames: Set<String>
     public let calledMemberNames: Set<String>
@@ -213,6 +217,7 @@ public struct TypeMembers: Sendable, Hashable {
         propertyAccessors: [FunctionFacts] = [],
         coupledTypes: Set<String> = [],
         inheritedTypes: Set<String> = [],
+        genericParameterNames: Set<String> = [],
         conformsToSynthesizedProtocol: Bool = false,
         readMemberNames: Set<String> = [],
         calledMemberNames: Set<String> = []
@@ -222,6 +227,7 @@ public struct TypeMembers: Sendable, Hashable {
         self.propertyAccessors = propertyAccessors
         self.coupledTypes = coupledTypes
         self.inheritedTypes = inheritedTypes
+        self.genericParameterNames = genericParameterNames
         self.conformsToSynthesizedProtocol = conformsToSynthesizedProtocol
         self.readMemberNames = readMemberNames
         self.calledMemberNames = calledMemberNames
@@ -240,6 +246,7 @@ public struct TypeFragment: Sendable, Hashable {
     public let propertyAccessors: [FunctionFacts]
     public let coupledTypes: Set<String>
     public let inheritedTypes: Set<String>
+    public let genericParameterNames: Set<String>
     public let conformsToSynthesizedProtocol: Bool
     public let readMemberNames: Set<String>
     public let calledMemberNames: Set<String>
@@ -264,6 +271,7 @@ public struct TypeFragment: Sendable, Hashable {
         self.propertyAccessors = members.propertyAccessors
         self.coupledTypes = members.coupledTypes
         self.inheritedTypes = members.inheritedTypes
+        self.genericParameterNames = members.genericParameterNames
         self.conformsToSynthesizedProtocol = members.conformsToSynthesizedProtocol
         self.readMemberNames = members.readMemberNames
         self.calledMemberNames = members.calledMemberNames
@@ -282,6 +290,7 @@ public struct TypeFacts: Sendable, Hashable {
     public let propertyAccessors: [FunctionFacts]
     public let coupledTypes: Set<String>
     public let inheritedTypes: Set<String>
+    public let genericParameterNames: Set<String>
     public let conformsToSynthesizedProtocol: Bool
     public let readMemberNames: Set<String>
     public let calledMemberNames: Set<String>
@@ -306,6 +315,7 @@ public struct TypeFacts: Sendable, Hashable {
         self.propertyAccessors = members.propertyAccessors
         self.coupledTypes = members.coupledTypes
         self.inheritedTypes = members.inheritedTypes
+        self.genericParameterNames = members.genericParameterNames
         self.conformsToSynthesizedProtocol = members.conformsToSynthesizedProtocol
         self.readMemberNames = members.readMemberNames
         self.calledMemberNames = members.calledMemberNames

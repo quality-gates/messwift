@@ -595,3 +595,33 @@ private func analyzeDesignMulti(
     #expect(violations.count == 2)
     #expect(violations.map(\.beginLine) == [5, 10])
 }
+
+@Test func constrainedExtensionExcludesNominalTypeGenericParametersFromCoupling() throws {
+    let source = """
+    struct Box<T> {}
+
+    extension Box where T == Payload {
+        func extract(_ value: T) -> Payload { value }
+    }
+    """
+
+    let facts = try SourceParser.parse(source: source, path: "Sources/Demo/Box.swift").get()
+    let project = TypeMerger.merge(files: [facts])
+    let box = try #require(project.types.first { $0.name == "Box" })
+    #expect(box.coupledTypes == ["Payload"])
+
+    let atOne = try analyzeDesignSingle(
+        source,
+        ruleName: "CouplingBetweenObjects",
+        overrides: ["maximum": "1"]
+    )
+    #expect(atOne.count == 1)
+    #expect(atOne[0].description.contains("value of 1."))
+
+    let atTwo = try analyzeDesignSingle(
+        source,
+        ruleName: "CouplingBetweenObjects",
+        overrides: ["maximum": "2"]
+    )
+    #expect(atTwo.isEmpty)
+}

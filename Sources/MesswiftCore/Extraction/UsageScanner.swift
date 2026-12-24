@@ -16,8 +16,15 @@ struct UsageScanResult {
 }
 
 enum ScopeEntry: Equatable {
-    case bindings([Int])
+    case bindings([Int], fallsThrough: Bool = false)
     case shadowed
+
+    var fallsThroughToMember: Bool {
+        if case .bindings(_, let fallsThrough) = self {
+            return fallsThrough
+        }
+        return false
+    }
 }
 
 struct UsageScopeState {
@@ -111,9 +118,9 @@ struct UsageScopeState {
     mutating func markIdentifierRead(_ name: String) {
         if let entry = resolve(name) {
             markEntryRead(entry, inOutOnly: false)
-            return
+            if !entry.fallsThroughToMember { return }
         }
-        guard ownerType != nil, Self.isCandidateMember(name) else { return }
+        guard isCandidateSelfMember(name) else { return }
         selfFieldAccesses.insert(name)
         readMemberNames.insert(name)
     }
@@ -121,9 +128,9 @@ struct UsageScopeState {
     mutating func markIdentifierWrite(_ name: String) {
         if let entry = resolve(name) {
             markEntryRead(entry, inOutOnly: true)
-            return
+            if !entry.fallsThroughToMember { return }
         }
-        guard ownerType != nil, Self.isCandidateMember(name) else { return }
+        guard isCandidateSelfMember(name) else { return }
         selfFieldAccesses.insert(name)
     }
 
@@ -161,9 +168,9 @@ struct UsageScopeState {
         guard isUnqualified else { return }
         if let entry = resolve(name) {
             markEntryRead(entry, inOutOnly: false)
-            return
+            if !entry.fallsThroughToMember { return }
         }
-        if ownerType != nil, Self.isCandidateMember(name) {
+        if isCandidateSelfMember(name) {
             selfMethodCalls.insert(name)
             calledMemberNames.insert(name)
         }
@@ -207,19 +214,23 @@ struct UsageScopeState {
     }
 
     private mutating func markEntryRead(_ entry: ScopeEntry, inOutOnly: Bool) {
-        guard case .bindings(let indices) = entry else { return }
+        guard case .bindings(let indices, _) = entry else { return }
         for index in indices where !inOutOnly || bindings[index].isInOut {
             bindings[index].isRead = true
         }
     }
 
-    private func resolve(_ name: String) -> ScopeEntry? {
+    func resolve(_ name: String) -> ScopeEntry? {
         for scope in scopes.reversed() {
             if let entry = scope[name] {
                 return entry
             }
         }
         return nil
+    }
+
+    private func isCandidateSelfMember(_ name: String) -> Bool {
+        ownerType != nil && Self.isCandidateMember(name)
     }
 
     private static func isCandidateMember(_ name: String) -> Bool {
@@ -233,29 +244,72 @@ struct UsageScopeState {
 private enum ScopeBranchMerger {
     static func merge(
         branchScopes: [[String: ScopeEntry]],
-        onto baseScope: [String: ScopeEntry]
+        onto baseScope: [String: ScopeEntry],
+        resolveOuter: (String) -> ScopeEntry?
     ) -> [String: ScopeEntry] {
         var merged = baseScope
-        var addedIndices: [String: [Int]] = [:]
-        var addedShadows: Set<String> = []
-
+        var reboundNames: Set<String> = []
         for branch in branchScopes {
             for (name, entry) in branch where entry != baseScope[name] {
-                switch entry {
-                case .bindings(let indices):
-                    addedIndices[name, default: []].append(contentsOf: indices)
-                case .shadowed:
-                    addedShadows.insert(name)
-                }
+                reboundNames.insert(name)
             }
         }
-        for name in addedShadows {
-            merged[name] = .shadowed
-        }
-        for (name, indices) in addedIndices {
-            merged[name] = .bindings(indices)
+        for name in reboundNames {
+            merged[name] = mergeName(
+                name,
+                branchScopes: branchScopes,
+                baseEntry: baseScope[name],
+                outerEntry: resolveOuter(name)
+            )
         }
         return merged
+    }
+
+    private static func mergeName(
+        _ name: String,
+        branchScopes: [[String: ScopeEntry]],
+        baseEntry: ScopeEntry?,
+        outerEntry: ScopeEntry?
+    ) -> ScopeEntry {
+        var indices: [Int] = []
+        var fallsThrough = false
+        var sawUnrebound = false
+
+        for branch in branchScopes {
+            let entry = branch[name]
+            if entry == baseEntry {
+                sawUnrebound = true
+            } else if let entry {
+                mergeEntry(entry, into: &indices, fallsThrough: &fallsThrough)
+            }
+        }
+        if sawUnrebound {
+            mergeEntry(outerEntry, into: &indices, fallsThrough: &fallsThrough)
+        }
+        if indices.isEmpty && !fallsThrough {
+            return .shadowed
+        }
+        return .bindings(indices, fallsThrough: fallsThrough)
+    }
+
+    private static func mergeEntry(
+        _ entry: ScopeEntry?,
+        into indices: inout [Int],
+        fallsThrough: inout Bool
+    ) {
+        switch entry {
+        case .bindings(let incoming, let incomingFallsThrough):
+            for value in incoming where !indices.contains(value) {
+                indices.append(value)
+            }
+            if incomingFallsThrough {
+                fallsThrough = true
+            }
+        case .shadowed:
+            break
+        case nil:
+            fallsThrough = true
+        }
     }
 }
 
@@ -290,8 +344,8 @@ enum UsageScanner {
         )
     }
 
-    static func scanAccessorBlock(
-        _ accessorBlock: AccessorBlockSyntax,
+    static func scanAccessor(
+        _ accessor: AccessorDeclSyntax,
         parameters: [ParameterFacts],
         ownerType: String?,
         controlFlow: ControlFlowResult,
@@ -302,7 +356,7 @@ enum UsageScanner {
             parameters: parameters,
             converter: converter
         )
-        scanAccessorBlock(accessorBlock, state: &state)
+        scanAccessor(accessor, state: &state)
         return state.buildResult(
             wrappedField: nil,
             emptyCatchLines: controlFlow.emptyCatchLines,
@@ -407,14 +461,28 @@ enum UsageScanner {
         let topIndex = state.scopes.count - 1
         let baseScope = state.scopes[topIndex]
         var branchScopes: [[String: ScopeEntry]] = []
+        var hasUnconditionalElse = false
         for clause in ifConfig.clauses {
+            if clause.condition == nil {
+                hasUnconditionalElse = true
+            }
             if case .statements(let stmts) = clause.elements {
                 state.scopes[topIndex] = baseScope
                 scanStatements(stmts, state: &state)
                 branchScopes.append(state.scopes[topIndex])
+            } else {
+                branchScopes.append(baseScope)
             }
         }
-        state.scopes[topIndex] = ScopeBranchMerger.merge(branchScopes: branchScopes, onto: baseScope)
+        if !hasUnconditionalElse {
+            branchScopes.append(baseScope)
+        }
+        state.scopes[topIndex] = baseScope
+        state.scopes[topIndex] = ScopeBranchMerger.merge(
+            branchScopes: branchScopes,
+            onto: baseScope,
+            resolveOuter: { state.resolve($0) }
+        )
     }
 
     private static func scanStmt(_ stmt: StmtSyntax, state: inout UsageScopeState) {
@@ -567,16 +635,13 @@ enum UsageControlScanner {
         }
         var declaredInCatch: Set<String> = []
         for item in items {
-            var itemBoundAny = false
             if let pattern = item.pattern {
                 for (name, line) in PatternNameExtractor.names(from: pattern, converter: state.converter) {
-                    itemBoundAny = true
                     if declaredInCatch.insert(name).inserted {
                         state.declareLocal(name: name, line: line, isLoopVariable: false)
                     }
                 }
-            }
-            if !itemBoundAny {
+            } else {
                 state.declareShadow(name: "error")
             }
             if let whereExpr = item.whereClause?.condition {

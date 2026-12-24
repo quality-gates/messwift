@@ -88,6 +88,10 @@ enum RuleCandidateBuilder {
         return (updated, warnings)
     }
 
+    static func ruleName(for definition: ParsedRuleDef) -> String {
+        resolveRuleName(definition: definition, entry: RuleCatalog.entry(named: definition.phpmdClass))
+    }
+
     private static func resolveRuleName(definition: ParsedRuleDef, entry: RuleEntry?) -> String {
         if !definition.name.isEmpty {
             return definition.name
