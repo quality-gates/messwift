@@ -63,7 +63,8 @@ enum CodeSizeTypeRules {
             let threshold = context.properties.int("minimum", default: 45)
             let publicFields = type.fields.filter { $0.access.isPublicSurface }.count
             let publicMethods = type.methods.filter { $0.signature.access.isPublicSurface }.count
-            let count = publicFields + publicMethods
+            let publicSubscripts = type.subscriptAccessLevels.filter(\.isPublicSurface).count
+            let count = publicFields + publicMethods + publicSubscripts
             guard ThresholdBoundary.atOrAbove.isViolated(value: count, threshold: threshold) else {
                 return []
             }
@@ -119,7 +120,7 @@ enum CodeSizeTypeRules {
             let threshold = type.kind == .protocolDecl
                 ? context.properties.int("maxifacemethods", default: 10)
                 : context.properties.int("maxmethods", default: 25)
-            let count = countMatchingMethods(in: type.methods, publicOnly: false, context: context)
+            let count = countMatchingMethods(in: type, publicOnly: false, context: context)
             guard ThresholdBoundary.above.isViolated(value: count, threshold: threshold) else {
                 return []
             }
@@ -148,7 +149,7 @@ enum CodeSizeTypeRules {
         return RuleEntry(descriptor: descriptor, evaluator: .type { type, context in
             guard type.kind != .protocolDecl else { return [] }
             let threshold = context.properties.int("maxmethods", default: 10)
-            let count = countMatchingMethods(in: type.methods, publicOnly: true, context: context)
+            let count = countMatchingMethods(in: type, publicOnly: true, context: context)
             guard ThresholdBoundary.above.isViolated(value: count, threshold: threshold) else {
                 return []
             }
@@ -174,7 +175,8 @@ enum CodeSizeTypeRules {
         return RuleEntry(descriptor: descriptor, evaluator: .type { type, context in
             guard type.kind != .protocolDecl else { return [] }
             let threshold = context.properties.int("maximum", default: 50)
-            let wmc = (type.methods + type.propertyAccessors).reduce(0) {
+            let subscriptAccessors = type.propertyAccessors.filter { $0.kind == .subscriptDecl }
+            let wmc = (type.methods + subscriptAccessors).reduce(0) {
                 $0 + CyclomaticMetrics.complexity(of: $1.controlFlow)
             }
             guard ThresholdBoundary.atOrAbove.isViolated(value: wmc, threshold: threshold) else {
@@ -185,22 +187,27 @@ enum CodeSizeTypeRules {
     }
 
     private static func countMatchingMethods(
-        in methods: [FunctionFacts],
+        in type: TypeFacts,
         publicOnly: Bool,
         context: RuleContext
     ) -> Int {
         let pattern = context.properties.string("ignorepattern", default: defaultIgnorePattern)
         let ignoreRegex = PHPMDRegex.compile(pattern)
-        var count = 0
-        for method in methods {
-            if publicOnly && !method.signature.access.isPublicSurface {
-                continue
-            }
-            if let ignoreRegex, PHPMDRegex.matches(ignoreRegex, in: method.name) {
-                continue
-            }
-            count += 1
+        let methodCount = type.methods.filter { method in
+            let accessMatches = !publicOnly || method.signature.access.isPublicSurface
+            return accessMatches && !isIgnoredName(method.name, by: ignoreRegex)
+        }.count
+        guard !isIgnoredName("subscript", by: ignoreRegex) else {
+            return methodCount
         }
-        return count
+        let subscriptCount = publicOnly
+            ? type.subscriptAccessLevels.filter(\.isPublicSurface).count
+            : type.subscriptAccessLevels.count
+        return methodCount + subscriptCount
+    }
+
+    private static func isIgnoredName(_ name: String, by regex: NSRegularExpression?) -> Bool {
+        guard let regex else { return false }
+        return PHPMDRegex.matches(regex, in: name)
     }
 }

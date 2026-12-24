@@ -88,11 +88,13 @@ enum UnusedMemberEvaluator {
     static func evaluatePrivateFields(project: ProjectFacts, context: RuleContext) -> [Violation] {
         var violations: [Violation] = []
         for type in project.types where type.kind != .protocolDecl && !type.conformsToSynthesizedProtocol {
+            let methodNames = Set(type.methods.map(\.name))
             for field in type.fields where isCheckablePrivateField(field) {
                 let fieldFile = field.file.isEmpty ? type.primarySpan.file : field.file
                 if !isPrivateFieldUsed(
                     field,
                     inFile: fieldFile,
+                    methodNames: methodNames,
                     on: type,
                     in: project
                 ) {
@@ -187,19 +189,21 @@ enum UnusedMemberEvaluator {
     private static func isPrivateFieldUsed(
         _ field: FieldFacts,
         inFile fieldFile: String,
+        methodNames: Set<String>,
         on type: TypeFacts,
         in project: ProjectFacts
     ) -> Bool {
         if type.readMemberNames.contains(field.name) {
             return true
         }
-        if field.isCallable, type.calledMemberNames.contains(field.name) {
+        let mayBeCalled = field.isCallable || !methodNames.contains(field.name)
+        if mayBeCalled, type.calledMemberNames.contains(field.name) {
             return true
         }
         guard field.access == .fileprivate else {
             return false
         }
-        let fileRefs = field.isCallable
+        let fileRefs = mayBeCalled
             ? project.referencedMembersByFile[fieldFile]
             : project.referencedPropertiesByFile[fieldFile]
         return fileRefs?.contains(field.name) == true

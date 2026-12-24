@@ -203,10 +203,24 @@ public struct FunctionFacts: Sendable, Hashable {
     }
 }
 
+public struct TypeMemberReferences: Sendable, Hashable {
+    public let readMemberNames: Set<String>
+    public let calledMemberNames: Set<String>
+
+    public init(
+        readMemberNames: Set<String> = [],
+        calledMemberNames: Set<String> = []
+    ) {
+        self.readMemberNames = readMemberNames
+        self.calledMemberNames = calledMemberNames
+    }
+}
+
 public struct TypeMembers: Sendable, Hashable {
     public let fields: [FieldFacts]
     public let methods: [FunctionFacts]
     public let propertyAccessors: [FunctionFacts]
+    public let subscriptAccessLevels: [AccessLevel]
     public let coupledTypes: Set<String>
     public let inheritedTypes: Set<String>
     public let genericParameterNames: Set<String>
@@ -218,22 +232,23 @@ public struct TypeMembers: Sendable, Hashable {
         fields: [FieldFacts] = [],
         methods: [FunctionFacts] = [],
         propertyAccessors: [FunctionFacts] = [],
+        subscriptAccessLevels: [AccessLevel] = [],
         coupledTypes: Set<String> = [],
         inheritedTypes: Set<String> = [],
         genericParameterNames: Set<String> = [],
         conformsToSynthesizedProtocol: Bool = false,
-        readMemberNames: Set<String> = [],
-        calledMemberNames: Set<String> = []
+        references: TypeMemberReferences = TypeMemberReferences()
     ) {
         self.fields = fields
         self.methods = methods
         self.propertyAccessors = propertyAccessors
+        self.subscriptAccessLevels = subscriptAccessLevels
         self.coupledTypes = coupledTypes
         self.inheritedTypes = inheritedTypes
         self.genericParameterNames = genericParameterNames
         self.conformsToSynthesizedProtocol = conformsToSynthesizedProtocol
-        self.readMemberNames = readMemberNames
-        self.calledMemberNames = calledMemberNames
+        self.readMemberNames = references.readMemberNames
+        self.calledMemberNames = references.calledMemberNames
     }
 }
 
@@ -244,15 +259,18 @@ public struct TypeFragment: Sendable, Hashable {
     public let isExtension: Bool
     public let access: AccessLevel
     public let span: SourceSpan
-    public let fields: [FieldFacts]
-    public let methods: [FunctionFacts]
-    public let propertyAccessors: [FunctionFacts]
-    public let coupledTypes: Set<String>
-    public let inheritedTypes: Set<String>
-    public let genericParameterNames: Set<String>
-    public let conformsToSynthesizedProtocol: Bool
-    public let readMemberNames: Set<String>
-    public let calledMemberNames: Set<String>
+    private let members: TypeMembers
+
+    public var fields: [FieldFacts] { members.fields }
+    public var methods: [FunctionFacts] { members.methods }
+    public var propertyAccessors: [FunctionFacts] { members.propertyAccessors }
+    public var subscriptAccessLevels: [AccessLevel] { members.subscriptAccessLevels }
+    public var coupledTypes: Set<String> { members.coupledTypes }
+    public var inheritedTypes: Set<String> { members.inheritedTypes }
+    public var genericParameterNames: Set<String> { members.genericParameterNames }
+    public var conformsToSynthesizedProtocol: Bool { members.conformsToSynthesizedProtocol }
+    public var readMemberNames: Set<String> { members.readMemberNames }
+    public var calledMemberNames: Set<String> { members.calledMemberNames }
 
     public init(
         key: TypeKey,
@@ -269,15 +287,7 @@ public struct TypeFragment: Sendable, Hashable {
         self.isExtension = isExtension
         self.access = access
         self.span = span
-        self.fields = members.fields
-        self.methods = members.methods
-        self.propertyAccessors = members.propertyAccessors
-        self.coupledTypes = members.coupledTypes
-        self.inheritedTypes = members.inheritedTypes
-        self.genericParameterNames = members.genericParameterNames
-        self.conformsToSynthesizedProtocol = members.conformsToSynthesizedProtocol
-        self.readMemberNames = members.readMemberNames
-        self.calledMemberNames = members.calledMemberNames
+        self.members = members
     }
 }
 
@@ -288,15 +298,18 @@ public struct TypeFacts: Sendable, Hashable {
     public let access: AccessLevel
     public let primarySpan: SourceSpan
     public let allSpans: [SourceSpan]
-    public let fields: [FieldFacts]
-    public let methods: [FunctionFacts]
-    public let propertyAccessors: [FunctionFacts]
-    public let coupledTypes: Set<String>
-    public let inheritedTypes: Set<String>
-    public let genericParameterNames: Set<String>
-    public let conformsToSynthesizedProtocol: Bool
-    public let readMemberNames: Set<String>
-    public let calledMemberNames: Set<String>
+    private let members: TypeMembers
+
+    public var fields: [FieldFacts] { members.fields }
+    public var methods: [FunctionFacts] { members.methods }
+    public var propertyAccessors: [FunctionFacts] { members.propertyAccessors }
+    public var subscriptAccessLevels: [AccessLevel] { members.subscriptAccessLevels }
+    public var coupledTypes: Set<String> { members.coupledTypes }
+    public var inheritedTypes: Set<String> { members.inheritedTypes }
+    public var genericParameterNames: Set<String> { members.genericParameterNames }
+    public var conformsToSynthesizedProtocol: Bool { members.conformsToSynthesizedProtocol }
+    public var readMemberNames: Set<String> { members.readMemberNames }
+    public var calledMemberNames: Set<String> { members.calledMemberNames }
 
     public init(
         key: TypeKey,
@@ -313,15 +326,7 @@ public struct TypeFacts: Sendable, Hashable {
         self.access = access
         self.primarySpan = primarySpan
         self.allSpans = allSpans
-        self.fields = members.fields
-        self.methods = members.methods
-        self.propertyAccessors = members.propertyAccessors
-        self.coupledTypes = members.coupledTypes
-        self.inheritedTypes = members.inheritedTypes
-        self.genericParameterNames = members.genericParameterNames
-        self.conformsToSynthesizedProtocol = members.conformsToSynthesizedProtocol
-        self.readMemberNames = members.readMemberNames
-        self.calledMemberNames = members.calledMemberNames
+        self.members = members
     }
 }
 

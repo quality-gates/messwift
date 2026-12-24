@@ -874,3 +874,93 @@ private func makeStructWithMethods(count: Int, access: String = "", prefix: Stri
     ).isEmpty)
 }
 
+@Test func subscriptsCountOnceTowardMethodAndPublicCountsAndComputedPropertiesDoNotInflateWMC() throws {
+    let source = """
+    public struct Matrix {
+        private var cells: [Int] = []
+
+        public func alpha() {}
+        public func beta() {}
+
+        public subscript(index: Int) -> Int {
+            get {
+                if index < 0 { return 0 }
+                if index >= cells.count { return -1 }
+                return cells[index]
+            }
+            set {
+                if index >= 0 && index < cells.count {
+                    cells[index] = newValue
+                }
+            }
+        }
+
+        private var summary: Int {
+            get {
+                var total = 0
+                if cells.isEmpty { total += 1 }
+                if cells.count > 1 { total += 2 }
+                if cells.count > 2 { total += 3 }
+                if cells.count > 3 { total += 4 }
+                return total
+            }
+            set {
+                if newValue > 0 { cells.append(newValue) }
+            }
+        }
+    }
+    """
+
+    let tooManyAtTwo = try analyzeSingle(
+        source,
+        ruleName: "TooManyMethods",
+        overrides: ["maxmethods": "2"]
+    )
+    #expect(tooManyAtTwo.count == 1)
+    #expect(tooManyAtTwo[0].description.contains("has 3 non-getter- and setter-methods"))
+    #expect(try analyzeSingle(
+        source,
+        ruleName: "TooManyMethods",
+        overrides: ["maxmethods": "3"]
+    ).isEmpty)
+
+    let tooManyPublicAtTwo = try analyzeSingle(
+        source,
+        ruleName: "TooManyPublicMethods",
+        overrides: ["maxmethods": "2"]
+    )
+    #expect(tooManyPublicAtTwo.count == 1)
+    #expect(tooManyPublicAtTwo[0].description.contains("has 3 public methods"))
+    #expect(try analyzeSingle(
+        source,
+        ruleName: "TooManyPublicMethods",
+        overrides: ["maxmethods": "3"]
+    ).isEmpty)
+
+    let publicCountAtThree = try analyzeSingle(
+        source,
+        ruleName: "ExcessivePublicCount",
+        overrides: ["minimum": "3"]
+    )
+    #expect(publicCountAtThree.count == 1)
+    #expect(publicCountAtThree[0].description.contains("has 3 public methods and attributes"))
+    #expect(try analyzeSingle(
+        source,
+        ruleName: "ExcessivePublicCount",
+        overrides: ["minimum": "4"]
+    ).isEmpty)
+
+    let wmcAtEight = try analyzeSingle(
+        source,
+        ruleName: "ExcessiveClassComplexity",
+        overrides: ["maximum": "8"]
+    )
+    #expect(wmcAtEight.count == 1)
+    #expect(wmcAtEight[0].description.contains("overall complexity of 8"))
+    #expect(try analyzeSingle(
+        source,
+        ruleName: "ExcessiveClassComplexity",
+        overrides: ["maximum": "9"]
+    ).isEmpty)
+}
+

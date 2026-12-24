@@ -100,31 +100,42 @@ public enum TypeMerger {
             return mergeGroup(
                 key: key,
                 fragments: group,
-                inheritedGenerics: enclosingGenericParams(for: key, in: grouped)
+                inheritedGenerics: enclosingGenericParams(for: key, fragments: group, in: grouped)
             )
         }
     }
 
     private static func enclosingGenericParams(
         for key: TypeKey,
+        fragments: [TypeFragment],
         in grouped: [TypeKey: [TypeFragment]]
     ) -> Set<String> {
+        var candidateFiles = Set(fragments.map(\.span.file))
+        if let privateFile = key.privateFile {
+            candidateFiles.insert(privateFile)
+        }
         var result: Set<String> = []
         var prefix = enclosingPrefix(of: key.qualifiedName)
         while !prefix.isEmpty {
             let publicKey = TypeKey(module: key.module, qualifiedName: prefix, privateFile: nil)
-            for fragment in grouped[publicKey] ?? [] {
-                result.formUnion(fragment.genericParameterNames)
-            }
-            if let privateFile = key.privateFile {
-                let privateKey = TypeKey(module: key.module, qualifiedName: prefix, privateFile: privateFile)
-                for fragment in grouped[privateKey] ?? [] {
-                    result.formUnion(fragment.genericParameterNames)
-                }
+            appendGenerics(from: grouped[publicKey], into: &result)
+            for file in candidateFiles {
+                let privateKey = TypeKey(module: key.module, qualifiedName: prefix, privateFile: file)
+                appendGenerics(from: grouped[privateKey], into: &result)
             }
             prefix = enclosingPrefix(of: prefix)
         }
         return result
+    }
+
+    private static func appendGenerics(
+        from fragments: [TypeFragment]?,
+        into result: inout Set<String>
+    ) {
+        guard let fragments else { return }
+        for fragment in fragments {
+            result.formUnion(fragment.genericParameterNames)
+        }
     }
 
     private static func mergeGroup(
@@ -138,6 +149,7 @@ public enum TypeMerger {
         var fields: [FieldFacts] = []
         var methods: [FunctionFacts] = []
         var propertyAccessors: [FunctionFacts] = []
+        var subscriptAccessLevels: [AccessLevel] = []
         var coupledTypes: Set<String> = []
         var inheritedTypes: Set<String> = []
         var genericParameterNames = inheritedGenerics
@@ -149,6 +161,7 @@ public enum TypeMerger {
             fields.append(contentsOf: fragment.fields)
             methods.append(contentsOf: rekeyMethods(fragment.methods, to: key))
             propertyAccessors.append(contentsOf: rekeyMethods(fragment.propertyAccessors, to: key))
+            subscriptAccessLevels.append(contentsOf: fragment.subscriptAccessLevels)
             coupledTypes.formUnion(fragment.coupledTypes)
             inheritedTypes.formUnion(fragment.inheritedTypes)
             genericParameterNames.formUnion(fragment.genericParameterNames)
@@ -177,12 +190,15 @@ public enum TypeMerger {
                 fields: fields,
                 methods: methods,
                 propertyAccessors: propertyAccessors,
+                subscriptAccessLevels: subscriptAccessLevels,
                 coupledTypes: coupledTypes,
                 inheritedTypes: inheritedTypes,
                 genericParameterNames: genericParameterNames,
                 conformsToSynthesizedProtocol: synthesized,
-                readMemberNames: readMemberNames,
-                calledMemberNames: calledMemberNames
+                references: TypeMemberReferences(
+                    readMemberNames: readMemberNames,
+                    calledMemberNames: calledMemberNames
+                )
             )
         )
     }

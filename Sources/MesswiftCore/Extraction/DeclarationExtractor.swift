@@ -308,6 +308,7 @@ struct TypeMemberAccumulator {
     var fields: [FieldFacts] = []
     var methods: [FunctionFacts] = []
     var propertyAccessors: [FunctionFacts] = []
+    var subscriptAccessLevels: [AccessLevel] = []
     var readMemberNames: Set<String> = []
     var calledMemberNames: Set<String> = []
 }
@@ -372,12 +373,15 @@ enum TypeFragmentBuilder {
                 fields: members.fields,
                 methods: members.methods,
                 propertyAccessors: members.propertyAccessors,
+                subscriptAccessLevels: members.subscriptAccessLevels,
                 coupledTypes: coupled,
                 inheritedTypes: inherited,
                 genericParameterNames: genericParameterNames,
                 conformsToSynthesizedProtocol: synthesized,
-                readMemberNames: members.readMemberNames,
-                calledMemberNames: members.calledMemberNames
+                references: TypeMemberReferences(
+                    readMemberNames: members.readMemberNames,
+                    calledMemberNames: members.calledMemberNames
+                )
             )
         )
         accumulator.typeFragments.append(fragment)
@@ -567,6 +571,8 @@ enum TypeFragmentBuilder {
         members: inout TypeMemberAccumulator
     ) {
         if let sub = decl.as(SubscriptDeclSyntax.self) {
+            let access = SyntaxHelpers.accessLevel(from: sub.modifiers, defaultAccess: defaultAccess)
+            members.subscriptAccessLevels.append(access)
             let results = CallableExtractor.extractSubscript(
                 sub,
                 ownerKey: ownerKey,
@@ -872,7 +878,7 @@ enum CallableFinalizer {
         let accessorDescriptor = CallableDescriptor(
             name: "\(descriptor.name).\(scan.accessor.accessorSpecifier.text)",
             ownerKey: descriptor.ownerKey,
-            kind: isPrimary ? descriptor.kind : .accessor,
+            kind: descriptor.kind,
             span: SyntaxHelpers.span(for: scan.accessor, context: context),
             signature: signature,
             recursionName: nil

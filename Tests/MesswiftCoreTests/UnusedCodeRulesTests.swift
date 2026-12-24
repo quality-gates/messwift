@@ -805,3 +805,32 @@ private func analyzeUnusedMulti(
     )
     #expect(violations.isEmpty)
 }
+
+@Test func invokedTypealiasClosurePrivateAndFileprivateFieldsAreTrackedAsUsed() throws {
+    let source = """
+    typealias Handler = () -> Void
+
+    struct Runner {
+        private let work: Handler
+        fileprivate let notify: Handler
+
+        init(work: @escaping Handler, notify: @escaping Handler) {
+            self.work = work
+            self.notify = notify
+        }
+
+        func run() {
+            work()
+        }
+    }
+
+    struct Coordinator {
+        func trigger(_ runner: Runner) {
+            runner.notify()
+        }
+    }
+    """
+
+    let violations = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateField")
+    #expect(violations.isEmpty)
+}

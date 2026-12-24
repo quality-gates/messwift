@@ -676,3 +676,113 @@ private func writeXML(_ xml: String, to url: URL) throws {
     #expect(loaded.rules.map(\.descriptor.name) == ["CyclomaticComplexity", "NPathComplexity"])
     #expect(elapsed < .seconds(2))
 }
+
+@Test func scopedSingleRuleImportSkipsUnrelatedCyclicAndMalformedSiblingRefs() throws {
+    let dir = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let malformed = dir.appendingPathComponent("bad.xml")
+    try writeXML("<ruleset><rule ref=\"codesize\"", to: malformed)
+
+    let cycleA = dir.appendingPathComponent("cycle-a.xml")
+    let cycleB = dir.appendingPathComponent("cycle-b.xml")
+    try writeXML("<ruleset name=\"CycleA\"><rule ref=\"cycle-b.xml\"/></ruleset>", to: cycleA)
+    try writeXML("<ruleset name=\"CycleB\"><rule ref=\"cycle-a.xml\"/></ruleset>", to: cycleB)
+
+    let target = dir.appendingPathComponent("b.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Mixed">
+            <rule ref="codesize/CyclomaticComplexity">
+                <properties><property name="reportLevel" value="14"/></properties>
+            </rule>
+            <rule ref="bad.xml/NPathComplexity"/>
+            <rule ref="cycle-a.xml/ExcessiveMethodLength"/>
+            <rule ref="bad.xml">
+                <exclude name="CyclomaticComplexity"/>
+            </rule>
+        </ruleset>
+        """,
+        to: target
+    )
+
+    let loadedDirect = try RulesetLoader.load(spec: "\(target.path)/CyclomaticComplexity")
+    #expect(loadedDirect.rules.map(\.descriptor.name) == ["CyclomaticComplexity"])
+    #expect(loadedDirect.rules[0].properties.int("reportLevel", default: 0) == 14)
+
+    let wrapper = dir.appendingPathComponent("wrapper.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Wrapper">
+            <rule ref="b.xml/CyclomaticComplexity"/>
+        </ruleset>
+        """,
+        to: wrapper
+    )
+    let loadedViaWrapper = try RulesetLoader.load(spec: wrapper.path)
+    #expect(loadedViaWrapper.rules.map(\.descriptor.name) == ["CyclomaticComplexity"])
+    #expect(loadedViaWrapper.rules[0].properties.int("reportLevel", default: 0) == 14)
+}
+
+@Test func conflictingDiamondWithExcludedLeafConflictAndDistinctIrrelevantExcludesExpandsLinearly() throws {
+    let dir = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let leaf = dir.appendingPathComponent("c0.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Conflicting Leaf">
+            <rule ref="codesize/CyclomaticComplexity"/>
+            <rule ref="codesize/NPathComplexity">
+                <properties><property name="minimum" value="50"/></properties>
+            </rule>
+            <rule ref="codesize/NPathComplexity">
+                <properties><property name="minimum" value="100"/></properties>
+            </rule>
+        </ruleset>
+        """,
+        to: leaf
+    )
+    for level in 1...12 {
+        let prev = "c\(level - 1).xml"
+        let current = dir.appendingPathComponent("c\(level).xml")
+        try writeXML(
+            """
+            <?xml version="1.0"?>
+            <ruleset name="Conflicting Diamond \(level)">
+                <rule ref="\(prev)">
+                    <exclude name="Irrelevant\(level)A"/>
+                </rule>
+                <rule ref="\(prev)">
+                    <exclude name="Irrelevant\(level)B"/>
+                </rule>
+            </ruleset>
+            """,
+            to: current
+        )
+    }
+
+    let top = dir.appendingPathComponent("top.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Top Excluding Conflict">
+            <rule ref="c12.xml">
+                <exclude name="NPathComplexity"/>
+            </rule>
+        </ruleset>
+        """,
+        to: top
+    )
+
+    let clock = ContinuousClock()
+    var loaded = LoadedRuleSet(rules: [])
+    let elapsed = try clock.measure {
+        loaded = try RulesetLoader.load(spec: top.path)
+    }
+    #expect(loaded.rules.map(\.descriptor.name) == ["CyclomaticComplexity"])
+    #expect(elapsed < .seconds(2))
+}
