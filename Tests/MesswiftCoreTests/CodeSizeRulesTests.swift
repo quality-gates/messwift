@@ -643,3 +643,94 @@ private func makeStructWithMethods(count: Int, access: String = "", prefix: Stri
     #expect(parseMethod.usage.locals.filter { !$0.isRead }.isEmpty)
 }
 
+@Test func privateExtensionMergesIntoNominalTypeForTooManyMethodsAndSetsFileprivateAccess() throws {
+    var lines = ["struct Foo {"]
+    for index in 0..<13 {
+        lines.append("    func base\(index)() {}")
+    }
+    lines.append("}")
+    lines.append("private extension Foo {")
+    for index in 0..<13 {
+        lines.append("    func helper\(index)() {}")
+    }
+    lines.append("}")
+    let source = lines.joined(separator: "\n")
+
+    let tooMany = try analyzeSingle(source, ruleName: "TooManyMethods")
+    #expect(tooMany.count == 1)
+    #expect(tooMany[0].description == "The struct Foo has 26 non-getter- and setter-methods. Consider refactoring Foo to keep number of methods under 25.")
+
+    let facts = try SourceParser.parse(source: source, path: "Sources/Demo/Foo.swift").get()
+    let project = TypeMerger.merge(files: [facts])
+    #expect(project.types.count == 1)
+    let foo = try #require(project.types.first)
+    let extMethods = foo.methods.filter { $0.name.hasPrefix("helper") }
+    #expect(extMethods.count == 13)
+    #expect(extMethods.allSatisfy { $0.signature.access == .fileprivate })
+}
+
+@Test func cognitiveComplexityCountsElseWithSimpleReturnAndKeepsTernaryAtOne() throws {
+    func makeIfElseReturns(count: Int) -> String {
+        var lines = ["func branchy(_ a: Bool) -> Int {"]
+        for _ in 0..<count {
+            lines.append("    if a { return 1 } else { return 0 }")
+        }
+        lines.append("    return 0")
+        lines.append("}")
+        return lines.joined(separator: "\n")
+    }
+
+    let nineIfElse = try analyzeSingle(makeIfElseReturns(count: 9), ruleName: "CognitiveComplexity")
+    #expect(nineIfElse.isEmpty)
+
+    let tenIfElse = try analyzeSingle(makeIfElseReturns(count: 10), ruleName: "CognitiveComplexity")
+    #expect(tenIfElse.count == 1)
+    #expect(tenIfElse[0].description == "The function branchy() has a cognitive complexity of 20. The configured cognitive complexity threshold is 20.")
+
+    var ternaryLines = ["func ternaries(_ a: Bool) -> Int {", "    var total = 0"]
+    for _ in 0..<10 {
+        ternaryLines.append("    total += a ? 1 : 0")
+    }
+    ternaryLines.append("    return total")
+    ternaryLines.append("}")
+    #expect(try analyzeSingle(ternaryLines.joined(separator: "\n"), ruleName: "CognitiveComplexity").isEmpty)
+}
+
+@Test func conditionalCompilationMembersAndSwitchCasesContributeToMetrics() throws {
+    var typeLines = ["struct ConditionalType {"]
+    for index in 0..<15 {
+        typeLines.append("    func a\(index)() {}")
+    }
+    typeLines.append("    #if DEBUG")
+    for index in 0..<11 {
+        typeLines.append("    func d\(index)() {}")
+    }
+    typeLines.append("    #endif")
+    typeLines.append("}")
+    let typeViolations = try analyzeSingle(typeLines.joined(separator: "\n"), ruleName: "TooManyMethods")
+    #expect(typeViolations.count == 1)
+    #expect(typeViolations[0].description.contains("has 26 non-getter- and setter-methods"))
+
+    let switchSource = """
+    func route(_ code: Int) -> Int {
+        switch code {
+        case 1: return 1
+        case 2: return 2
+        case 3: return 3
+        case 4: return 4
+        #if DEBUG
+        case 5: return 5
+        case 6: return 6
+        case 7: return 7
+        case 8: return 8
+        case 9: return 9
+        #endif
+        default: return 0
+        }
+    }
+    """
+    let ccnViolations = try analyzeSingle(switchSource, ruleName: "CyclomaticComplexity")
+    #expect(ccnViolations.count == 1)
+    #expect(ccnViolations[0].description.contains("Cyclomatic Complexity of 10"))
+}
+

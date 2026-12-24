@@ -106,7 +106,7 @@ enum UnusedMemberEvaluator {
         var violations: [Violation] = []
 
         for type in project.types where type.kind != .protocolDecl {
-            let protocolMethods = project.protocolMethodNamesByModule[type.key.module] ?? []
+            let protocolMethods = conformedProtocolMethods(for: type, in: project)
             let shortName = shortTypeName(of: type.name)
             for method in type.methods where isCheckablePrivateMethod(method) {
                 if !isPrivateMethodUsed(
@@ -124,6 +124,20 @@ enum UnusedMemberEvaluator {
         return violations
     }
 
+    private static func conformedProtocolMethods(
+        for type: TypeFacts,
+        in project: ProjectFacts
+    ) -> Set<String> {
+        var result: Set<String> = []
+        for inherited in type.inheritedTypes {
+            let key = ProtocolKey(module: type.key.module, name: inherited)
+            if let names = project.protocolMethodsByProtocol[key] {
+                result.formUnion(names)
+            }
+        }
+        return result
+    }
+
     private static func isCheckablePrivateField(_ field: FieldFacts) -> Bool {
         field.isStored && field.access.isPrivateSurface && field.name != "_"
     }
@@ -133,7 +147,8 @@ enum UnusedMemberEvaluator {
         on type: TypeFacts,
         in project: ProjectFacts
     ) -> Bool {
-        if type.readMemberNames.contains(field.name) {
+        if type.readMemberNames.contains(field.name)
+            || type.calledMemberNames.contains(field.name) {
             return true
         }
         guard field.access == .fileprivate else {

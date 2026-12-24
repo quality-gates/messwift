@@ -6,14 +6,19 @@ struct DeclarationAccumulator {
     var globals: [GlobalVarFacts] = []
 }
 
+struct TypeSignatureClauses {
+    let inheritance: InheritanceClauseSyntax?
+    let genericParams: GenericParameterClauseSyntax?
+    let genericWhere: GenericWhereClauseSyntax?
+}
+
 struct TypeHeader {
     let qualifiedName: String
     let kind: TypeKind
     let isExtension: Bool
     let access: AccessLevel
     let span: SourceSpan
-    let inheritance: InheritanceClauseSyntax?
-    let genericParams: GenericParameterClauseSyntax?
+    let clauses: TypeSignatureClauses
     let memberBlock: MemberBlockSyntax
 }
 
@@ -29,8 +34,11 @@ enum TypeHeaderFactory {
                 parentPrefix: parentPrefix,
                 kind: .classDecl,
                 modifiers: cls.modifiers,
-                inheritance: cls.inheritanceClause,
-                genericParams: cls.genericParameterClause,
+                clauses: TypeSignatureClauses(
+                    inheritance: cls.inheritanceClause,
+                    genericParams: cls.genericParameterClause,
+                    genericWhere: cls.genericWhereClause
+                ),
                 memberBlock: cls.memberBlock,
                 node: Syntax(cls),
                 context: context
@@ -42,8 +50,11 @@ enum TypeHeaderFactory {
                 parentPrefix: parentPrefix,
                 kind: .structDecl,
                 modifiers: str.modifiers,
-                inheritance: str.inheritanceClause,
-                genericParams: str.genericParameterClause,
+                clauses: TypeSignatureClauses(
+                    inheritance: str.inheritanceClause,
+                    genericParams: str.genericParameterClause,
+                    genericWhere: str.genericWhereClause
+                ),
                 memberBlock: str.memberBlock,
                 node: Syntax(str),
                 context: context
@@ -63,8 +74,11 @@ enum TypeHeaderFactory {
                 parentPrefix: parentPrefix,
                 kind: .enumDecl,
                 modifiers: enm.modifiers,
-                inheritance: enm.inheritanceClause,
-                genericParams: enm.genericParameterClause,
+                clauses: TypeSignatureClauses(
+                    inheritance: enm.inheritanceClause,
+                    genericParams: enm.genericParameterClause,
+                    genericWhere: enm.genericWhereClause
+                ),
                 memberBlock: enm.memberBlock,
                 node: Syntax(enm),
                 context: context
@@ -76,8 +90,11 @@ enum TypeHeaderFactory {
                 parentPrefix: parentPrefix,
                 kind: .actorDecl,
                 modifiers: act.modifiers,
-                inheritance: act.inheritanceClause,
-                genericParams: act.genericParameterClause,
+                clauses: TypeSignatureClauses(
+                    inheritance: act.inheritanceClause,
+                    genericParams: act.genericParameterClause,
+                    genericWhere: act.genericWhereClause
+                ),
                 memberBlock: act.memberBlock,
                 node: Syntax(act),
                 context: context
@@ -89,8 +106,11 @@ enum TypeHeaderFactory {
                 parentPrefix: parentPrefix,
                 kind: .protocolDecl,
                 modifiers: proto.modifiers,
-                inheritance: proto.inheritanceClause,
-                genericParams: nil,
+                clauses: TypeSignatureClauses(
+                    inheritance: proto.inheritanceClause,
+                    genericParams: nil,
+                    genericWhere: proto.genericWhereClause
+                ),
                 memberBlock: proto.memberBlock,
                 node: Syntax(proto),
                 context: context
@@ -110,8 +130,11 @@ enum TypeHeaderFactory {
             isExtension: true,
             access: SyntaxHelpers.accessLevel(from: ext.modifiers),
             span: SyntaxHelpers.span(for: ext, context: context),
-            inheritance: ext.inheritanceClause,
-            genericParams: nil,
+            clauses: TypeSignatureClauses(
+                inheritance: ext.inheritanceClause,
+                genericParams: nil,
+                genericWhere: ext.genericWhereClause
+            ),
             memberBlock: ext.memberBlock
         )
     }
@@ -121,8 +144,7 @@ enum TypeHeaderFactory {
         parentPrefix: String?,
         kind: TypeKind,
         modifiers: DeclModifierListSyntax,
-        inheritance: InheritanceClauseSyntax?,
-        genericParams: GenericParameterClauseSyntax?,
+        clauses: TypeSignatureClauses,
         memberBlock: MemberBlockSyntax,
         node: Syntax,
         context: ExtractionContext
@@ -134,8 +156,7 @@ enum TypeHeaderFactory {
             isExtension: false,
             access: SyntaxHelpers.accessLevel(from: modifiers),
             span: SyntaxHelpers.span(for: node, context: context),
-            inheritance: inheritance,
-            genericParams: genericParams,
+            clauses: clauses,
             memberBlock: memberBlock
         )
     }
@@ -219,8 +240,15 @@ enum DeclarationExtractor {
         }
         if let ifConfig = decl.as(IfConfigDeclSyntax.self) {
             for clause in ifConfig.clauses {
-                if case .statements(let stmts) = clause.elements {
+                switch clause.elements {
+                case .statements(let stmts):
                     extractStatements(stmts, context: context, accumulator: &accumulator)
+                case .decls(let decls):
+                    for item in decls {
+                        extractTopLevelDecl(item.decl, context: context, accumulator: &accumulator)
+                    }
+                default:
+                    break
                 }
             }
         }
@@ -245,6 +273,7 @@ enum DeclarationExtractor {
 struct TypeMemberAccumulator {
     var fields: [FieldFacts] = []
     var methods: [FunctionFacts] = []
+    var propertyAccessors: [FunctionFacts] = []
     var readMemberNames: Set<String> = []
     var calledMemberNames: Set<String> = []
 }
@@ -255,33 +284,33 @@ enum TypeFragmentBuilder {
         context: ExtractionContext,
         accumulator: inout DeclarationAccumulator
     ) {
+        let privateFile = (!header.isExtension && header.access.isPrivateSurface) ? context.path : nil
         let key = TypeKey(
             module: context.module,
             qualifiedName: header.qualifiedName,
-            privateFile: header.access.isPrivateSurface ? context.path : nil
+            privateFile: privateFile
         )
-        let inherited = CouplingScanner.collectInheritedNames(from: header.inheritance)
+        let inherited = CouplingScanner.collectInheritedNames(from: header.clauses.inheritance)
         let synthesized = !inherited.isDisjoint(with: CouplingScanner.synthesizedProtocols)
         let shortName = header.qualifiedName.split(separator: ".").last.map(String.init) ?? header.qualifiedName
         let coupled = CouplingScanner.scanTypeCoupling(
             members: header.memberBlock,
-            inheritance: header.inheritance,
-            genericParams: header.genericParams,
+            inheritance: header.clauses.inheritance,
+            genericParams: header.clauses.genericParams,
+            genericWhere: header.clauses.genericWhere,
             excluding: [header.qualifiedName, shortName]
         )
         let defaultAccess = defaultMemberAccess(for: header)
 
         var members = TypeMemberAccumulator()
-        for item in header.memberBlock.members {
-            processMember(
-                item.decl,
-                ownerKey: key,
-                defaultAccess: defaultAccess,
-                context: context,
-                members: &members,
-                accumulator: &accumulator
-            )
-        }
+        processMemberList(
+            header.memberBlock.members,
+            ownerKey: key,
+            defaultAccess: defaultAccess,
+            context: context,
+            members: &members,
+            accumulator: &accumulator
+        )
 
         let fragment = TypeFragment(
             key: key,
@@ -293,6 +322,7 @@ enum TypeFragmentBuilder {
             members: TypeMembers(
                 fields: members.fields,
                 methods: members.methods,
+                propertyAccessors: members.propertyAccessors,
                 coupledTypes: coupled,
                 inheritedTypes: inherited,
                 conformsToSynthesizedProtocol: synthesized,
@@ -305,11 +335,26 @@ enum TypeFragmentBuilder {
 
     private static func defaultMemberAccess(for header: TypeHeader) -> AccessLevel {
         guard header.isExtension else { return .internal }
-        switch header.access {
-        case .open, .public, .package, .fileprivate, .private:
-            return header.access
-        case .internal:
-            return .internal
+        return header.access == .private ? .fileprivate : header.access
+    }
+
+    private static func processMemberList(
+        _ list: MemberBlockItemListSyntax,
+        ownerKey: TypeKey,
+        defaultAccess: AccessLevel,
+        context: ExtractionContext,
+        members: inout TypeMemberAccumulator,
+        accumulator: inout DeclarationAccumulator
+    ) {
+        for item in list {
+            processMember(
+                item.decl,
+                ownerKey: ownerKey,
+                defaultAccess: defaultAccess,
+                context: context,
+                members: &members,
+                accumulator: &accumulator
+            )
         }
     }
 
@@ -321,6 +366,21 @@ enum TypeFragmentBuilder {
         members: inout TypeMemberAccumulator,
         accumulator: inout DeclarationAccumulator
     ) {
+        if let ifConfig = decl.as(IfConfigDeclSyntax.self) {
+            for clause in ifConfig.clauses {
+                if case .decls(let nested) = clause.elements {
+                    processMemberList(
+                        nested,
+                        ownerKey: ownerKey,
+                        defaultAccess: defaultAccess,
+                        context: context,
+                        members: &members,
+                        accumulator: &accumulator
+                    )
+                }
+            }
+            return
+        }
         if let nested = TypeHeaderFactory.make(
             from: decl,
             parentPrefix: ownerKey.qualifiedName,
@@ -359,11 +419,13 @@ enum TypeFragmentBuilder {
     ) {
         let isMutable = variable.bindingSpecifier.tokenKind == .keyword(.var)
         let isStatic = SyntaxHelpers.isStatic(variable.modifiers)
+        let isOverride = SyntaxHelpers.isOverride(variable.modifiers)
         let access = SyntaxHelpers.accessLevel(from: variable.modifiers, defaultAccess: defaultAccess)
 
         for binding in variable.bindings {
             let isStored = DeclarationExtractor.isStoredBinding(binding)
-            for (name, line) in PatternNameExtractor.names(from: binding.pattern, converter: context.converter) {
+            let names = PatternNameExtractor.names(from: binding.pattern, converter: context.converter)
+            for (name, line) in names {
                 members.fields.append(
                     FieldFacts(
                         name: name,
@@ -385,38 +447,60 @@ enum TypeFragmentBuilder {
                     )
                 }
             }
-            scanPropertyBody(
-                initializer: binding.initializer?.value,
-                accessorBlock: binding.accessorBlock,
-                ownerType: ownerKey.qualifiedName,
-                isStatic: isStatic,
-                converter: context.converter,
+            scanPropertyBinding(
+                binding,
+                propertyName: names.first?.0 ?? "_",
+                ownerKey: ownerKey,
+                signature: FunctionSignatureFacts(
+                    access: access,
+                    isStatic: isStatic,
+                    isOverride: isOverride,
+                    hasBody: true,
+                    returnCount: 0,
+                    parameters: []
+                ),
+                context: context,
                 members: &members
             )
         }
     }
 
-    private static func scanPropertyBody(
-        initializer: ExprSyntax?,
-        accessorBlock: AccessorBlockSyntax?,
-        ownerType: String,
-        isStatic: Bool,
-        converter: SourceLocationConverter,
+    private static func scanPropertyBinding(
+        _ binding: PatternBindingSyntax,
+        propertyName: String,
+        ownerKey: TypeKey,
+        signature: FunctionSignatureFacts,
+        context: ExtractionContext,
         members: inout TypeMemberAccumulator
     ) {
-        guard initializer != nil || accessorBlock != nil else { return }
-        var state = UsageScopeState(
-            ownerType: ownerType,
-            isStatic: isStatic,
-            parameters: [],
-            converter: converter
-        )
-        if let initializer {
+        if let initializer = binding.initializer?.value {
+            var state = UsageScopeState(
+                ownerType: ownerKey.qualifiedName,
+                parameters: [],
+                converter: context.converter
+            )
             UsageExprScanner.scanRead(initializer, state: &state)
+            members.readMemberNames.formUnion(state.readMemberNames)
+            members.calledMemberNames.formUnion(state.calledMemberNames)
         }
-        UsageScanner.scanAccessorBlock(accessorBlock, state: &state)
-        members.readMemberNames.formUnion(state.readMemberNames)
-        members.calledMemberNames.formUnion(state.calledMemberNames)
+        if let accessorBlock = binding.accessorBlock, CallableFinalizer.hasAccessorBody(accessorBlock) {
+            let descriptor = CallableDescriptor(
+                name: propertyName,
+                ownerKey: ownerKey,
+                kind: .accessor,
+                span: SyntaxHelpers.span(for: binding, context: context),
+                signature: signature,
+                recursionName: nil
+            )
+            let (facts, usageResult) = CallableFinalizer.finalize(
+                descriptor: descriptor,
+                accessorBlock: accessorBlock,
+                context: context
+            )
+            members.propertyAccessors.append(facts)
+            members.readMemberNames.formUnion(usageResult.readMemberNames)
+            members.calledMemberNames.formUnion(usageResult.calledMemberNames)
+        }
     }
 
     private static func extractCallableMember(
@@ -503,7 +587,7 @@ enum CallableExtractor {
             signature: signature,
             recursionName: name
         )
-        return finalize(descriptor: descriptor, statements: decl.body?.statements, context: context)
+        return CallableFinalizer.finalize(descriptor: descriptor, statements: decl.body?.statements, context: context)
     }
 
     static func extractInitializer(
@@ -532,7 +616,7 @@ enum CallableExtractor {
             signature: signature,
             recursionName: nil
         )
-        return finalize(descriptor: descriptor, statements: decl.body?.statements, context: context)
+        return CallableFinalizer.finalize(descriptor: descriptor, statements: decl.body?.statements, context: context)
     }
 
     static func extractDeinitializer(
@@ -556,7 +640,7 @@ enum CallableExtractor {
             signature: signature,
             recursionName: nil
         )
-        return finalize(descriptor: descriptor, statements: decl.body?.statements, context: context)
+        return CallableFinalizer.finalize(descriptor: descriptor, statements: decl.body?.statements, context: context)
     }
 
     static func extractSubscript(
@@ -569,12 +653,11 @@ enum CallableExtractor {
             from: decl.parameterClause,
             converter: context.converter
         )
-        let statements = subscriptStatements(from: decl.accessorBlock)
         let signature = FunctionSignatureFacts(
             access: SyntaxHelpers.accessLevel(from: decl.modifiers, defaultAccess: defaultAccess),
             isStatic: SyntaxHelpers.isStatic(decl.modifiers),
             isOverride: SyntaxHelpers.isOverride(decl.modifiers),
-            hasBody: statements != nil,
+            hasBody: CallableFinalizer.hasAccessorBody(decl.accessorBlock),
             returnCount: SyntaxHelpers.returnCount(from: decl.returnClause),
             parameters: params
         )
@@ -586,45 +669,29 @@ enum CallableExtractor {
             signature: signature,
             recursionName: nil
         )
-        return finalize(descriptor: descriptor, statements: statements, context: context)
+        return CallableFinalizer.finalize(descriptor: descriptor, accessorBlock: decl.accessorBlock, context: context)
     }
+}
 
-    private static func subscriptStatements(from block: AccessorBlockSyntax?) -> CodeBlockItemListSyntax? {
-        guard let block else { return nil }
+enum CallableFinalizer {
+    static func hasAccessorBody(_ block: AccessorBlockSyntax?) -> Bool {
+        guard let block else { return false }
         switch block.accessors {
-        case .getter(let stmts):
-            return stmts
+        case .getter:
+            return true
         case .accessors(let list):
-            var items: [CodeBlockItemSyntax] = []
-            for accessor in list {
-                if let body = accessor.body {
-                    items.append(contentsOf: body.statements)
-                }
-            }
-            return items.isEmpty ? nil : CodeBlockItemListSyntax(items)
+            return list.contains { $0.body != nil }
         }
     }
 
-    private static func finalize(
+    static func finalize(
         descriptor: CallableDescriptor,
         statements: CodeBlockItemListSyntax?,
         context: ExtractionContext
     ) -> (FunctionFacts, UsageScanResult) {
         guard let statements else {
-            let emptyResult = UsageScanResult(usage: .empty, readMemberNames: [], calledMemberNames: [])
-            let facts = FunctionFacts(
-                name: descriptor.name,
-                ownerType: descriptor.ownerKey?.qualifiedName,
-                ownerKey: descriptor.ownerKey,
-                kind: descriptor.kind,
-                span: descriptor.span,
-                signature: descriptor.signature,
-                controlFlow: .empty,
-                usage: .empty
-            )
-            return (facts, emptyResult)
+            return makeEmpty(descriptor: descriptor)
         }
-
         let loweringCtx = LoweringContext(
             functionName: descriptor.recursionName,
             converter: context.converter
@@ -638,6 +705,42 @@ enum CallableExtractor {
             controlFlow: controlResult,
             converter: context.converter
         )
+        return makeResult(descriptor: descriptor, controlFlow: controlResult.node, usageResult: usageResult)
+    }
+
+    static func finalize(
+        descriptor: CallableDescriptor,
+        accessorBlock: AccessorBlockSyntax?,
+        context: ExtractionContext
+    ) -> (FunctionFacts, UsageScanResult) {
+        guard let accessorBlock, hasAccessorBody(accessorBlock) else {
+            return makeEmpty(descriptor: descriptor)
+        }
+        let loweringCtx = LoweringContext(
+            functionName: descriptor.recursionName,
+            converter: context.converter
+        )
+        let controlResult = ControlFlowLowerer.lower(accessorBlock: accessorBlock, context: loweringCtx)
+        let usageResult = UsageScanner.scanAccessorBlock(
+            accessorBlock,
+            parameters: descriptor.signature.parameters,
+            ownerType: descriptor.ownerKey?.qualifiedName,
+            controlFlow: controlResult,
+            converter: context.converter
+        )
+        return makeResult(descriptor: descriptor, controlFlow: controlResult.node, usageResult: usageResult)
+    }
+
+    private static func makeEmpty(descriptor: CallableDescriptor) -> (FunctionFacts, UsageScanResult) {
+        let emptyResult = UsageScanResult(usage: .empty, readMemberNames: [], calledMemberNames: [])
+        return makeResult(descriptor: descriptor, controlFlow: .empty, usageResult: emptyResult)
+    }
+
+    private static func makeResult(
+        descriptor: CallableDescriptor,
+        controlFlow: ControlNode,
+        usageResult: UsageScanResult
+    ) -> (FunctionFacts, UsageScanResult) {
         let facts = FunctionFacts(
             name: descriptor.name,
             ownerType: descriptor.ownerKey?.qualifiedName,
@@ -645,7 +748,7 @@ enum CallableExtractor {
             kind: descriptor.kind,
             span: descriptor.span,
             signature: descriptor.signature,
-            controlFlow: controlResult.node,
+            controlFlow: controlFlow,
             usage: usageResult.usage
         )
         return (facts, usageResult)

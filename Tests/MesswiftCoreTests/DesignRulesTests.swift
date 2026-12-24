@@ -290,6 +290,10 @@ private func analyzeDesignMulti(
     #expect(thirteen.count == 1)
     #expect(thirteen[0].description == "The class Thirteen has a coupling between objects value of 13. Consider to reduce the number of dependencies under 13.")
 
+    let fourteen = try analyzeDesignSingle(makeCoupledStruct(name: "Fourteen", depCount: 14), ruleName: "CouplingBetweenObjects")
+    #expect(fourteen.count == 1)
+    #expect(fourteen[0].description == "The class Fourteen has a coupling between objects value of 14. Consider to reduce the number of dependencies under 13.")
+
     let customAt = try analyzeDesignSingle(
         makeCoupledStruct(name: "Three", depCount: 3),
         ruleName: "CouplingBetweenObjects",
@@ -516,4 +520,78 @@ private func analyzeDesignMulti(
     )
     #expect(crossFileViolations.count == 1)
     #expect(crossFileViolations[0].description.contains("LCOM4) value of 2"))
+}
+
+@Test func couplingBetweenObjectsCountsInferredInitializersGenericConstraintsAndQualifiedNestedTypes() throws {
+    let source = """
+    struct Coordinator<T: GenericConstraint> where T.Item == WhereDep {
+        private var resolver = InferredResolver()
+        let built = FactoryType.make()
+        let token = ConfigHolder.defaultToken
+        let firstModel: Alpha.Model
+        let secondModel: Beta.Model
+        let inferredNested = Gamma.Model()
+        let builtinNum = Int.max
+        let builtinStr = String()
+        let genericList: [T] = []
+        #if DEBUG
+        let debugHook: DebugDependency
+        #endif
+
+        func process<U: MethodConstraint>(_ item: U) where U: MethodWhereConstraint {}
+    }
+    """
+    let facts = try SourceParser.parse(source: source, path: "Sources/App/Coordinator.swift").get()
+    let coordinator = try #require(facts.typeFragments.first)
+    #expect(coordinator.coupledTypes == [
+        "GenericConstraint",
+        "WhereDep",
+        "InferredResolver",
+        "FactoryType",
+        "ConfigHolder",
+        "Alpha.Model",
+        "Beta.Model",
+        "Gamma.Model",
+        "DebugDependency",
+        "MethodConstraint",
+        "MethodWhereConstraint",
+    ])
+
+    let atEleven = try analyzeDesignSingle(
+        source,
+        ruleName: "CouplingBetweenObjects",
+        overrides: ["maximum": "11"]
+    )
+    #expect(atEleven.count == 1)
+    #expect(atEleven[0].description.contains("value of 11"))
+
+    let underTwelve = try analyzeDesignSingle(
+        source,
+        ruleName: "CouplingBetweenObjects",
+        overrides: ["maximum": "12"]
+    )
+    #expect(underTwelve.isEmpty)
+}
+
+@Test func developmentCodeFragmentInspectsComputedPropertiesAndIfConfigBlocks() throws {
+    let source = """
+    struct Inspector {
+        private var backing: Int = 0
+        var value: Int {
+            get {
+                print(backing)
+                return backing
+            }
+            set {
+                #if DEBUG
+                debugPrint(newValue)
+                #endif
+                backing = newValue
+            }
+        }
+    }
+    """
+    let violations = try analyzeDesignSingle(source, ruleName: "DevelopmentCodeFragment")
+    #expect(violations.count == 2)
+    #expect(violations.map(\.beginLine) == [5, 10])
 }

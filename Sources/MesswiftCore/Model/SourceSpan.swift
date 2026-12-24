@@ -47,6 +47,7 @@ public enum CallableKind: String, Sendable, Hashable {
     case initializer
     case deinitializer
     case subscriptDecl
+    case accessor
 }
 
 public struct ProcessingError: Error, Sendable, Hashable {

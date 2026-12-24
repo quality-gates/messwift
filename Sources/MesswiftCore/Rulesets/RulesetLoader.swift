@@ -10,7 +10,7 @@ public enum RulesetLoader {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
 
-        var expander = RulesetExpander(options: options)
+        var expander = RulesetExpander(filter: RuleSelectionFilter(options: options))
         for token in tokens {
             try expander.loadTopLevel(token)
         }
@@ -24,6 +24,41 @@ private struct ExpansionRequest {
     let excluded: Set<String>
     let overrideSpec: ParsedRuleOverride
     let kind: RuleCandidateKind
+
+    func childRequest(for refSpec: ParsedRuleRef, target: RulesetTarget) -> ExpansionRequest {
+        let effectiveWant = target.ruleName ?? wantRule
+        return ExpansionRequest(
+            target: target,
+            wantRule: effectiveWant,
+            excluded: excluded.union(refSpec.excludes),
+            overrideSpec: resolveChildOverride(refSpec: refSpec, wantRule: effectiveWant),
+            kind: resolveChildKind(refSpec: refSpec, targetRule: target.ruleName)
+        )
+    }
+
+    private func resolveChildKind(
+        refSpec: ParsedRuleRef,
+        targetRule: String?
+    ) -> RuleCandidateKind {
+        if kind == .override {
+            return .override
+        }
+        if targetRule != nil && (!refSpec.overrideSpec.isEmpty || !refSpec.excludes.isEmpty) {
+            return .override
+        }
+        return .inherited
+    }
+
+    private func resolveChildOverride(
+        refSpec: ParsedRuleRef,
+        wantRule: String?
+    ) -> ParsedRuleOverride {
+        guard wantRule != nil else { return .empty }
+        if !overrideSpec.isEmpty {
+            return overrideSpec
+        }
+        return refSpec.overrideSpec
+    }
 }
 
 private struct ExpansionMemoKey: Hashable {
@@ -43,8 +78,8 @@ private struct RulesetExpander {
     private var activeIndex: [String: Int] = [:]
     private var expandedMemo: [ExpansionMemoKey: Bool] = [:]
 
-    init(options: RulesetLoadOptions) {
-        self.filter = RuleSelectionFilter(options: options)
+    init(filter: RuleSelectionFilter) {
+        self.filter = filter
     }
 
     mutating func loadTopLevel(_ token: String) throws {
@@ -142,16 +177,7 @@ private struct RulesetExpander {
            targetRule != parentWant {
             return false
         }
-        let effectiveWant = target.ruleName ?? parent.wantRule
-        let effectiveKind = Self.resolveChildKind(parent: parent, refSpec: refSpec, targetRule: target.ruleName)
-        let effectiveOverride = Self.resolveChildOverride(parent: parent, refSpec: refSpec, wantRule: effectiveWant)
-        let childRequest = ExpansionRequest(
-            target: target,
-            wantRule: effectiveWant,
-            excluded: parent.excluded.union(refSpec.excludes),
-            overrideSpec: effectiveOverride,
-            kind: effectiveKind
-        )
+        let childRequest = parent.childRequest(for: refSpec, target: target)
         let found = try expandTarget(childRequest, recordMemo: true)
         if parent.wantRule == nil && target.ruleName != nil && !found {
             throw RulesetError.unknownRule(refSpec.ref)
@@ -185,32 +211,6 @@ private struct RulesetExpander {
             candidates.append(candidate)
         }
         return true
-    }
-
-    private static func resolveChildKind(
-        parent: ExpansionRequest,
-        refSpec: ParsedRuleRef,
-        targetRule: String?
-    ) -> RuleCandidateKind {
-        if parent.kind == .override {
-            return .override
-        }
-        if targetRule != nil && (!refSpec.overrideSpec.isEmpty || !refSpec.excludes.isEmpty) {
-            return .override
-        }
-        return .inherited
-    }
-
-    private static func resolveChildOverride(
-        parent: ExpansionRequest,
-        refSpec: ParsedRuleRef,
-        wantRule: String?
-    ) -> ParsedRuleOverride {
-        guard wantRule != nil else { return .empty }
-        if !parent.overrideSpec.isEmpty {
-            return parent.overrideSpec
-        }
-        return refSpec.overrideSpec
     }
 
     private mutating func enter(_ key: String) throws {

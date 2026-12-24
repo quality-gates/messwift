@@ -234,17 +234,17 @@ public enum CognitiveMetrics {
         let structural = kind == .elseIfBranch ? 1 : (nesting + 1)
         let condCost = conditionScore(condition, nesting: nesting)
         let thenCost = score(thenBody, nesting: nesting + 1)
-        let elseCost = elseScore(elseBody, nesting: nesting)
+        let elseCost = elseScore(kind: kind, elseBody: elseBody, nesting: nesting)
         return structural + condCost + thenCost + elseCost
     }
 
-    private static func elseScore(_ elseBody: ControlNode?, nesting: Int) -> Int {
+    private static func elseScore(kind: BranchKind, elseBody: ControlNode?, nesting: Int) -> Int {
         guard let elseBody else { return 0 }
+        if kind == .ternary {
+            return score(elseBody, nesting: nesting + 1)
+        }
         if case .branch(kind: .elseIfBranch, _, _, _) = elseBody {
             return score(elseBody, nesting: nesting)
-        }
-        if elseBody == .empty {
-            return 0
         }
         return 1 + score(elseBody, nesting: nesting + 1)
     }

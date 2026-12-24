@@ -364,3 +364,257 @@ private func analyzeUnusedMulti(
     ])
     #expect(violations.map(\.beginLine) == [17, 19, 22])
 }
+
+@Test func conditionalCompilationReadsParametersLocalsAndSwitchCases() throws {
+    let source = """
+    func customAssert(
+        _ condition: () -> Bool,
+        _ message: () -> String,
+        file: String,
+        line: UInt
+    ) {
+        #if ENABLE_ASSERTIONS
+        if !condition() {
+            abortWith(message(), file: file, line: line)
+        }
+        #else
+        fallback(condition(), message(), file: file, line: line)
+        #endif
+    }
+
+    func conditionalLocals(_ flag: Bool, _ unused: Int) -> Int {
+        #if DEBUG
+        let mode = flag ? 1 : 2
+        let deadInDebug = 99
+        #else
+        let mode = flag ? 3 : 4
+        #endif
+        return mode
+    }
+
+    func conditionalSwitch(_ code: Int, _ detail: String) -> String {
+        switch code {
+        #if os(macOS)
+        case 1:
+            return detail
+        #endif
+        default:
+            return ""
+        }
+    }
+    """
+
+    let paramViolations = try analyzeUnusedSingle(source, ruleName: "UnusedFormalParameter")
+    #expect(paramViolations.map(\.description) == [
+        "Avoid unused parameters such as 'unused'.",
+    ])
+
+    let localViolations = try analyzeUnusedSingle(source, ruleName: "UnusedLocalVariable")
+    #expect(localViolations.map(\.description) == [
+        "Avoid unused local variables such as 'deadInDebug'.",
+    ])
+}
+
+@Test func weakSelfClosuresAndPrivateClosurePropertiesAreTrackedAsUsed() throws {
+    let source = """
+    final class Controller {
+        private var count: Int = 0
+        private var forcedCount: Int = 0
+        private let onTick: () -> Void
+        private let onFinish: () -> Void
+        private var onOptional: (() -> Void)?
+        private let deadClosure: () -> Void
+
+        init(onTick: @escaping () -> Void, onFinish: @escaping () -> Void, deadClosure: @escaping () -> Void) {
+            self.onTick = onTick
+            self.onFinish = onFinish
+            self.deadClosure = deadClosure
+        }
+
+        func schedule() -> () -> Int {
+            return { [weak self] in
+                self?.refresh()
+                self?.onOptional?()
+                return (self?.count ?? 0) + self!.forcedCount
+            }
+        }
+
+        func scheduleWithGuardSelf() -> () -> Void {
+            return { [weak self] in
+                guard let self else { return }
+                self.finish()
+            }
+        }
+
+        private func refresh() {
+            onTick()
+        }
+
+        private func finish() {
+            self.onFinish()
+        }
+    }
+    """
+
+    let fieldViolations = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateField")
+    #expect(fieldViolations.map(\.description) == [
+        "Avoid unused private fields such as 'deadClosure'.",
+    ])
+
+    let methodViolations = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateMethod")
+    #expect(methodViolations.isEmpty)
+
+    let localViolations = try analyzeUnusedSingle(source, ruleName: "UnusedLocalVariable")
+    #expect(localViolations.isEmpty)
+}
+
+@Test func implicitCatchErrorShadowsOuterBindingsAndSwitchAlternativesDeduplicate() throws {
+    let source = """
+    enum Event {
+        case first(Int)
+        case second(Int)
+        case empty
+    }
+
+    func handleCatch(error: String) {
+        let localError = "outer"
+        do {
+            try performWork()
+        } catch {
+            log(error)
+        }
+
+        do {
+            try performWork()
+        } catch is MyError {
+            log(error)
+        }
+
+        do {
+            try performWork()
+        } catch {}
+
+        _ = localError
+    }
+
+    func handleCatchOuterLocal() {
+        let error = "unused outer"
+        do {
+            try performWork()
+        } catch {
+            log(error)
+        }
+    }
+
+    func handleSwitch(_ event: Event) -> Int {
+        switch event {
+        case .first(let value), .second(let value):
+            return value
+        case .empty:
+            return 0
+        }
+    }
+
+    func handleSwitchUnused(_ event: Event) -> Int {
+        switch event {
+        case .first(let unused), .second(let unused):
+            return 0
+        case .empty:
+            return 0
+        }
+    }
+    """
+
+    let paramViolations = try analyzeUnusedSingle(source, ruleName: "UnusedFormalParameter")
+    #expect(paramViolations.map(\.description) == [
+        "Avoid unused parameters such as 'error'.",
+    ])
+
+    let localViolations = try analyzeUnusedSingle(source, ruleName: "UnusedLocalVariable")
+    #expect(localViolations.map(\.description) == [
+        "Avoid unused local variables such as 'error'.",
+        "Avoid unused local variables such as 'unused'.",
+    ])
+}
+
+@Test func subscriptAndComputedPropertyAccessorsIsolateScopesAndReportRealLines() throws {
+    let source = """
+    struct Grid {
+        private var storage: [Int] = [0, 1, 2]
+        private var observerBacking: Int = 0
+
+        subscript(index: Int) -> Int {
+            get {
+                let offset = index
+                return storage[offset]
+            }
+            set {
+                let offset = index
+                let deadInSetter = 1
+                storage[offset] = newValue
+            }
+        }
+
+        var observed: Int {
+            get {
+                let readLocal = observerBacking
+                let deadInGetter = 2
+                return readLocal
+            }
+            set {
+                observerBacking = newValue
+            }
+        }
+
+        var tracked: Int = 0 {
+            willSet {
+                _ = newValue
+            }
+            didSet {
+                _ = oldValue
+            }
+        }
+    }
+    """
+
+    let fieldViolations = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateField")
+    #expect(fieldViolations.isEmpty)
+
+    let paramViolations = try analyzeUnusedSingle(source, ruleName: "UnusedFormalParameter")
+    #expect(paramViolations.isEmpty)
+
+    let localViolations = try analyzeUnusedSingle(source, ruleName: "UnusedLocalVariable")
+    #expect(localViolations.map(\.description) == [
+        "Avoid unused local variables such as 'deadInSetter'.",
+        "Avoid unused local variables such as 'deadInGetter'.",
+    ])
+    #expect(localViolations.map(\.beginLine) == [12, 20])
+}
+
+@Test func protocolWitnessMatchingOnlyExemptsConformingTypesInSameModule() throws {
+    let source = """
+    protocol BaseHandler {
+        func handle()
+    }
+
+    protocol SubHandler: BaseHandler {}
+
+    struct Conforming: BaseHandler {
+        private func handle() {}
+    }
+
+    struct IndirectConforming: SubHandler {
+        private func handle() {}
+    }
+
+    struct Unrelated {
+        private func handle() {}
+    }
+    """
+
+    let violations = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateMethod")
+    #expect(violations.count == 1)
+    #expect(violations[0].typeName == "Unrelated")
+    #expect(violations[0].methodName == "handle")
+    #expect(violations[0].description == "Avoid unused private methods such as 'handle'.")
+}

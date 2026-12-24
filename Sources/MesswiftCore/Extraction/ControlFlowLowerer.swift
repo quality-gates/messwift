@@ -31,6 +31,28 @@ enum ControlFlowLowerer {
         )
     }
 
+    static func lower(accessorBlock: AccessorBlockSyntax, context: LoweringContext) -> ControlFlowResult {
+        var accumulator = LoweringAccumulator()
+        let node: ControlNode
+        switch accessorBlock.accessors {
+        case .getter(let stmts):
+            node = lowerStatements(stmts, context: context, accumulator: &accumulator)
+        case .accessors(let list):
+            var nodes: [ControlNode] = []
+            for accessor in list {
+                if let body = accessor.body {
+                    nodes.append(lowerStatements(body.statements, context: context, accumulator: &accumulator))
+                }
+            }
+            node = collapse(nodes)
+        }
+        return ControlFlowResult(
+            node: node,
+            emptyCatchLines: accumulator.emptyCatchLines,
+            loopCountHits: accumulator.loopCountHits
+        )
+    }
+
     static func lowerStatements(
         _ statements: CodeBlockItemListSyntax,
         context: LoweringContext,
@@ -77,6 +99,15 @@ enum ControlFlowLowerer {
         context: LoweringContext,
         accumulator: inout LoweringAccumulator
     ) -> ControlNode {
+        if let ifConfig = decl.as(IfConfigDeclSyntax.self) {
+            var nodes: [ControlNode] = []
+            for clause in ifConfig.clauses {
+                if case .statements(let stmts) = clause.elements {
+                    nodes.append(lowerStatements(stmts, context: context, accumulator: &accumulator))
+                }
+            }
+            return collapse(nodes)
+        }
         guard let variable = decl.as(VariableDeclSyntax.self) else { return .empty }
         var nodes: [ControlNode] = []
         for binding in variable.bindings {
@@ -256,12 +287,28 @@ enum BranchControlLowerer {
             ControlFlowLowerer.lowerStatements(stmts, context: context, accumulator: &accumulator)
         }
         var cases: [SwitchCaseFacts] = []
-        for element in switchExpr.cases {
-            if case .switchCase(let switchCase) = element {
+        collectSwitchCases(switchExpr.cases, context: context, accumulator: &accumulator, into: &cases)
+        return .switchChoice(subject: subject, cases: cases)
+    }
+
+    private static func collectSwitchCases(
+        _ caseList: SwitchCaseListSyntax,
+        context: LoweringContext,
+        accumulator: inout LoweringAccumulator,
+        into cases: inout [SwitchCaseFacts]
+    ) {
+        for element in caseList {
+            switch element {
+            case .switchCase(let switchCase):
                 cases.append(lowerSwitchCase(switchCase, context: context, accumulator: &accumulator))
+            case .ifConfigDecl(let ifConfig):
+                for clause in ifConfig.clauses {
+                    if case .switchCases(let nested) = clause.elements {
+                        collectSwitchCases(nested, context: context, accumulator: &accumulator, into: &cases)
+                    }
+                }
             }
         }
-        return .switchChoice(subject: subject, cases: cases)
     }
 
     private static func lowerElseBody(

@@ -10,6 +10,16 @@ public struct TypeKey: Sendable, Hashable {
     }
 }
 
+public struct ProtocolKey: Sendable, Hashable {
+    public let module: String
+    public let name: String
+
+    public init(module: String, name: String) {
+        self.module = module
+        self.name = name
+    }
+}
+
 public struct FieldFacts: Sendable, Hashable {
     public let name: String
     public let line: Int
@@ -190,6 +200,7 @@ public struct FunctionFacts: Sendable, Hashable {
 public struct TypeMembers: Sendable, Hashable {
     public let fields: [FieldFacts]
     public let methods: [FunctionFacts]
+    public let propertyAccessors: [FunctionFacts]
     public let coupledTypes: Set<String>
     public let inheritedTypes: Set<String>
     public let conformsToSynthesizedProtocol: Bool
@@ -199,6 +210,7 @@ public struct TypeMembers: Sendable, Hashable {
     public init(
         fields: [FieldFacts] = [],
         methods: [FunctionFacts] = [],
+        propertyAccessors: [FunctionFacts] = [],
         coupledTypes: Set<String> = [],
         inheritedTypes: Set<String> = [],
         conformsToSynthesizedProtocol: Bool = false,
@@ -207,6 +219,7 @@ public struct TypeMembers: Sendable, Hashable {
     ) {
         self.fields = fields
         self.methods = methods
+        self.propertyAccessors = propertyAccessors
         self.coupledTypes = coupledTypes
         self.inheritedTypes = inheritedTypes
         self.conformsToSynthesizedProtocol = conformsToSynthesizedProtocol
@@ -224,6 +237,7 @@ public struct TypeFragment: Sendable, Hashable {
     public let span: SourceSpan
     public let fields: [FieldFacts]
     public let methods: [FunctionFacts]
+    public let propertyAccessors: [FunctionFacts]
     public let coupledTypes: Set<String>
     public let inheritedTypes: Set<String>
     public let conformsToSynthesizedProtocol: Bool
@@ -247,6 +261,7 @@ public struct TypeFragment: Sendable, Hashable {
         self.span = span
         self.fields = members.fields
         self.methods = members.methods
+        self.propertyAccessors = members.propertyAccessors
         self.coupledTypes = members.coupledTypes
         self.inheritedTypes = members.inheritedTypes
         self.conformsToSynthesizedProtocol = members.conformsToSynthesizedProtocol
@@ -264,6 +279,7 @@ public struct TypeFacts: Sendable, Hashable {
     public let allSpans: [SourceSpan]
     public let fields: [FieldFacts]
     public let methods: [FunctionFacts]
+    public let propertyAccessors: [FunctionFacts]
     public let coupledTypes: Set<String>
     public let inheritedTypes: Set<String>
     public let conformsToSynthesizedProtocol: Bool
@@ -287,6 +303,7 @@ public struct TypeFacts: Sendable, Hashable {
         self.allSpans = allSpans
         self.fields = members.fields
         self.methods = members.methods
+        self.propertyAccessors = members.propertyAccessors
         self.coupledTypes = members.coupledTypes
         self.inheritedTypes = members.inheritedTypes
         self.conformsToSynthesizedProtocol = members.conformsToSynthesizedProtocol
@@ -349,7 +366,7 @@ public struct ProjectFacts: Sendable {
     public let allFunctions: [FunctionFacts]
     public let mutatedGlobalsByModule: [String: Set<String>]
     public let mutatedStaticMembersByModule: [String: Set<String>]
-    public let protocolMethodNamesByModule: [String: Set<String>]
+    public let protocolMethodsByProtocol: [ProtocolKey: Set<String>]
     public let referencedMembersByFile: [String: Set<String>]
 
     public init(
@@ -358,7 +375,7 @@ public struct ProjectFacts: Sendable {
         allFunctions: [FunctionFacts],
         mutatedGlobalsByModule: [String: Set<String>],
         mutatedStaticMembersByModule: [String: Set<String>],
-        protocolMethodNamesByModule: [String: Set<String>],
+        protocolMethodsByProtocol: [ProtocolKey: Set<String>],
         referencedMembersByFile: [String: Set<String>]
     ) {
         self.files = files
@@ -366,7 +383,7 @@ public struct ProjectFacts: Sendable {
         self.allFunctions = allFunctions
         self.mutatedGlobalsByModule = mutatedGlobalsByModule
         self.mutatedStaticMembersByModule = mutatedStaticMembersByModule
-        self.protocolMethodNamesByModule = protocolMethodNamesByModule
+        self.protocolMethodsByProtocol = protocolMethodsByProtocol
         self.referencedMembersByFile = referencedMembersByFile
     }
 }

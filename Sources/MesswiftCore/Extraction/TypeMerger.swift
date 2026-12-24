@@ -12,7 +12,7 @@ public enum TypeMerger {
             allFunctions: allFunctions,
             mutatedGlobalsByModule: aggregates.mutatedGlobalsByModule,
             mutatedStaticMembersByModule: aggregates.mutatedStaticMembersByModule,
-            protocolMethodNamesByModule: aggregates.protocolMethodNamesByModule,
+            protocolMethodsByProtocol: aggregates.protocolMethodsByProtocol,
             referencedMembersByFile: aggregates.referencedMembersByFile
         )
     }
@@ -31,7 +31,7 @@ public enum TypeMerger {
     private struct ProjectAggregates {
         var mutatedGlobalsByModule: [String: Set<String>] = [:]
         var mutatedStaticMembersByModule: [String: Set<String>] = [:]
-        var protocolMethodNamesByModule: [String: Set<String>] = [:]
+        var protocolMethodsByProtocol: [ProtocolKey: Set<String>] = [:]
         var referencedMembersByFile: [String: Set<String>] = [:]
     }
 
@@ -105,6 +105,7 @@ public enum TypeMerger {
 
         var fields: [FieldFacts] = []
         var methods: [FunctionFacts] = []
+        var propertyAccessors: [FunctionFacts] = []
         var coupledTypes: Set<String> = []
         var inheritedTypes: Set<String> = []
         var readMemberNames: Set<String> = []
@@ -114,6 +115,7 @@ public enum TypeMerger {
         for fragment in fragments {
             fields.append(contentsOf: fragment.fields)
             methods.append(contentsOf: rekeyMethods(fragment.methods, to: key))
+            propertyAccessors.append(contentsOf: rekeyMethods(fragment.propertyAccessors, to: key))
             coupledTypes.formUnion(fragment.coupledTypes)
             inheritedTypes.formUnion(fragment.inheritedTypes)
             readMemberNames.formUnion(fragment.readMemberNames)
@@ -134,6 +136,7 @@ public enum TypeMerger {
             members: TypeMembers(
                 fields: fields,
                 methods: methods,
+                propertyAccessors: propertyAccessors,
                 coupledTypes: coupledTypes,
                 inheritedTypes: inheritedTypes,
                 conformsToSynthesizedProtocol: synthesized,
@@ -169,6 +172,7 @@ public enum TypeMerger {
         }
         for type in types {
             result.append(contentsOf: type.methods)
+            result.append(contentsOf: type.propertyAccessors)
         }
         return result
     }
@@ -188,10 +192,46 @@ public enum TypeMerger {
             }
             aggregates.referencedMembersByFile[file.path, default: []].formUnion(fileRefs)
         }
-        for type in types where type.kind == .protocolDecl {
-            let names = type.methods.map(\.name)
-            aggregates.protocolMethodNamesByModule[type.key.module, default: []].formUnion(names)
-        }
+        aggregates.protocolMethodsByProtocol = buildProtocolMethods(from: types)
         return aggregates
+    }
+
+    private static func buildProtocolMethods(from types: [TypeFacts]) -> [ProtocolKey: Set<String>] {
+        var directMethods: [ProtocolKey: Set<String>] = [:]
+        var inherits: [ProtocolKey: Set<String>] = [:]
+        for type in types where type.kind == .protocolDecl {
+            let key = ProtocolKey(module: type.key.module, name: type.name)
+            directMethods[key, default: []].formUnion(type.methods.map(\.name))
+            inherits[key, default: []].formUnion(type.inheritedTypes)
+        }
+        var resolved: [ProtocolKey: Set<String>] = [:]
+        for key in directMethods.keys {
+            resolved[key] = collectInheritedProtocolMethods(
+                startingAt: key,
+                directMethods: directMethods,
+                inherits: inherits
+            )
+        }
+        return resolved
+    }
+
+    private static func collectInheritedProtocolMethods(
+        startingAt root: ProtocolKey,
+        directMethods: [ProtocolKey: Set<String>],
+        inherits: [ProtocolKey: Set<String>]
+    ) -> Set<String> {
+        var methods: Set<String> = []
+        var visited: Set<ProtocolKey> = []
+        var queue: [ProtocolKey] = [root]
+        while let current = queue.popLast() {
+            guard visited.insert(current).inserted else { continue }
+            if let names = directMethods[current] {
+                methods.formUnion(names)
+            }
+            for parent in inherits[current] ?? [] {
+                queue.append(ProtocolKey(module: current.module, name: parent))
+            }
+        }
+        return methods
     }
 }

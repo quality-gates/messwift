@@ -23,8 +23,11 @@ public enum CouplingScanner {
         guard let clause else { return [] }
         var names: Set<String> = []
         for inherited in clause.inheritedTypes {
-            if let name = baseTypeName(of: inherited.type) {
-                names.insert(name)
+            if let qualified = CouplingTypeCollector.qualifiedTypeName(of: inherited.type) {
+                names.insert(qualified)
+            }
+            if let leaf = CouplingTypeCollector.baseTypeName(of: inherited.type) {
+                names.insert(leaf)
             }
         }
         return names
@@ -39,116 +42,307 @@ public enum CouplingScanner {
         members: MemberBlockSyntax,
         inheritance: InheritanceClauseSyntax?,
         genericParams: GenericParameterClauseSyntax?,
+        genericWhere: GenericWhereClauseSyntax? = nil,
         excluding: Set<String>
     ) -> Set<String> {
-        let excluded = excluding.union(collectGenericParamNames(from: genericParams))
+        let genericNames = collectGenericParamNames(from: genericParams)
+        let excluded = excluding.union(genericNames)
         var coupled: Set<String> = []
         if let inheritance {
-            collectTypes(from: Syntax(inheritance), excluding: excluded, into: &coupled)
+            CouplingTypeCollector.collectTypes(
+                from: Syntax(inheritance),
+                excluding: excluded,
+                genericParams: genericNames,
+                into: &coupled
+            )
         }
-        for item in members.members {
-            scanMember(item, excluding: excluded, into: &coupled)
+        CouplingTypeCollector.collectGenericConstraints(
+            from: genericParams,
+            excluding: excluded,
+            genericParams: genericNames,
+            into: &coupled
+        )
+        if let genericWhere {
+            CouplingTypeCollector.collectTypes(
+                from: Syntax(genericWhere),
+                excluding: excluded,
+                genericParams: genericNames,
+                into: &coupled
+            )
         }
+        scanMemberList(members.members, excluding: excluded, genericParams: genericNames, into: &coupled)
         return coupled
     }
 
     static func extractTypes(from typeSyntax: TypeSyntax, excluding: Set<String>) -> Set<String> {
         var result: Set<String> = []
-        collectTypes(from: Syntax(typeSyntax), excluding: excluding, into: &result)
+        CouplingTypeCollector.collectTypes(
+            from: Syntax(typeSyntax),
+            excluding: excluding,
+            genericParams: [],
+            into: &result
+        )
         return result
     }
 
-    private static func scanMember(
-        _ item: MemberBlockItemSyntax,
+    private static func scanMemberList(
+        _ members: MemberBlockItemListSyntax,
         excluding: Set<String>,
+        genericParams: Set<String>,
         into coupled: inout Set<String>
     ) {
-        let decl = item.decl
+        for item in members {
+            scanMember(item.decl, excluding: excluding, genericParams: genericParams, into: &coupled)
+        }
+    }
+
+    private static func scanMember(
+        _ decl: DeclSyntax,
+        excluding: Set<String>,
+        genericParams: Set<String>,
+        into coupled: inout Set<String>
+    ) {
+        if let ifConfig = decl.as(IfConfigDeclSyntax.self) {
+            scanIfConfig(ifConfig, excluding: excluding, genericParams: genericParams, into: &coupled)
+            return
+        }
         if let variable = decl.as(VariableDeclSyntax.self) {
-            for binding in variable.bindings {
-                if let typeNode = binding.typeAnnotation?.type {
-                    collectTypes(from: Syntax(typeNode), excluding: excluding, into: &coupled)
-                }
-            }
+            scanVariable(variable, excluding: excluding, genericParams: genericParams, into: &coupled)
             return
         }
         if let function = decl.as(FunctionDeclSyntax.self) {
-            let localExcluded = excluding.union(collectGenericParamNames(from: function.genericParameterClause))
-            collectTypes(from: Syntax(function.signature), excluding: localExcluded, into: &coupled)
+            let localGenerics = genericParams.union(collectGenericParamNames(from: function.genericParameterClause))
+            let localExcluded = excluding.union(localGenerics)
+            CouplingTypeCollector.collectGenericConstraints(
+                from: function.genericParameterClause,
+                excluding: localExcluded,
+                genericParams: localGenerics,
+                into: &coupled
+            )
+            CouplingTypeCollector.collectTypes(
+                from: Syntax(function.signature),
+                excluding: localExcluded,
+                genericParams: localGenerics,
+                into: &coupled
+            )
             if let whereClause = function.genericWhereClause {
-                collectTypes(from: Syntax(whereClause), excluding: localExcluded, into: &coupled)
+                CouplingTypeCollector.collectTypes(
+                    from: Syntax(whereClause),
+                    excluding: localExcluded,
+                    genericParams: localGenerics,
+                    into: &coupled
+                )
             }
             return
         }
-        scanNonFuncMember(decl, excluding: excluding, into: &coupled)
+        scanNonFuncMember(decl, excluding: excluding, genericParams: genericParams, into: &coupled)
+    }
+
+    private static func scanIfConfig(
+        _ ifConfig: IfConfigDeclSyntax,
+        excluding: Set<String>,
+        genericParams: Set<String>,
+        into coupled: inout Set<String>
+    ) {
+        for clause in ifConfig.clauses {
+            if case .decls(let nested) = clause.elements {
+                scanMemberList(nested, excluding: excluding, genericParams: genericParams, into: &coupled)
+            }
+        }
+    }
+
+    private static func scanVariable(
+        _ variable: VariableDeclSyntax,
+        excluding: Set<String>,
+        genericParams: Set<String>,
+        into coupled: inout Set<String>
+    ) {
+        for binding in variable.bindings {
+            if let typeNode = binding.typeAnnotation?.type {
+                CouplingTypeCollector.collectTypes(
+                    from: Syntax(typeNode),
+                    excluding: excluding,
+                    genericParams: genericParams,
+                    into: &coupled
+                )
+            }
+            if let initExpr = binding.initializer?.value {
+                CouplingExprScanner.collect(
+                    from: Syntax(initExpr),
+                    excluding: excluding,
+                    genericParams: genericParams,
+                    into: &coupled
+                )
+            }
+        }
     }
 
     private static func scanNonFuncMember(
         _ decl: DeclSyntax,
         excluding: Set<String>,
+        genericParams: Set<String>,
         into coupled: inout Set<String>
     ) {
         if let initializer = decl.as(InitializerDeclSyntax.self) {
-            let localExcluded = excluding.union(collectGenericParamNames(from: initializer.genericParameterClause))
-            collectTypes(from: Syntax(initializer.signature), excluding: localExcluded, into: &coupled)
+            let localGenerics = genericParams.union(collectGenericParamNames(from: initializer.genericParameterClause))
+            let localExcluded = excluding.union(localGenerics)
+            CouplingTypeCollector.collectGenericConstraints(
+                from: initializer.genericParameterClause,
+                excluding: localExcluded,
+                genericParams: localGenerics,
+                into: &coupled
+            )
+            CouplingTypeCollector.collectTypes(
+                from: Syntax(initializer.signature),
+                excluding: localExcluded,
+                genericParams: localGenerics,
+                into: &coupled
+            )
+            if let whereClause = initializer.genericWhereClause {
+                CouplingTypeCollector.collectTypes(
+                    from: Syntax(whereClause),
+                    excluding: localExcluded,
+                    genericParams: localGenerics,
+                    into: &coupled
+                )
+            }
             return
         }
         if let sub = decl.as(SubscriptDeclSyntax.self) {
-            let localExcluded = excluding.union(collectGenericParamNames(from: sub.genericParameterClause))
-            collectTypes(from: Syntax(sub.parameterClause), excluding: localExcluded, into: &coupled)
-            collectTypes(from: Syntax(sub.returnClause), excluding: localExcluded, into: &coupled)
+            let localGenerics = genericParams.union(collectGenericParamNames(from: sub.genericParameterClause))
+            let localExcluded = excluding.union(localGenerics)
+            CouplingTypeCollector.collectGenericConstraints(
+                from: sub.genericParameterClause,
+                excluding: localExcluded,
+                genericParams: localGenerics,
+                into: &coupled
+            )
+            CouplingTypeCollector.collectTypes(
+                from: Syntax(sub.parameterClause),
+                excluding: localExcluded,
+                genericParams: localGenerics,
+                into: &coupled
+            )
+            CouplingTypeCollector.collectTypes(
+                from: Syntax(sub.returnClause),
+                excluding: localExcluded,
+                genericParams: localGenerics,
+                into: &coupled
+            )
+            if let whereClause = sub.genericWhereClause {
+                CouplingTypeCollector.collectTypes(
+                    from: Syntax(whereClause),
+                    excluding: localExcluded,
+                    genericParams: localGenerics,
+                    into: &coupled
+                )
+            }
         }
     }
+}
 
-    private static func collectTypes(
+private enum CouplingTypeCollector {
+    static func collectTypes(
         from node: Syntax,
         excluding: Set<String>,
+        genericParams: Set<String>,
         into result: inout Set<String>
     ) {
+        if let conformance = node.as(ConformanceRequirementSyntax.self) {
+            collectTypes(
+                from: Syntax(conformance.rightType),
+                excluding: excluding,
+                genericParams: genericParams,
+                into: &result
+            )
+            return
+        }
         if let ident = node.as(IdentifierTypeSyntax.self) {
             recordTypeName(ident.name.text, excluding: excluding, into: &result)
             if let args = ident.genericArgumentClause {
-                collectTypes(from: Syntax(args), excluding: excluding, into: &result)
+                collectTypes(from: Syntax(args), excluding: excluding, genericParams: genericParams, into: &result)
             }
             return
         }
         if let member = node.as(MemberTypeSyntax.self) {
-            recordTypeName(member.name.text, excluding: excluding, into: &result)
+            let qualified = qualifiedTypeName(of: TypeSyntax(member)) ?? member.name.text
+            recordQualifiedTypeName(
+                qualified,
+                leaf: member.name.text,
+                excluding: excluding,
+                genericParams: genericParams,
+                into: &result
+            )
             if let args = member.genericArgumentClause {
-                collectTypes(from: Syntax(args), excluding: excluding, into: &result)
+                collectTypes(from: Syntax(args), excluding: excluding, genericParams: genericParams, into: &result)
             }
-            collectGenericArgsOnly(from: Syntax(member.baseType), excluding: excluding, into: &result)
+            collectGenericArgsOnly(
+                from: Syntax(member.baseType),
+                excluding: excluding,
+                genericParams: genericParams,
+                into: &result
+            )
             return
         }
         for child in node.children(viewMode: .sourceAccurate) {
-            collectTypes(from: child, excluding: excluding, into: &result)
+            collectTypes(from: child, excluding: excluding, genericParams: genericParams, into: &result)
         }
     }
 
-    private static func collectGenericArgsOnly(
-        from node: Syntax,
+    static func collectGenericConstraints(
+        from clause: GenericParameterClauseSyntax?,
         excluding: Set<String>,
+        genericParams: Set<String>,
         into result: inout Set<String>
     ) {
-        if let args = node.as(GenericArgumentClauseSyntax.self) {
-            collectTypes(from: Syntax(args), excluding: excluding, into: &result)
-            return
-        }
-        for child in node.children(viewMode: .sourceAccurate) {
-            collectGenericArgsOnly(from: child, excluding: excluding, into: &result)
+        guard let clause else { return }
+        for param in clause.parameters {
+            if let inherited = param.inheritedType {
+                collectTypes(from: Syntax(inherited), excluding: excluding, genericParams: genericParams, into: &result)
+            }
         }
     }
 
-    private static func recordTypeName(
+    static func recordTypeName(
         _ name: String,
         excluding: Set<String>,
         into result: inout Set<String>
     ) {
-        guard !builtinTypes.contains(name), !excluding.contains(name) else { return }
+        guard !CouplingScanner.builtinTypes.contains(name), !excluding.contains(name) else { return }
         result.insert(name)
     }
 
-    private static func baseTypeName(of type: TypeSyntax) -> String? {
+    static func recordQualifiedTypeName(
+        _ qualified: String,
+        leaf: String,
+        excluding: Set<String>,
+        genericParams: Set<String>,
+        into result: inout Set<String>
+    ) {
+        let root = qualified.split(separator: ".").first.map(String.init) ?? qualified
+        if root == "Self" || genericParams.contains(root) {
+            return
+        }
+        if root == "Swift" && CouplingScanner.builtinTypes.contains(leaf) {
+            return
+        }
+        recordTypeName(qualified, excluding: excluding, into: &result)
+    }
+
+    static func qualifiedTypeName(of type: TypeSyntax) -> String? {
+        if let ident = type.as(IdentifierTypeSyntax.self) {
+            return ident.name.text
+        }
+        if let member = type.as(MemberTypeSyntax.self) {
+            if let base = qualifiedTypeName(of: member.baseType) {
+                return "\(base).\(member.name.text)"
+            }
+            return member.name.text
+        }
+        return nil
+    }
+
+    static func baseTypeName(of type: TypeSyntax) -> String? {
         if let ident = type.as(IdentifierTypeSyntax.self) {
             return ident.name.text
         }
@@ -156,5 +350,89 @@ public enum CouplingScanner {
             return member.name.text
         }
         return nil
+    }
+
+    private static func collectGenericArgsOnly(
+        from node: Syntax,
+        excluding: Set<String>,
+        genericParams: Set<String>,
+        into result: inout Set<String>
+    ) {
+        if let args = node.as(GenericArgumentClauseSyntax.self) {
+            collectTypes(from: Syntax(args), excluding: excluding, genericParams: genericParams, into: &result)
+            return
+        }
+        for child in node.children(viewMode: .sourceAccurate) {
+            collectGenericArgsOnly(from: child, excluding: excluding, genericParams: genericParams, into: &result)
+        }
+    }
+}
+
+private enum CouplingExprScanner {
+    static func collect(
+        from node: Syntax,
+        excluding: Set<String>,
+        genericParams: Set<String>,
+        into result: inout Set<String>
+    ) {
+        if let typeNode = node.as(TypeSyntax.self) {
+            CouplingTypeCollector.collectTypes(
+                from: Syntax(typeNode),
+                excluding: excluding,
+                genericParams: genericParams,
+                into: &result
+            )
+            return
+        }
+        if let member = node.as(MemberAccessExprSyntax.self) {
+            if let qualified = qualifiedTypeName(of: member) {
+                CouplingTypeCollector.recordQualifiedTypeName(
+                    qualified,
+                    leaf: member.declName.baseName.text,
+                    excluding: excluding,
+                    genericParams: genericParams,
+                    into: &result
+                )
+                return
+            }
+            if let base = member.base {
+                collect(from: Syntax(base), excluding: excluding, genericParams: genericParams, into: &result)
+            }
+            return
+        }
+        if let ref = node.as(DeclReferenceExprSyntax.self) {
+            let name = ref.baseName.text
+            if isNominalName(name) {
+                CouplingTypeCollector.recordTypeName(name, excluding: excluding, into: &result)
+            }
+            return
+        }
+        for child in node.children(viewMode: .sourceAccurate) {
+            collect(from: child, excluding: excluding, genericParams: genericParams, into: &result)
+        }
+    }
+
+    private static func qualifiedTypeName(of member: MemberAccessExprSyntax) -> String? {
+        guard let base = member.base else { return nil }
+        let leaf = member.declName.baseName.text
+        guard isNominalName(leaf) else { return nil }
+        guard let prefix = typePrefix(of: base) else { return nil }
+        return "\(prefix).\(leaf)"
+    }
+
+    private static func typePrefix(of expr: ExprSyntax) -> String? {
+        if let ref = expr.as(DeclReferenceExprSyntax.self) {
+            let name = ref.baseName.text
+            return isNominalName(name) ? name : nil
+        }
+        if let member = expr.as(MemberAccessExprSyntax.self) {
+            return qualifiedTypeName(of: member)
+        }
+        return nil
+    }
+
+    private static func isNominalName(_ name: String) -> Bool {
+        guard let first = name.first else { return false }
+        return first.isUppercase
     }
 }
