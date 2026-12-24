@@ -2,7 +2,7 @@ import Foundation
 import MesswiftCore
 import Testing
 
-@Test func selfAnalysisSourcesPassAllDefaultCodeSizeRules() throws {
+@Test func selfAnalysisSourcesPassAllDefaultDesignAndCodeSizeRules() throws {
     let packageRoot = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
         .deletingLastPathComponent()
@@ -18,12 +18,14 @@ import Testing
     }
     swiftFiles.sort()
 
-    #expect(swiftFiles.count >= 15, "Expected at least 15 Swift source files under Sources/, found \(swiftFiles.count)")
+    #expect(swiftFiles.count >= 18, "Expected at least 18 Swift source files under Sources/, found \(swiftFiles.count)")
 
-    let rules = RuleCatalog.defaultRules(for: "codesize")
-    #expect(rules.count == 13)
+    let codeSizeRules = RuleCatalog.defaultRules(for: "codesize")
+    let designRules = RuleCatalog.defaultRules(for: "design")
+    #expect(codeSizeRules.count == 13)
+    #expect(designRules.count == 8)
 
-    let report = Analyzer.analyzeFiles(paths: swiftFiles, rules: rules)
+    let report = Analyzer.analyzeFiles(paths: swiftFiles, rules: codeSizeRules + designRules)
     #expect(report.errors.isEmpty, "Self-analysis encountered parse errors: \(report.errors)")
-    #expect(report.violations.isEmpty, "Self-analysis reported codesize violations: \(report.violations)")
+    #expect(report.violations.isEmpty, "Self-analysis reported violations: \(report.violations)")
 }

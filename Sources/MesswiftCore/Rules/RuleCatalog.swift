@@ -23,7 +23,8 @@ public struct RuleEntry: Sendable {
 }
 
 public enum RuleCatalog {
-    public static let allEntries: [RuleEntry] = CodeSizeRules.allEntries
+    public static let allEntries: [RuleEntry] =
+        CodeSizeRules.allEntries + DesignRules.allEntries
 
     public static let entriesByName: [String: RuleEntry] = Dictionary(
         uniqueKeysWithValues: allEntries.map { ($0.descriptor.name, $0) }
@@ -48,6 +49,8 @@ public enum RuleCatalog {
         switch rulesetName.lowercased() {
         case "codesize", "code size rules":
             return CodeSizeRules.defaultRules
+        case "design", "design rules":
+            return DesignRules.defaultRules
         default:
             return []
         }

@@ -159,18 +159,37 @@ enum FileMutationScanner {
         let memberName = member.declName.baseName.text
         guard let base = member.base else { return }
         if let baseRef = base.as(DeclReferenceExprSyntax.self) {
-            let baseName = baseRef.baseName.text
-            if baseName == "Self" || baseName == "self" {
-                if let enclosingType {
-                    summary.mutatedQualifiedMembers.insert("\(enclosingType).\(memberName)")
-                }
-            } else {
-                summary.mutatedQualifiedMembers.insert("\(baseName).\(memberName)")
-            }
+            recordDirectBaseMutation(
+                baseName: baseRef.baseName.text,
+                memberName: memberName,
+                enclosingType: enclosingType,
+                into: &summary
+            )
             return
         }
         if let nested = base.as(MemberAccessExprSyntax.self) {
             summary.mutatedQualifiedMembers.insert("\(nested.trimmedDescription).\(memberName)")
+            recordMemberMutation(nested, enclosingType: enclosingType, into: &summary)
+        }
+    }
+
+    private static func recordDirectBaseMutation(
+        baseName: String,
+        memberName: String,
+        enclosingType: String?,
+        into summary: inout FileReferenceSummary
+    ) {
+        if baseName == "Self" || baseName == "self" {
+            if let enclosingType {
+                summary.mutatedQualifiedMembers.insert("\(enclosingType).\(memberName)")
+            }
+            return
+        }
+        summary.mutatedQualifiedMembers.insert("\(baseName).\(memberName)")
+        if let first = baseName.first, first.isLowercase {
+            summary.mutatedIdentifiers.insert(baseName)
+        } else if let enclosingType {
+            summary.mutatedQualifiedMembers.insert("\(enclosingType).\(baseName).\(memberName)")
         }
     }
 

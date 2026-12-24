@@ -1,0 +1,202 @@
+import Foundation
+
+enum DesignFunctionRules {
+    private static let exitFunctionNames: Set<String> = ["exit", "_exit", "abort"]
+    private static let exitModules: Set<String> = ["Darwin", "Glibc", "Foundation", "UCrt"]
+    private static let defaultUnwantedFunctions = "print,debugPrint,dump,NSLog"
+    private static let standardDebugPrefixes = ["swift.", "foundation."]
+
+    static let entries: [RuleEntry] = [
+        exitExpression(),
+        gotoStatement(),
+        countInLoopExpression(),
+        developmentCodeFragment(),
+        emptyCatchBlock(),
+    ]
+
+    private static func exitExpression() -> RuleEntry {
+        let descriptor = RuleDescriptor(
+            name: "ExitExpression",
+            phpmdClass: #"PHPMD\Rule\Design\ExitExpression"#,
+            defaultRuleSet: DesignRules.ruleSetName,
+            priority: 1,
+            documentation: RuleDocumentation(
+                messageTemplate: "The {0} {1}() contains an exit expression.",
+                externalInfoURL: "https://phpmd.org/rules/design.html#exitexpression",
+                description: "An exit expression within regular code is untestable and should be avoided.",
+                since: "0.2"
+            )
+        )
+        return RuleEntry(descriptor: descriptor, evaluator: .function { function, context in
+            guard let call = function.usage.calls.first(where: isExitCall) else {
+                return []
+            }
+            let span = singleLineSpan(file: function.span.file, line: call.line)
+            let noun = function.ownerType == nil ? "function" : "method"
+            return [context.makeFunctionViolation(for: function, span: span, args: [noun, function.name])]
+        })
+    }
+
+    private static func gotoStatement() -> RuleEntry {
+        let descriptor = RuleDescriptor(
+            name: "GotoStatement",
+            phpmdClass: #"PHPMD\Rule\Design\GotoStatement"#,
+            defaultRuleSet: DesignRules.ruleSetName,
+            priority: 1,
+            documentation: RuleDocumentation(
+                messageTemplate: "The {0} {1}() utilizes a goto statement.",
+                externalInfoURL: "https://phpmd.org/rules/design.html#gotostatement",
+                description: "Swift has no goto statement; this rule is kept for PHPMD ruleset compatibility.",
+                since: "1.1.0"
+            )
+        )
+        return RuleEntry(descriptor: descriptor, evaluator: .none)
+    }
+
+    private static func countInLoopExpression() -> RuleEntry {
+        let descriptor = RuleDescriptor(
+            name: "CountInLoopExpression",
+            phpmdClass: #"PHPMD\Rule\Design\CountInLoopExpression"#,
+            defaultRuleSet: DesignRules.ruleSetName,
+            priority: 2,
+            documentation: RuleDocumentation(
+                messageTemplate: "Avoid using {0}() function in {1} loops.",
+                externalInfoURL: "https://phpmd.org/rules/design.html#countinloopexpression",
+                description: "Using count in loop expressions repeats work on each iteration and is error-prone.",
+                since: "2.7.0"
+            )
+        )
+        return RuleEntry(descriptor: descriptor, evaluator: .function { function, context in
+            function.usage.loopCountHits.map { hit in
+                let span = singleLineSpan(file: function.span.file, line: hit.line)
+                return context.makeFunctionViolation(
+                    for: function,
+                    span: span,
+                    args: [hit.name, hit.loopKind]
+                )
+            }
+        })
+    }
+
+    private static func developmentCodeFragment() -> RuleEntry {
+        let descriptor = RuleDescriptor(
+            name: "DevelopmentCodeFragment",
+            phpmdClass: #"PHPMD\Rule\Design\DevelopmentCodeFragment"#,
+            defaultRuleSet: DesignRules.ruleSetName,
+            priority: 2,
+            documentation: RuleDocumentation(
+                messageTemplate: "The {0} {1}() calls the typical debug function {2}() which is mostly only used during development.",
+                externalInfoURL: "https://phpmd.org/rules/design.html#developmentcodefragment",
+                description: "Debug functions are normally only used during development and should not remain in production code.",
+                since: "2.3.0"
+            ),
+            defaultProperties: RuleProperties([
+                "unwanted-functions": defaultUnwantedFunctions,
+                "ignore-namespaces": "false",
+            ]),
+            knownProperties: ["unwanted-functions", "ignore-namespaces"]
+        )
+        return RuleEntry(descriptor: descriptor, evaluator: .function { function, context in
+            let ignoreNamespaces = context.properties.bool("ignore-namespaces", default: false)
+            let unwanted = parseUnwantedFunctions(
+                from: context.properties,
+                ignoreNamespaces: ignoreNamespaces
+            )
+            guard !unwanted.isEmpty else { return [] }
+            let noun = function.ownerType == nil ? "function" : "method"
+            let image = function.ownerType.map { "\($0)::\(function.name)" } ?? function.name
+
+            return function.usage.calls.compactMap { call in
+                guard isUnwantedDebugCall(call, unwanted: unwanted, ignoreNamespaces: ignoreNamespaces) else {
+                    return nil
+                }
+                let span = singleLineSpan(file: function.span.file, line: call.line)
+                return context.makeFunctionViolation(
+                    for: function,
+                    span: span,
+                    args: [noun, image, call.name]
+                )
+            }
+        })
+    }
+
+    private static func emptyCatchBlock() -> RuleEntry {
+        let descriptor = RuleDescriptor(
+            name: "EmptyCatchBlock",
+            phpmdClass: #"PHPMD\Rule\Design\EmptyCatchBlock"#,
+            defaultRuleSet: DesignRules.ruleSetName,
+            priority: 2,
+            documentation: RuleDocumentation(
+                messageTemplate: "Avoid empty catch blocks in {0}.",
+                externalInfoURL: "https://phpmd.org/rules/design.html#emptycatchblock",
+                description: "Empty catch blocks silently swallow errors instead of handling or propagating them.",
+                since: "2.7.0"
+            )
+        )
+        return RuleEntry(descriptor: descriptor, evaluator: .function { function, context in
+            function.usage.emptyCatchLines.map { line in
+                let span = singleLineSpan(file: function.span.file, line: line)
+                return context.makeFunctionViolation(for: function, span: span, args: [function.name])
+            }
+        })
+    }
+
+    private static func isExitCall(_ call: CallFact) -> Bool {
+        guard !call.isSelfCall, exitFunctionNames.contains(call.name) else {
+            return false
+        }
+        if call.qualifiedName == call.name {
+            return true
+        }
+        let suffix = ".\(call.name)"
+        guard call.qualifiedName.hasSuffix(suffix) else {
+            return false
+        }
+        let prefix = String(call.qualifiedName.dropLast(suffix.count))
+        return exitModules.contains(prefix)
+    }
+
+    private static func parseUnwantedFunctions(
+        from properties: RuleProperties,
+        ignoreNamespaces: Bool
+    ) -> Set<String> {
+        let raw = properties.string("unwanted-functions", default: defaultUnwantedFunctions)
+        var result: Set<String> = []
+        for token in raw.split(separator: ",") {
+            let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !trimmed.isEmpty else { continue }
+            result.insert(trimmed)
+            if ignoreNamespaces, let dotIndex = trimmed.lastIndex(of: ".") {
+                let tail = String(trimmed[trimmed.index(after: dotIndex)...])
+                if !tail.isEmpty {
+                    result.insert(tail)
+                }
+            }
+        }
+        return result
+    }
+
+    private static func isUnwantedDebugCall(
+        _ call: CallFact,
+        unwanted: Set<String>,
+        ignoreNamespaces: Bool
+    ) -> Bool {
+        let qualified = call.qualifiedName.lowercased()
+        if unwanted.contains(qualified) {
+            return true
+        }
+        for prefix in standardDebugPrefixes where qualified.hasPrefix(prefix) {
+            if unwanted.contains(String(qualified.dropFirst(prefix.count))) {
+                return true
+            }
+        }
+        if ignoreNamespaces {
+            return unwanted.contains(call.name.lowercased())
+        }
+        return false
+    }
+
+    private static func singleLineSpan(file: String, line: Int) -> SourceSpan {
+        SourceSpan(file: file, beginLine: line, endLine: line, effectiveLines: 1)
+    }
+}
