@@ -296,6 +296,26 @@ private struct TypeOwnershipResolver {
     }
 
     func isSubtype(_ startType: TypeFacts, of owner: TypeFacts) -> Bool {
+        hasAncestor(of: startType, module: owner.key.module) { type, name in
+            if let type { return type.key == owner.key }
+            return matchesOwnerType(name, owner: owner)
+        }
+    }
+
+    func shadows(_ name: String, in type: TypeFacts) -> Bool {
+        func declaresMember(_ candidate: TypeFacts) -> Bool {
+            candidate.methods.contains { $0.name == name } || candidate.fields.contains { $0.name == name }
+        }
+        return declaresMember(type) || hasAncestor(of: type, module: type.key.module) { ancestor, _ in
+            ancestor.map(declaresMember) ?? false
+        }
+    }
+
+    private func hasAncestor(
+        of startType: TypeFacts,
+        module: String,
+        matching matches: (TypeFacts?, String) -> Bool
+    ) -> Bool {
         var visited: Set<TypeKey> = [startType.key]
         var queue = [startType]
         while let current = queue.popLast() {
@@ -303,17 +323,11 @@ private struct TypeOwnershipResolver {
                 let (superType, fallbackName) = resolveInheritedSupertype(
                     inherited,
                     inType: current,
-                    module: owner.key.module
+                    module: module
                 )
-                if let superType {
-                    if superType.key == owner.key {
-                        return true
-                    }
-                    if visited.insert(superType.key).inserted {
-                        queue.append(superType)
-                    }
-                } else if matchesOwnerType(fallbackName, owner: owner) {
-                    return true
+                if matches(superType, fallbackName) { return true }
+                if let superType, visited.insert(superType.key).inserted {
+                    queue.append(superType)
                 }
             }
         }
@@ -594,7 +608,7 @@ private struct InheritedCallIndex {
     func hasCaller(of method: FunctionFacts, on owner: TypeFacts, ownership: TypeOwnershipResolver) -> Bool {
         (callersByFile[method.span.file]?[method.name] ?? []).contains { caller in
             let isNested = caller.type.name.hasPrefix("\(owner.name).")
-            if isNested && caller.type.methods.contains(where: { $0.name == method.name }) { return false }
+            if isNested && ownership.shadows(method.name, in: caller.type) { return false }
             guard caller.type.key != owner.key,
                   (isNested && method.signature.isStatic)
                     || (method.signature.access == .fileprivate

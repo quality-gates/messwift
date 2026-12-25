@@ -1361,3 +1361,19 @@ private func analyzeUnusedMulti(
     #expect(fields.map(\.beginLine) == [2])
     #expect(methods.map(\.beginLine) == [3])
 }
+
+@Test func nestedInheritedMembersShadowOuterStaticHelpers() throws {
+    let source = """
+    class Base { func helper() {} }
+    class Mid: Base {}
+    struct Outer {
+        private static func helper(_ x: Int) { _ = x }
+        private static func used() {}
+        class Inner: Mid {
+            func run() { self.helper(); used() }
+        }
+    }
+    """
+    let methods = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateMethod")
+    #expect(methods.map(\.methodName) == ["helper"])
+}
