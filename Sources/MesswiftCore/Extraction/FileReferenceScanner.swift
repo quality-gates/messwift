@@ -22,13 +22,12 @@ enum FileReferenceScanner {
         return summary
     }
 
-    private static func walk(
+    static func walk(
         _ node: Syntax,
         scope: FileWalkScope,
         into summary: inout FileReferenceSummary
     ) {
-        if let block = node.as(CodeBlockItemListSyntax.self) {
-            walkBlock(block, scope: scope, into: &summary)
+        if FileScopeWalker.walkScopedNode(node, scope: scope, into: &summary) {
             return
         }
         let nextScope = updatedScope(for: node, current: scope)
@@ -38,27 +37,6 @@ enum FileReferenceScanner {
         inspectNode(node, scope: nextScope, into: &summary)
         for child in node.children(viewMode: .sourceAccurate) {
             walk(child, scope: nextScope, into: &summary)
-        }
-    }
-
-    private static func walkBlock(
-        _ statements: CodeBlockItemListSyntax,
-        scope: FileWalkScope,
-        into summary: inout FileReferenceSummary
-    ) {
-        var current = scope
-        for item in statements {
-            if case .decl(let decl) = item.item,
-               let fn = decl.as(FunctionDeclSyntax.self),
-               fn.name.text == "`self`" {
-                current.selfShadowed = true
-            }
-        }
-        for item in statements {
-            walk(Syntax(item), scope: current, into: &summary)
-            if SelfShadowScanner.statementShadowsSelf(item) {
-                current.selfShadowed = true
-            }
         }
     }
 
@@ -179,6 +157,163 @@ enum FileReferenceScanner {
     }
 }
 
+private enum FileScopeWalker {
+    static func walkScopedNode(
+        _ node: Syntax,
+        scope: FileWalkScope,
+        into summary: inout FileReferenceSummary
+    ) -> Bool {
+        if let block = node.as(CodeBlockItemListSyntax.self) {
+            walkBlock(block, scope: scope, into: &summary)
+            return true
+        }
+        if let ifExpr = node.as(IfExprSyntax.self) {
+            walkIfExpr(ifExpr, scope: scope, into: &summary)
+            return true
+        }
+        if let guardStmt = node.as(GuardStmtSyntax.self) {
+            var condScope = scope
+            walkConditions(guardStmt.conditions, scope: &condScope, into: &summary)
+            walkBlock(guardStmt.body.statements, scope: scope, into: &summary)
+            return true
+        }
+        if let whileStmt = node.as(WhileStmtSyntax.self) {
+            var condScope = scope
+            walkConditions(whileStmt.conditions, scope: &condScope, into: &summary)
+            walkBlock(whileStmt.body.statements, scope: condScope, into: &summary)
+            return true
+        }
+        if let forStmt = node.as(ForStmtSyntax.self) {
+            walkForStmt(forStmt, scope: scope, into: &summary)
+            return true
+        }
+        if let closure = node.as(ClosureExprSyntax.self) {
+            walkClosure(closure, scope: scope, into: &summary)
+            return true
+        }
+        return false
+    }
+
+    private static func walkForStmt(
+        _ forStmt: ForStmtSyntax,
+        scope: FileWalkScope,
+        into summary: inout FileReferenceSummary
+    ) {
+        FileReferenceScanner.walk(Syntax(forStmt.sequence), scope: scope, into: &summary)
+        var loopScope = scope
+        if SelfShadowScanner.patternBindsEscapedSelf(forStmt.pattern) {
+            loopScope.selfShadowed = true
+        }
+        if let whereClause = forStmt.whereClause {
+            FileReferenceScanner.walk(Syntax(whereClause), scope: loopScope, into: &summary)
+        }
+        walkBlock(forStmt.body.statements, scope: loopScope, into: &summary)
+    }
+
+    private static func walkBlock(
+        _ statements: CodeBlockItemListSyntax,
+        scope: FileWalkScope,
+        into summary: inout FileReferenceSummary
+    ) {
+        var current = scope
+        if hasEscapedSelfFunction(in: statements) {
+            current.selfShadowed = true
+        }
+        for item in statements {
+            if case .decl(let decl) = item.item, let variable = decl.as(VariableDeclSyntax.self) {
+                walkVariableDecl(variable, scope: &current, into: &summary)
+                continue
+            }
+            FileReferenceScanner.walk(Syntax(item), scope: current, into: &summary)
+            if guardItemShadowsSelf(item) {
+                current.selfShadowed = true
+            }
+        }
+    }
+
+    private static func hasEscapedSelfFunction(in statements: CodeBlockItemListSyntax) -> Bool {
+        statements.contains { item in
+            if case .decl(let decl) = item.item, let fn = decl.as(FunctionDeclSyntax.self) {
+                return fn.name.text == "`self`"
+            }
+            return false
+        }
+    }
+
+    private static func guardItemShadowsSelf(_ item: CodeBlockItemSyntax) -> Bool {
+        guard case .stmt(let stmt) = item.item, let guardStmt = stmt.as(GuardStmtSyntax.self) else {
+            return false
+        }
+        return SelfShadowScanner.conditionsBindEscapedSelf(guardStmt.conditions)
+    }
+
+    private static func walkVariableDecl(
+        _ variable: VariableDeclSyntax,
+        scope: inout FileWalkScope,
+        into summary: inout FileReferenceSummary
+    ) {
+        FileReferenceScanner.walk(Syntax(variable.attributes), scope: scope, into: &summary)
+        for binding in variable.bindings {
+            if let initializer = binding.initializer {
+                FileReferenceScanner.walk(Syntax(initializer), scope: scope, into: &summary)
+            }
+            if SelfShadowScanner.patternBindsEscapedSelf(binding.pattern) {
+                scope.selfShadowed = true
+            }
+            if let accessorBlock = binding.accessorBlock {
+                FileReferenceScanner.walk(Syntax(accessorBlock), scope: scope, into: &summary)
+            }
+        }
+    }
+
+    private static func walkConditions(
+        _ conditions: ConditionElementListSyntax,
+        scope: inout FileWalkScope,
+        into summary: inout FileReferenceSummary
+    ) {
+        for element in conditions {
+            FileReferenceScanner.walk(Syntax(element), scope: scope, into: &summary)
+            if SelfShadowScanner.conditionElementBindsEscapedSelf(element) {
+                scope.selfShadowed = true
+            }
+        }
+    }
+
+    private static func walkIfExpr(
+        _ ifExpr: IfExprSyntax,
+        scope: FileWalkScope,
+        into summary: inout FileReferenceSummary
+    ) {
+        var bodyScope = scope
+        walkConditions(ifExpr.conditions, scope: &bodyScope, into: &summary)
+        walkBlock(ifExpr.body.statements, scope: bodyScope, into: &summary)
+        guard let elseBody = ifExpr.elseBody else { return }
+        switch elseBody {
+        case .codeBlock(let block):
+            walkBlock(block.statements, scope: scope, into: &summary)
+        case .ifExpr(let elseIf):
+            walkIfExpr(elseIf, scope: scope, into: &summary)
+        }
+    }
+
+    private static func walkClosure(
+        _ closure: ClosureExprSyntax,
+        scope: FileWalkScope,
+        into summary: inout FileReferenceSummary
+    ) {
+        if let capture = closure.signature?.capture {
+            for item in capture.items {
+                FileReferenceScanner.walk(Syntax(item.expression), scope: scope, into: &summary)
+            }
+        }
+        var bodyScope = scope
+        if SelfShadowScanner.closureBindsEscapedSelf(closure) {
+            bodyScope.selfShadowed = true
+        }
+        walkBlock(closure.statements, scope: bodyScope, into: &summary)
+    }
+}
+
 private enum CallReferenceScanner {
     static func directCallSite(for member: MemberAccessExprSyntax, offset: Int) -> CallSiteFact {
         guard let innerCall = enclosingDirectCall(of: Syntax(member)) else {
@@ -214,18 +349,23 @@ private enum CallReferenceScanner {
     }
 
     private static func enclosingCurriedCallArgumentCount(for innerCall: FunctionCallExprSyntax) -> Int? {
-        guard isSingleUnlabeledArgumentCall(innerCall),
+        guard let receiver = singleUnlabeledArgument(of: innerCall),
+              ExprUnwrapper.canBeCurriedReceiver(receiver),
               let outerCall = enclosingDirectCall(of: Syntax(innerCall)) else {
             return nil
         }
         return callArgumentCount(outerCall)
     }
 
-    private static func isSingleUnlabeledArgumentCall(_ call: FunctionCallExprSyntax) -> Bool {
-        call.arguments.count == 1
-            && call.arguments.first?.label == nil
-            && call.trailingClosure == nil
-            && call.additionalTrailingClosures.isEmpty
+    private static func singleUnlabeledArgument(of call: FunctionCallExprSyntax) -> ExprSyntax? {
+        guard call.arguments.count == 1,
+              let only = call.arguments.first,
+              only.label == nil,
+              call.trailingClosure == nil,
+              call.additionalTrailingClosures.isEmpty else {
+            return nil
+        }
+        return only.expression
     }
 
     private static func callArgumentCount(_ call: FunctionCallExprSyntax) -> Int {
@@ -290,16 +430,6 @@ private enum CallReferenceScanner {
 }
 
 private enum SelfShadowScanner {
-    static func statementShadowsSelf(_ item: CodeBlockItemSyntax) -> Bool {
-        if case .decl(let decl) = item.item, let variable = decl.as(VariableDeclSyntax.self) {
-            return variable.bindings.contains { patternBindsEscapedSelf($0.pattern) }
-        }
-        if case .stmt(let stmt) = item.item, let guardStmt = stmt.as(GuardStmtSyntax.self) {
-            return conditionsBindEscapedSelf(guardStmt.conditions)
-        }
-        return false
-    }
-
     static func nodeShadowsSelf(_ node: Syntax) -> Bool {
         if let fn = node.as(FunctionDeclSyntax.self) {
             return parametersBindEscapedSelf(fn.signature.parameterClause)
@@ -313,17 +443,18 @@ private enum SelfShadowScanner {
         if let accessor = node.as(AccessorDeclSyntax.self) {
             return accessor.parameters?.name.text == "`self`"
         }
-        if let closure = node.as(ClosureExprSyntax.self) {
-            return closureBindsEscapedSelf(closure)
+        if let switchCase = node.as(SwitchCaseSyntax.self) {
+            return switchCaseBindsEscapedSelf(switchCase)
+        }
+        if let catchClause = node.as(CatchClauseSyntax.self) {
+            return catchClause.catchItems.contains { item in
+                item.pattern.map(patternBindsEscapedSelf) == true
+            }
         }
         return false
     }
 
-    private static func parametersBindEscapedSelf(_ clause: FunctionParameterClauseSyntax) -> Bool {
-        clause.parameters.contains { ($0.secondName ?? $0.firstName).text == "`self`" }
-    }
-
-    private static func closureBindsEscapedSelf(_ closure: ClosureExprSyntax) -> Bool {
+    static func closureBindsEscapedSelf(_ closure: ClosureExprSyntax) -> Bool {
         if let capture = closure.signature?.capture {
             for item in capture.items {
                 if item.name?.text == "`self`"
@@ -341,20 +472,22 @@ private enum SelfShadowScanner {
         }
     }
 
-    private static func conditionsBindEscapedSelf(_ conditions: ConditionElementListSyntax) -> Bool {
-        conditions.contains { element in
-            switch element.condition {
-            case .optionalBinding(let binding):
-                return patternBindsEscapedSelf(binding.pattern)
-            case .matchingPattern(let matching):
-                return patternBindsEscapedSelf(matching.pattern)
-            default:
-                return false
-            }
+    static func conditionsBindEscapedSelf(_ conditions: ConditionElementListSyntax) -> Bool {
+        conditions.contains(where: conditionElementBindsEscapedSelf)
+    }
+
+    static func conditionElementBindsEscapedSelf(_ element: ConditionElementSyntax) -> Bool {
+        switch element.condition {
+        case .optionalBinding(let binding):
+            return patternBindsEscapedSelf(binding.pattern)
+        case .matchingPattern(let matching):
+            return patternBindsEscapedSelf(matching.pattern)
+        default:
+            return false
         }
     }
 
-    private static func patternBindsEscapedSelf(_ pattern: PatternSyntax) -> Bool {
+    static func patternBindsEscapedSelf(_ pattern: PatternSyntax) -> Bool {
         if let ident = pattern.as(IdentifierPatternSyntax.self) {
             return ident.identifier.text == "`self`"
         }
@@ -364,7 +497,26 @@ private enum SelfShadowScanner {
         if let binding = pattern.as(ValueBindingPatternSyntax.self) {
             return patternBindsEscapedSelf(binding.pattern)
         }
+        if let exprPattern = pattern.as(ExpressionPatternSyntax.self) {
+            return exprContainsEscapedSelfPattern(Syntax(exprPattern.expression))
+        }
         return false
+    }
+
+    private static func exprContainsEscapedSelfPattern(_ node: Syntax) -> Bool {
+        if let patternExpr = node.as(PatternExprSyntax.self) {
+            return patternBindsEscapedSelf(patternExpr.pattern)
+        }
+        return node.children(viewMode: .sourceAccurate).contains(where: exprContainsEscapedSelfPattern)
+    }
+
+    private static func switchCaseBindsEscapedSelf(_ switchCase: SwitchCaseSyntax) -> Bool {
+        guard case .case(let label) = switchCase.label else { return false }
+        return label.caseItems.contains { patternBindsEscapedSelf($0.pattern) }
+    }
+
+    private static func parametersBindEscapedSelf(_ clause: FunctionParameterClauseSyntax) -> Bool {
+        clause.parameters.contains { ($0.secondName ?? $0.firstName).text == "`self`" }
     }
 }
 

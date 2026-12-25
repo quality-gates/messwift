@@ -63,6 +63,34 @@ enum ExprUnwrapper {
         return current
     }
 
+    static func canBeCurriedReceiver(_ expr: ExprSyntax, state: UsageScopeState? = nil) -> Bool {
+        let unwrapped = unwrapParentheses(expr)
+        if let state, SameTypeInstanceTracker.isSameTypeExpr(unwrapped, state: state) {
+            return true
+        }
+        if isLiteralReceiver(unwrapped) {
+            return false
+        }
+        if let state, let ref = unwrapped.as(DeclReferenceExprSyntax.self) {
+            let name = SyntaxHelpers.normalizedIdentifier(ref.baseName.text)
+            if state.resolve(name) != nil {
+                return state.sameTypes.contains(name)
+            }
+        }
+        return true
+    }
+
+    private static func isLiteralReceiver(_ expr: ExprSyntax) -> Bool {
+        expr.is(IntegerLiteralExprSyntax.self)
+            || expr.is(FloatLiteralExprSyntax.self)
+            || expr.is(StringLiteralExprSyntax.self)
+            || expr.is(BooleanLiteralExprSyntax.self)
+            || expr.is(NilLiteralExprSyntax.self)
+            || expr.is(ArrayExprSyntax.self)
+            || expr.is(DictionaryExprSyntax.self)
+            || expr.is(ClosureExprSyntax.self)
+    }
+
     private static func singleUnlabeledElement(of expr: ExprSyntax) -> ExprSyntax? {
         guard let tuple = expr.as(TupleExprSyntax.self),
               tuple.elements.count == 1,

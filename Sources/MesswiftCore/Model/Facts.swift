@@ -382,7 +382,34 @@ public struct TypeMembers: Sendable, Hashable {
         inheritedTypes: Set<String> = [],
         genericParameterNames: Set<String> = [],
         conformsToSynthesizedProtocol: Bool = false,
-        references: TypeReferenceSummary = TypeReferenceSummary()
+        references: TypeMemberReferences = TypeMemberReferences()
+    ) {
+        self.init(
+            fields: fields,
+            methods: methods,
+            propertyAccessors: propertyAccessors,
+            subscriptAccessLevels: subscriptAccessLevels,
+            coupledTypes: coupledTypes,
+            inheritedTypes: inheritedTypes,
+            genericParameterNames: genericParameterNames,
+            conformsToSynthesizedProtocol: conformsToSynthesizedProtocol,
+            references: TypeReferenceSummary(
+                readMemberNames: references.readMemberNames,
+                calledMemberNames: references.calledMemberNames
+            )
+        )
+    }
+
+    public init(
+        fields: [FieldFacts] = [],
+        methods: [FunctionFacts] = [],
+        propertyAccessors: [FunctionFacts] = [],
+        subscriptAccessLevels: [AccessLevel] = [],
+        coupledTypes: Set<String> = [],
+        inheritedTypes: Set<String> = [],
+        genericParameterNames: Set<String> = [],
+        conformsToSynthesizedProtocol: Bool = false,
+        references: TypeReferenceSummary
     ) {
         self.fields = fields
         self.methods = methods

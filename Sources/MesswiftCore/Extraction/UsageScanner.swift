@@ -1255,6 +1255,7 @@ enum UsageMemberScanner {
     ) -> Bool {
         guard let innerCall = target.as(FunctionCallExprSyntax.self),
               let receiverArg = singleUnlabeledArgument(of: innerCall),
+              ExprUnwrapper.canBeCurriedReceiver(receiverArg, state: state),
               let member = unwrapExpr(innerCall.calledExpression).as(MemberAccessExprSyntax.self),
               let base = member.base,
               isSelfTypeReference(base, ownerType: state.ownerType) else {

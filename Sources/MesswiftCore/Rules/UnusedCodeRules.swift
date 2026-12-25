@@ -164,12 +164,14 @@ private struct PrivateMethodCallLookup {
         inFile file: String,
         excluding method: FunctionFacts,
         within allowedRange: Range<Int>? = nil,
+        excludingRanges shadowedRanges: [Range<Int>] = [],
         checkArity: Bool
     ) -> Bool {
         hasMatchingSite(
             typeCallSitesByFile[file]?[qualified],
             excluding: method,
             within: allowedRange,
+            excludingRanges: shadowedRanges,
             checkArity: checkArity
         )
     }
@@ -179,25 +181,54 @@ private struct PrivateMethodCallLookup {
         inFile file: String,
         excluding method: FunctionFacts,
         within allowedRange: Range<Int>? = nil,
+        excludingRanges shadowedRanges: [Range<Int>] = [],
         checkArity: Bool
     ) -> Bool {
         hasMatchingSite(
             memberSitesByFile[file]?[name],
             excluding: method,
             within: allowedRange,
+            excludingRanges: shadowedRanges,
             checkArity: checkArity
         )
+    }
+
+    func shadowedLocalRanges(
+        for type: TypeFacts,
+        in allTypes: [TypeFacts]
+    ) -> [Range<Int>] {
+        guard let scope = type.localTypeScope else { return [] }
+        let outer = scope.enclosingBlockRange
+        return allTypes.compactMap { other in
+            guard other.key != type.key,
+                  other.name == type.name,
+                  other.primarySpan.file == type.primarySpan.file,
+                  let inner = other.localTypeScope?.enclosingBlockRange,
+                  inner != outer,
+                  inner.lowerBound >= outer.lowerBound,
+                  inner.upperBound <= outer.upperBound else {
+                return nil
+            }
+            return inner
+        }
     }
 
     private func hasMatchingSite(
         _ sites: Set<CallSiteFact>?,
         excluding method: FunctionFacts,
         within allowedRange: Range<Int>?,
+        excludingRanges shadowedRanges: [Range<Int>],
         checkArity: Bool
     ) -> Bool {
         guard let sites, !sites.isEmpty else { return false }
         return sites.contains { site in
-            siteMatches(site, excluding: method, within: allowedRange, checkArity: checkArity)
+            siteMatches(
+                site,
+                excluding: method,
+                within: allowedRange,
+                excludingRanges: shadowedRanges,
+                checkArity: checkArity
+            )
         }
     }
 
@@ -205,9 +236,13 @@ private struct PrivateMethodCallLookup {
         _ site: CallSiteFact,
         excluding method: FunctionFacts,
         within allowedRange: Range<Int>?,
+        excludingRanges shadowedRanges: [Range<Int>],
         checkArity: Bool
     ) -> Bool {
         if let allowedRange, !allowedRange.contains(site.offset) {
+            return false
+        }
+        if shadowedRanges.contains(where: { $0.contains(site.offset) }) {
             return false
         }
         if let range = method.byteOffsetRange, range.contains(site.offset) {
@@ -229,12 +264,14 @@ enum UnusedMethodEvaluator {
         for type in project.types where type.kind != .protocolDecl {
             let protocolMethods = conformedProtocolMethods(for: type, in: project)
             let shortName = shortTypeName(of: type.name)
+            let shadowedRanges = lookup.shadowedLocalRanges(for: type, in: project.types)
             for (methodIndex, method) in type.methods.enumerated() where isCheckablePrivateMethod(method) {
                 if !isPrivateMethodUsed(
                     method,
                     at: methodIndex,
                     on: type,
                     shortTypeName: shortName,
+                    shadowedRanges: shadowedRanges,
                     protocolMethods: protocolMethods,
                     lookup: lookup
                 ) {
@@ -306,6 +343,7 @@ enum UnusedMethodEvaluator {
         at methodIndex: Int,
         on type: TypeFacts,
         shortTypeName: String,
+        shadowedRanges: [Range<Int>],
         protocolMethods: Set<String>,
         lookup: PrivateMethodCallLookup
     ) -> Bool {
@@ -324,12 +362,14 @@ enum UnusedMethodEvaluator {
             inFile: method.span.file,
             excluding: method,
             within: allowedRange,
+            excludingRanges: shadowedRanges,
             checkArity: hasOverloads
         ) || lookup.hasExternalTypeCall(
             "\(shortTypeName).\(method.name)",
             inFile: method.span.file,
             excluding: method,
             within: allowedRange,
+            excludingRanges: shadowedRanges,
             checkArity: hasOverloads
         ) {
             return true
@@ -340,6 +380,7 @@ enum UnusedMethodEvaluator {
                inFile: method.span.file,
                excluding: method,
                within: allowedRange,
+               excludingRanges: shadowedRanges,
                checkArity: hasOverloads
            ) {
             return true

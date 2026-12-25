@@ -372,6 +372,21 @@ private func makeNegTempDir() throws -> URL {
         }
     }
 
+    @propertyWrapper
+    struct WrappedAttr {
+        var wrappedValue: Int
+        init(value: Int) { self.wrappedValue = value }
+    }
+
+    func localWrapperAttributePrints() -> Int {
+        @WrappedAttr(value: {
+            func inWrapperArg() { print(1) }
+            inWrapperArg()
+            return 1
+        }()) var number: Int
+        return number
+    }
+
     private struct PrivateLogger {
         func print(_ n: Int) { _ = n }
     }
@@ -394,8 +409,9 @@ private func makeNegTempDir() throws -> URL {
         "DevelopmentCodeFragment",
         "DevelopmentCodeFragment",
         "DevelopmentCodeFragment",
+        "DevelopmentCodeFragment",
     ])
-    #expect(report.violations.map(\.beginLine) == [5, 18, 78])
+    #expect(report.violations.map(\.beginLine) == [5, 18, 78, 92])
 
     let unshadowedSetterSource = """
     struct UnshadowedSetterHost {
@@ -494,7 +510,7 @@ private func makeNegTempDir() throws -> URL {
 }
 
 @Test func curriedTypeQualifiedCallsRespectInstanceAndStaticOverloadArities() throws {
-    let source = """
+    let externalSource = """
     struct FileCurriedTarget {
         fileprivate func ping() {}
         fileprivate func ping(_ x: Int) { _ = x }
@@ -507,7 +523,9 @@ private func makeNegTempDir() throws -> URL {
         FileCurriedTarget.ping(t)()
         FileCurriedTarget.make(1)()
     }
+    """
 
+    let intraSource = """
     struct IntraCurriedTarget {
         private func ping() {}
         private func ping(_ x: Int) { _ = x }
@@ -530,21 +548,31 @@ private func makeNegTempDir() throws -> URL {
         private func inst(_ x: Int) -> Int { x }
         let instValue = Self.inst(InitializerCurriedTarget())()
     }
+
+    struct MixedStaticInstanceOverload {
+        private static func ping(_ x: Int) -> () -> Int { { x } }
+        private func ping() -> Int { 0 }
+        static let result = MixedStaticInstanceOverload.ping(1)()
+    }
     """
 
     let loaded = try RulesetLoader.load(spec: "unusedcode")
     let report = Analyzer.analyze(
-        sources: [(path: "Sources/Neg/CurriedOverloads.swift", source: source)],
+        sources: [
+            (path: "Sources/Neg/FileCurried.swift", source: externalSource),
+            (path: "Sources/Neg/IntraCurried.swift", source: intraSource),
+        ],
         rules: loaded.rules
     )
     #expect(report.errors.isEmpty)
     #expect(report.violations.map { "\($0.typeName).\($0.methodName)@\($0.beginLine)" } == [
         "FileCurriedTarget.ping@3",
         "FileCurriedTarget.make@5",
-        "IntraCurriedTarget.ping@16",
-        "IntraCurriedTarget.make@18",
-        "InitializerCurriedTarget.ping@28",
-        "InitializerCurriedTarget.inst@33",
+        "IntraCurriedTarget.ping@3",
+        "IntraCurriedTarget.make@5",
+        "InitializerCurriedTarget.ping@15",
+        "InitializerCurriedTarget.inst@20",
+        "MixedStaticInstanceOverload.ping@26",
     ])
 }
 
@@ -580,6 +608,32 @@ private func makeNegTempDir() throws -> URL {
         }
         _ = Local.self
     }
+
+    func nestedShadowingBlock() {
+        struct Local {
+            fileprivate static func ping() {}
+        }
+        do {
+            struct Local {
+                fileprivate static func ping() {}
+            }
+            Local.ping()
+        }
+        _ = Local.self
+    }
+
+    func conditionalLocalScope() {
+        #if DEBUG
+        struct CondLocal {
+            fileprivate static func pong() {}
+        }
+        #else
+        struct CondLocal {
+            fileprivate static func pong() {}
+        }
+        #endif
+        CondLocal.pong()
+    }
     """
 
     let loaded = try RulesetLoader.load(spec: "unusedcode")
@@ -591,7 +645,9 @@ private func makeNegTempDir() throws -> URL {
     #expect(report.violations.map { "\($0.typeName).\($0.methodName)@\($0.beginLine)" } == [
         "Local.ping@13",
         "Local.pong@27",
+        "Local.ping@34",
     ])
+    _ = TypeMembers(references: TypeMemberReferences())
 }
 
 @Test func escapedSelfAndUnderscoreBindingsAreTrackedWithoutFalseGlobalMutations() throws {
@@ -611,6 +667,17 @@ private func makeNegTempDir() throws -> URL {
             self.count = 1
         }
 
+        static func touchIfAndForShadowedSelf(_ other: MutableBox?, _ boxes: [MutableBox]) {
+            if var `self` = other {
+                self.count = 1
+                _ = self
+            }
+            for var `self` in boxes {
+                self.count = 1
+                _ = self
+            }
+        }
+
         func readShadowedSelf(_ `self`: Int) -> Int {
             return self
         }
@@ -628,6 +695,16 @@ private func makeNegTempDir() throws -> URL {
             return { [weak self] in
                 guard let self else { return 0 }
                 return self.live
+            }
+        }
+    }
+
+    final class CaptureInitializerMutationHost {
+        static var count = 0
+
+        static func mutateInCaptureInit(_ box: MutableBox) -> () -> Int {
+            return { [`self` = { self.count = 1; return box }()] in
+                return self.count
             }
         }
     }
@@ -661,14 +738,16 @@ private func makeNegTempDir() throws -> URL {
         rules: loaded.rules
     )
     #expect(report.errors.isEmpty)
-    #expect(report.violations.filter { $0.rule == "GlobalVariable" }.isEmpty)
-    #expect(report.violations.map { "\($0.rule)@\($0.beginLine):\($0.description)" } == [
+    #expect(report.violations.filter { $0.rule == "GlobalVariable" }.map(\.description) == [
+        "Avoid using the mutable global variable CaptureInitializerMutationHost.count.",
+    ])
+    #expect(report.violations.filter { $0.rule != "GlobalVariable" }.map { "\($0.rule)@\($0.beginLine):\($0.description)" } == [
         "UnusedPrivateField@6:Avoid unused private fields such as '_'.",
-        "UnusedFormalParameter@20:Avoid unused parameters such as '_'.",
-        "UnusedFormalParameter@20:Avoid unused parameters such as 'self'.",
-        "UnusedLocalVariable@25:Avoid unused local variables such as 'self'.",
-        "UnusedLocalVariable@26:Avoid unused local variables such as '_'.",
-        "UnusedPrivateMethod@46:Avoid unused private methods such as '_'.",
+        "UnusedFormalParameter@31:Avoid unused parameters such as '_'.",
+        "UnusedFormalParameter@31:Avoid unused parameters such as 'self'.",
+        "UnusedLocalVariable@36:Avoid unused local variables such as 'self'.",
+        "UnusedLocalVariable@37:Avoid unused local variables such as '_'.",
+        "UnusedPrivateMethod@67:Avoid unused private methods such as '_'.",
     ])
 }
 

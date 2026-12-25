@@ -54,19 +54,13 @@ enum NestedDeclarationExtractor {
     private static func walkBlock(
         _ statements: CodeBlockItemListSyntax,
         enclosingOwnerKey: TypeKey?,
+        inheritedBlockRange: Range<Int>? = nil,
         enclosingShadows: Set<String>,
         context: ExtractionContext,
         accumulator: inout DeclarationAccumulator
     ) {
-        let blockStart = statements.positionAfterSkippingLeadingTrivia.utf8Offset
-        let blockEnd = statements.endPositionBeforeTrailingTrivia.utf8Offset
-        let blockRange = blockStart..<max(blockStart, blockEnd)
-        var shadows = enclosingShadows
-        for item in statements {
-            if case .decl(let decl) = item.item, let fn = decl.as(FunctionDeclSyntax.self) {
-                shadows.insert(SyntaxHelpers.normalizedIdentifier(fn.name.text))
-            }
-        }
+        let blockRange = resolveBlockRange(for: statements, inherited: inheritedBlockRange)
+        var shadows = enclosingShadows.union(hoistedFunctionShadows(in: statements))
         for item in statements {
             if case .decl(let decl) = item.item, let variable = decl.as(VariableDeclSyntax.self) {
                 walkVariableDecl(
@@ -93,6 +87,28 @@ enum NestedDeclarationExtractor {
         }
     }
 
+    private static func resolveBlockRange(
+        for statements: CodeBlockItemListSyntax,
+        inherited: Range<Int>?
+    ) -> Range<Int> {
+        if let inherited, statements.parent?.is(IfConfigClauseSyntax.self) == true {
+            return inherited
+        }
+        let blockStart = statements.positionAfterSkippingLeadingTrivia.utf8Offset
+        let blockEnd = statements.endPositionBeforeTrailingTrivia.utf8Offset
+        return blockStart..<max(blockStart, blockEnd)
+    }
+
+    private static func hoistedFunctionShadows(in statements: CodeBlockItemListSyntax) -> Set<String> {
+        var names: Set<String> = []
+        for item in statements {
+            if case .decl(let decl) = item.item, let fn = decl.as(FunctionDeclSyntax.self) {
+                names.insert(SyntaxHelpers.normalizedIdentifier(fn.name.text))
+            }
+        }
+        return names
+    }
+
     private static func walkVariableDecl(
         _ variable: VariableDeclSyntax,
         enclosingOwnerKey: TypeKey?,
@@ -101,6 +117,14 @@ enum NestedDeclarationExtractor {
         context: ExtractionContext,
         accumulator: inout DeclarationAccumulator
     ) {
+        walk(
+            Syntax(variable.attributes),
+            enclosingOwnerKey: enclosingOwnerKey,
+            enclosingBlockRange: blockRange,
+            enclosingShadows: shadows,
+            context: context,
+            accumulator: &accumulator
+        )
         for binding in variable.bindings {
             if let initializer = binding.initializer {
                 walk(
@@ -210,6 +234,7 @@ enum NestedDeclarationExtractor {
             walkBlock(
                 block,
                 enclosingOwnerKey: enclosingOwnerKey,
+                inheritedBlockRange: enclosingBlockRange,
                 enclosingShadows: enclosingShadows,
                 context: context,
                 accumulator: &accumulator
