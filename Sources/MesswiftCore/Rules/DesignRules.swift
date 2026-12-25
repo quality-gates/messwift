@@ -141,6 +141,22 @@ private struct ModuleTypeNameKey: Hashable {
     let name: String
 }
 
+private struct PrivateTypeNameKey: Hashable {
+    let module: String
+    let name: String
+    let file: String
+}
+
+private struct FileTypeNameKey: Hashable {
+    let file: String
+    let name: String
+}
+
+private struct ScopeTypeNameKey: Hashable {
+    let scopeID: String
+    let name: String
+}
+
 private struct FileDeclOffsetKey: Hashable {
     let file: String
     let declOffset: Int
@@ -149,90 +165,131 @@ private struct FileDeclOffsetKey: Hashable {
 private struct StaticMutationIndex {
     private let lookup: StaticTypeLookup
     private let mutatedByKey: Set<StaticMemberKey>
+    private let untrackedMutatedByFile: [String: Set<String>]
     private let untrackedMutatedByModule: [String: Set<String>]
+    private let unresolvedParsedByModule: [String: Set<String>]
 
     init(project: ProjectFacts) {
         let lookup = StaticTypeLookup(project: project)
         var resolvedKeys: Set<StaticMemberKey> = []
-        var untracked: [String: Set<String>] = [:]
+        var untrackedFile: [String: Set<String>] = [:]
+        var untrackedModule: [String: Set<String>] = [:]
+        var unresolvedParsed: [String: Set<String>] = [:]
+        var trackedModules: Set<String> = []
         for file in project.files {
             guard let sites = file.staticMutationSites else {
-                untracked[file.module, default: []].formUnion(file.mutatedQualifiedMembers)
+                untrackedFile[file.path, default: []].formUnion(file.mutatedQualifiedMembers)
+                untrackedModule[file.module, default: []].formUnion(file.mutatedQualifiedMembers)
                 continue
             }
-            let localTypes = lookup.localTypesByFile[file.path] ?? []
+            trackedModules.insert(file.module)
             for site in sites {
-                if let targetKey = lookup.resolveMutationOwner(site, in: file, localTypes: localTypes) {
-                    resolvedKeys.insert(StaticMemberKey(ownerKey: targetKey, memberName: site.memberName))
+                let targetKeys = lookup.resolveMutationOwners(site, in: file)
+                if targetKeys.isEmpty, let prefix = site.typePrefix {
+                    unresolvedParsed[file.module, default: []].insert("\(prefix).\(site.memberName)")
+                } else {
+                    for key in targetKeys {
+                        resolvedKeys.insert(StaticMemberKey(ownerKey: key, memberName: site.memberName))
+                    }
                 }
             }
         }
-        for (module, names) in project.mutatedStaticMembersByModule where !names.isEmpty {
-            if project.files.allSatisfy({ $0.module != module || $0.staticMutationSites == nil }) {
-                untracked[module, default: []].formUnion(names)
-            }
+        for (module, names) in project.mutatedStaticMembersByModule where !names.isEmpty && !trackedModules.contains(module) {
+            untrackedModule[module, default: []].formUnion(names)
         }
         self.lookup = lookup
         self.mutatedByKey = resolvedKeys
-        self.untrackedMutatedByModule = untracked
+        self.untrackedMutatedByFile = untrackedFile
+        self.untrackedMutatedByModule = untrackedModule
+        self.unresolvedParsedByModule = unresolvedParsed
     }
 
     func isStaticMutated(_ global: GlobalVarFacts, owner: String, in file: FileFacts) -> Bool {
-        let effectiveKey: TypeKey?
-        if global.localScope != nil {
-            effectiveKey = global.ownerKey
-        } else {
-            effectiveKey = lookup.pickNonLocal(named: owner, in: file) ?? global.ownerKey
-        }
+        let effectiveKey = global.localScope != nil
+            ? global.ownerKey
+            : (lookup.pickNonLocal(named: owner, in: file) ?? global.ownerKey)
         if let key = effectiveKey,
            mutatedByKey.contains(StaticMemberKey(ownerKey: key, memberName: global.name)) {
             return true
         }
-        let fallback = untrackedMutatedByModule[file.module] ?? []
+        return matchesFallbackMutation(global, owner: owner, effectiveKey: effectiveKey, in: file)
+    }
+
+    private func matchesFallbackMutation(
+        _ global: GlobalVarFacts,
+        owner: String,
+        effectiveKey: TypeKey?,
+        in file: FileFacts
+    ) -> Bool {
+        let target = "\(owner).\(global.name)"
+        let selfTarget = "Self.\(global.name)"
         if global.localScope != nil {
-            guard file.staticMutationSites == nil else { return false }
-            return fallback.contains("\(owner).\(global.name)")
+            return file.staticMutationSites == nil && matchesFileFallback(target, selfTarget, in: file.path)
         }
-        return fallback.contains("\(owner).\(global.name)")
-            || fallback.contains("Self.\(global.name)")
+        if effectiveKey?.privateFile != nil {
+            return matchesFileFallback(target, selfTarget, in: file.path)
+        }
+        let moduleFallback = untrackedMutatedByModule[file.module] ?? []
+        if (untrackedMutatedByFile[file.path]?.contains(selfTarget) == true) || moduleFallback.contains(target) {
+            return true
+        }
+        guard effectiveKey == nil else { return false }
+        return (unresolvedParsedByModule[file.module] ?? []).contains(target)
+            || moduleFallback.contains(selfTarget)
+    }
+
+    private func matchesFileFallback(_ target: String, _ selfTarget: String, in path: String) -> Bool {
+        guard let entries = untrackedMutatedByFile[path] else { return false }
+        return entries.contains(target) || entries.contains(selfTarget)
     }
 }
 
 private struct StaticTypeLookup {
-    let nonLocalByModuleAndName: [ModuleTypeNameKey: [TypeFacts]]
-    let localTypesByFile: [String: [TypeFacts]]
-    let localKeyByDeclOffset: [FileDeclOffsetKey: TypeKey]
+    let privateNonLocalByKey: [PrivateTypeNameKey: TypeKey]
+    let sharedNonLocalByKey: [ModuleTypeNameKey: TypeKey]
+    let localTypesByFileAndName: [FileTypeNameKey: [TypeFacts]]
+    let localKeyByScopeAndName: [ScopeTypeNameKey: TypeKey]
+    let localTypeByDeclOffset: [FileDeclOffsetKey: TypeFacts]
 
     init(project: ProjectFacts) {
-        var nonLocal: [ModuleTypeNameKey: [TypeFacts]] = [:]
-        var localByFile: [String: [TypeFacts]] = [:]
-        var localByOffset: [FileDeclOffsetKey: TypeKey] = [:]
+        var privateNonLocal: [PrivateTypeNameKey: TypeKey] = [:]
+        var sharedNonLocal: [ModuleTypeNameKey: TypeKey] = [:]
+        var localByName: [FileTypeNameKey: [TypeFacts]] = [:]
+        var localByScope: [ScopeTypeNameKey: TypeKey] = [:]
+        var localByOffset: [FileDeclOffsetKey: TypeFacts] = [:]
         for type in project.types {
             if let localScope = type.localTypeScope {
-                localByFile[type.primarySpan.file, default: []].append(type)
-                let key = FileDeclOffsetKey(file: type.primarySpan.file, declOffset: localScope.declarationRange.lowerBound)
-                localByOffset[key] = type.key
+                localByName[FileTypeNameKey(file: type.primarySpan.file, name: type.name), default: []].append(type)
+                if let scopeID = type.key.privateFile {
+                    localByScope[ScopeTypeNameKey(scopeID: scopeID, name: type.name)] = type.key
+                }
+                let offsetKey = FileDeclOffsetKey(file: type.primarySpan.file, declOffset: localScope.declarationRange.lowerBound)
+                localByOffset[offsetKey] = type
+            } else if let privateFile = type.key.privateFile {
+                privateNonLocal[PrivateTypeNameKey(module: type.key.module, name: type.name, file: privateFile)] = type.key
             } else {
-                nonLocal[ModuleTypeNameKey(module: type.key.module, name: type.name), default: []].append(type)
+                sharedNonLocal[ModuleTypeNameKey(module: type.key.module, name: type.name)] = type.key
             }
         }
-        self.nonLocalByModuleAndName = nonLocal
-        self.localTypesByFile = localByFile
-        self.localKeyByDeclOffset = localByOffset
+        self.privateNonLocalByKey = privateNonLocal
+        self.sharedNonLocalByKey = sharedNonLocal
+        self.localTypesByFileAndName = localByName
+        self.localKeyByScopeAndName = localByScope
+        self.localTypeByDeclOffset = localByOffset
     }
 
-    func resolveMutationOwner(
+    func resolveMutationOwners(
         _ site: StaticMutationSite,
-        in file: FileFacts,
-        localTypes: [TypeFacts]
-    ) -> TypeKey? {
+        in file: FileFacts
+    ) -> [TypeKey] {
         guard let prefix = site.typePrefix else {
-            return resolveLexicalEnclosingOwner(site, in: file)
+            return resolveLexicalEnclosingOwner(site, in: file).map { [$0] } ?? []
         }
-        if let localMatch = resolveLocalOwner(site: site, prefix: prefix, in: file, localTypes: localTypes) {
-            return localMatch
+        let localMatches = resolveLocalOwners(site: site, prefix: prefix, in: file)
+        if !localMatches.isEmpty {
+            return localMatches
         }
-        return resolveNonLocalOwner(site: site, prefix: prefix, in: file)
+        return resolveNonLocalOwner(site: site, prefix: prefix, in: file).map { [$0] } ?? []
     }
 
     private func resolveLexicalEnclosingOwner(
@@ -240,46 +297,52 @@ private struct StaticTypeLookup {
         in file: FileFacts
     ) -> TypeKey? {
         if site.isInsideLocalType, let declOffset = site.enclosingDeclOffset {
-            return localKeyByDeclOffset[FileDeclOffsetKey(file: file.path, declOffset: declOffset)]
+            return localTypeByDeclOffset[FileDeclOffsetKey(file: file.path, declOffset: declOffset)]?.key
         }
         guard let enclosing = site.enclosingType else { return nil }
         return pickNonLocal(named: enclosing, in: file)
     }
 
-    private func resolveLocalOwner(
+    private func resolveLocalOwners(
         site: StaticMutationSite,
         prefix: String,
-        in file: FileFacts,
-        localTypes: [TypeFacts]
-    ) -> TypeKey? {
-        guard !localTypes.isEmpty else { return nil }
+        in file: FileFacts
+    ) -> [TypeKey] {
         if site.isInsideLocalType,
            let declOffset = site.enclosingDeclOffset,
-           let enclosingKey = localKeyByDeclOffset[FileDeclOffsetKey(file: file.path, declOffset: declOffset)],
-           let nestedMatch = resolveNestedLocal(
-               prefix: prefix,
-               enclosingType: site.enclosingType,
-               scopeID: enclosingKey.privateFile,
-               localTypes: localTypes
-           ) {
-            return nestedMatch
+           let enclosingType = localTypeByDeclOffset[FileDeclOffsetKey(file: file.path, declOffset: declOffset)] {
+            if let enclosingDeclRange = enclosingType.localTypeScope?.declarationRange {
+                let innerLocals = pickInnermostLocals(
+                    named: prefix,
+                    at: site.offset,
+                    inFile: file.path,
+                    containedIn: enclosingDeclRange
+                )
+                if !innerLocals.isEmpty {
+                    return innerLocals
+                }
+            }
+            if let nestedMatch = resolveNestedLocal(
+                prefix: prefix,
+                enclosingType: site.enclosingType,
+                scopeID: enclosingType.key.privateFile
+            ) {
+                return [nestedMatch]
+            }
         }
-        return pickInnermostLocal(named: prefix, at: site.offset, localTypes: localTypes)
+        return pickInnermostLocals(named: prefix, at: site.offset, inFile: file.path, containedIn: nil)
     }
 
     private func resolveNestedLocal(
         prefix: String,
         enclosingType: String?,
-        scopeID: String?,
-        localTypes: [TypeFacts]
+        scopeID: String?
     ) -> TypeKey? {
         guard let scopeID, let enclosing = enclosingType else { return nil }
-        let sameScope = localTypes.filter { $0.key.privateFile == scopeID }
         var current = enclosing
         while !current.isEmpty {
-            let candidate = "\(current).\(prefix)"
-            if let hit = sameScope.first(where: { $0.name == candidate }) {
-                return hit.key
+            if let hit = localKeyByScopeAndName[ScopeTypeNameKey(scopeID: scopeID, name: "\(current).\(prefix)")] {
+                return hit
             }
             guard let dot = current.lastIndex(of: ".") else { break }
             current = String(current[..<dot])
@@ -287,24 +350,51 @@ private struct StaticTypeLookup {
         return nil
     }
 
-    private func pickInnermostLocal(
+    private func pickInnermostLocals(
         named name: String,
         at offset: Int,
-        localTypes: [TypeFacts]
-    ) -> TypeKey? {
-        var best: (key: TypeKey, width: Int)?
-        for type in localTypes where type.name == name {
-            guard let scope = type.localTypeScope,
-                  scope.enclosingBlockRange.contains(offset),
-                  !scope.excludedSiblingRanges.contains(where: { $0.contains(offset) }) else {
+        inFile file: String,
+        containedIn enclosingDeclRange: Range<Int>?
+    ) -> [TypeKey] {
+        guard let candidates = localTypesByFileAndName[FileTypeNameKey(file: file, name: name)] else {
+            return []
+        }
+        var bestWidth: Int?
+        var matches: [TypeKey] = []
+        for type in candidates {
+            guard let width = matchingLocalScopeWidth(
+                for: type,
+                at: offset,
+                containedIn: enclosingDeclRange
+            ) else {
                 continue
             }
-            let width = scope.shadowRange.upperBound - scope.shadowRange.lowerBound
-            if best == nil || width < best!.width {
-                best = (type.key, width)
+            if bestWidth == nil || width < bestWidth! {
+                bestWidth = width
+                matches = [type.key]
+            } else if width == bestWidth! {
+                matches.append(type.key)
             }
         }
-        return best?.key
+        return matches
+    }
+
+    private func matchingLocalScopeWidth(
+        for type: TypeFacts,
+        at offset: Int,
+        containedIn enclosingDeclRange: Range<Int>?
+    ) -> Int? {
+        guard let scope = type.localTypeScope,
+              scope.enclosingBlockRange.contains(offset),
+              !scope.excludedSiblingRanges.contains(where: { $0.contains(offset) }) else {
+            return nil
+        }
+        if let bound = enclosingDeclRange,
+           scope.enclosingBlockRange.lowerBound < bound.lowerBound
+            || scope.enclosingBlockRange.upperBound > bound.upperBound {
+            return nil
+        }
+        return scope.shadowRange.upperBound - scope.shadowRange.lowerBound
     }
 
     private func resolveNonLocalOwner(
@@ -326,10 +416,9 @@ private struct StaticTypeLookup {
     }
 
     func pickNonLocal(named name: String, in file: FileFacts) -> TypeKey? {
-        let candidates = nonLocalByModuleAndName[ModuleTypeNameKey(module: file.module, name: name)] ?? []
-        if let privateMatch = candidates.first(where: { $0.key.privateFile == file.path }) {
-            return privateMatch.key
+        if let privateMatch = privateNonLocalByKey[PrivateTypeNameKey(module: file.module, name: name, file: file.path)] {
+            return privateMatch
         }
-        return candidates.first(where: { $0.key.privateFile == nil })?.key
+        return sharedNonLocalByKey[ModuleTypeNameKey(module: file.module, name: name)]
     }
 }

@@ -413,22 +413,58 @@ struct CallSignature: Sendable, Hashable {
     let labels: [CallArgumentLabel]
     let dispatch: CallDispatchKind
     let exactMatch: Bool
+    let singleArgTypeName: String?
 
     var argumentCount: Int { labels.count }
 
     init(
         labels: [CallArgumentLabel],
         dispatch: CallDispatchKind = .any,
-        exactMatch: Bool = false
+        exactMatch: Bool = false,
+        singleArgTypeName: String? = nil
     ) {
         self.labels = labels
         self.dispatch = dispatch
         self.exactMatch = exactMatch
+        self.singleArgTypeName = singleArgTypeName
     }
 }
 
 enum TypeAliasPathResolver {
     static let functionTypeSentinel = "<function>"
+
+    private static let nonClosureBuiltinTypes: Set<String> = [
+        "Int", "Int8", "Int16", "Int32", "Int64",
+        "UInt", "UInt8", "UInt16", "UInt32", "UInt64",
+        "Float", "Float16", "Float32", "Float64", "Double",
+        "Bool", "String", "Substring", "Character", "StaticString",
+        "Void", "Never", "Array", "Dictionary", "Set",
+        "Range", "ClosedRange", "Data", "URL", "Date", "UUID", "Decimal",
+    ]
+
+    private static let stdlibQualifierPrefixes: Set<String> = ["Swift", "Foundation"]
+
+    static func isKnownBuiltinType(_ name: String) -> Bool {
+        let parts = name.split(separator: ".").map(String.init)
+        if parts.count == 1 {
+            return nonClosureBuiltinTypes.contains(parts[0])
+        }
+        if parts.count == 2, stdlibQualifierPrefixes.contains(parts[0]) {
+            return nonClosureBuiltinTypes.contains(parts[1])
+        }
+        return false
+    }
+
+    static func qualifySelfTarget(_ target: String, ownerType: String?) -> String {
+        guard let ownerType, !ownerType.isEmpty else { return target }
+        if target == "Self" {
+            return ownerType
+        }
+        if target.hasPrefix("Self.") {
+            return "\(ownerType).\(target.dropFirst(5))"
+        }
+        return target
+    }
 
     static func resolve(
         _ typeName: String,

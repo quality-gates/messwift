@@ -2146,3 +2146,196 @@ private func makeNegTempDir() throws -> URL {
         "InlineClosureArg.f@73",
     ])
 }
+
+@Test func staticMutationOwnershipHandlesShadowedLowercaseInitClosureIfConfigPrivateNestedAndReverseMixedFacts() throws {
+    let fileA = """
+    enum cache { static var flag = 0 }
+    struct Entry { var flag = 0 }
+    func update(_ cache: inout Entry) { cache.flag = 1 }
+
+    let initResult: Int = {
+        struct InitBox {
+            static var n = 0
+            static func bump() { Self.n += 1 }
+        }
+        InitBox.bump()
+        return InitBox.n
+    }()
+
+    func nestedShadowScope() {
+        struct LocalOuter {
+            struct Inner { static var x = 0 }
+            static func f() {
+                struct Inner { static var x = 0 }
+                Inner.x = 1
+            }
+        }
+        LocalOuter.f()
+    }
+
+    func conditionalLocalBox() {
+    #if DEBUG
+        struct CondBox { static var n = 0 }
+    #else
+        struct CondBox { static var n = 0 }
+    #endif
+        CondBox.n += 1
+    }
+
+    private enum PrivateOuter {
+        enum Inner { static var n = 0 }
+    }
+    func bumpPrivateNested() { PrivateOuter.Inner.n += 1 }
+    """
+
+    let fileB = """
+    private enum PrivateOuter {
+        enum Inner { static var n = 0 }
+    }
+    """
+
+    let loaded = try RulesetLoader.load(spec: "design")
+    let report = Analyzer.analyze(
+        sources: [
+            (path: "Sources/Neg/StaticEdgeA.swift", source: fileA),
+            (path: "Sources/Neg/StaticEdgeB.swift", source: fileB),
+        ],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.map { "\($0.file)@\($0.beginLine):\($0.description)" } == [
+        "Sources/Neg/StaticEdgeA.swift@7:Avoid using the mutable global variable InitBox.n.",
+        "Sources/Neg/StaticEdgeA.swift@18:Avoid using the mutable global variable Inner.x.",
+        "Sources/Neg/StaticEdgeA.swift@27:Avoid using the mutable global variable CondBox.n.",
+        "Sources/Neg/StaticEdgeA.swift@29:Avoid using the mutable global variable CondBox.n.",
+        "Sources/Neg/StaticEdgeA.swift@35:Avoid using the mutable global variable PrivateOuter.Inner.n.",
+    ])
+
+    let manualDecl = FileFacts(
+        path: "Sources/Mixed/Decl.swift",
+        module: "Mixed",
+        globals: [GlobalVarFacts(name: "x", ownerType: "ManualCache", line: 1, isStatic: true)]
+    )
+    let parsedMut = try SourceParser.parse(
+        source: "func set() { ManualCache.x = 1 }",
+        path: "Sources/Mixed/Mut.swift"
+    ).get()
+    let parsedPrivate = try SourceParser.parse(
+        source: "private enum SecretCache { static var x = 0 }",
+        path: "Sources/Mixed/Secret.swift"
+    ).get()
+    let manualOtherFileMut = FileFacts(
+        path: "Sources/Mixed/OtherManual.swift",
+        module: "Mixed",
+        references: FileReferenceFacts(mutatedQualifiedMembers: ["SecretCache.x"])
+    )
+    let mixedProject = TypeMerger.merge(files: [manualDecl, parsedMut, parsedPrivate, manualOtherFileMut])
+    let globalRule = try RulesetLoader.load(spec: "design/GlobalVariable").rules[0]
+    guard case .project(let evaluate) = globalRule.evaluator else {
+        Issue.record("Expected project evaluator for GlobalVariable")
+        return
+    }
+    let ruleCtx = RuleContext(
+        descriptor: globalRule.descriptor,
+        ruleSetName: globalRule.ruleSetName,
+        priority: globalRule.priority,
+        properties: globalRule.properties
+    )
+    #expect(evaluate(mixedProject, ruleCtx).map(\.description) == [
+        "Avoid using the mutable global variable ManualCache.x.",
+    ])
+}
+
+@Test func aliasCollisionSelfEscapeLocalAliasIsolationStaticDispatchSameLabelCurriedShorthandGetterAndVariadicClosuresWork() throws {
+    let source = """
+    class WrongBase {
+        fileprivate func ping(_ n: Int) {
+            if n > 0 { ping(n - 1) }
+        }
+    }
+    typealias Base = WrongBase
+    enum NS {
+        class Base { func ping(_ n: Int) { _ = n } }
+        class Child: Base {}
+    }
+    func callNS(_ c: NS.Child) { c.ping(1) }
+
+    struct SelfOwnerA {
+        typealias Peer = Self
+        let secret = 1
+        func helper() {}
+    }
+    struct ConsumerB {
+        private let secret = 2
+        private func helper() {}
+        func run(_ a: SelfOwnerA.Peer) {
+            _ = a.secret
+            a.helper()
+        }
+    }
+
+    struct TargetA { fileprivate func mark() {} }
+    struct TargetB { fileprivate func mark() {} }
+    struct AliasBox { typealias Peer = TargetA }
+    func localAliasOverride() {
+        struct AliasBox { typealias Peer = TargetB }
+        _ = AliasBox()
+    }
+    func useFileAlias(_ p: AliasBox.Peer) { p.mark() }
+
+    struct TypedStaticArg {
+        private func ping(_ n: Int) { _ = n }
+        static func ping(_ n: Int) { _ = n }
+        func run(_ n: Int) { TypedStaticArg.ping(n) }
+    }
+
+    struct SameLabelCurriedStatic {
+        static func f(x: Int) -> (Int) -> Int { { x + $0 } }
+        private func f(x: Int) { _ = x }
+        func run() -> Int { SameLabelCurriedStatic.f(x:)(1)(2) }
+    }
+
+    struct SameLabelCurriedInstance {
+        private static func f(x: Int) -> (Int) -> Int { { x + $0 } }
+        func f(x: Int) { _ = x }
+        func run() { SameLabelCurriedInstance.f(x:)(self)(1) }
+    }
+
+    struct ShorthandStaticGetter {
+        fileprivate func ping(_ n: Int) {
+            if n > 0 { ping(n - 1) }
+        }
+        static func ping(_ n: Int) { _ = n }
+        static var value: Int {
+            func nested() { self.ping(2) }
+            nested()
+            return 1
+        }
+    }
+
+    struct VariadicInlineClosures {
+        private func f(_ bodies: (() -> Void)...) {
+            for body in bodies { body() }
+        }
+        func f(_ n: Int) { _ = n }
+        func run() { f({}, {}) }
+    }
+    """
+
+    let loaded = try RulesetLoader.load(spec: "unusedcode")
+    let report = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/DispatchAliasVariadic.swift", source: source)],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.map { "\($0.typeName).\($0.methodName.isEmpty ? $0.description : $0.methodName)@\($0.beginLine)" } == [
+        "WrongBase.ping@2",
+        "ConsumerB.Avoid unused private fields such as 'secret'.@19",
+        "ConsumerB.helper@20",
+        "TargetB.mark@28",
+        "TypedStaticArg.ping@37",
+        "SameLabelCurriedStatic.f@44",
+        "SameLabelCurriedInstance.f@49",
+        "ShorthandStaticGetter.ping@55",
+    ])
+}

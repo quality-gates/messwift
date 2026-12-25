@@ -388,7 +388,8 @@ private enum FileTypePrepass {
         into aliases: inout [String: String]
     ) {
         if let alias = decl.as(TypeAliasDeclSyntax.self),
-           let target = TypeAliasExtractor.typeAliasTarget(from: alias.initializer.value) {
+           let rawTarget = TypeAliasExtractor.typeAliasTarget(from: alias.initializer.value) {
+            let target = TypeAliasPathResolver.qualifySelfTarget(rawTarget, ownerType: parentPrefix)
             let name = SyntaxHelpers.normalizedIdentifier(alias.name.text)
             let key = parentPrefix.map { "\($0).\(name)" } ?? name
             aliases[key] = target
@@ -564,12 +565,14 @@ enum TypeFragmentBuilder {
         header: TypeHeader,
         enclosingGenericParams: Set<String> = [],
         enclosingLocalAliases: [String: String] = [:],
+        enclosingPrivateFile: String? = nil,
         localScopeID: String? = nil,
         localTypeScope: LocalTypeScope? = nil,
         context: ExtractionContext,
         accumulator: inout DeclarationAccumulator
     ) {
         let privateFile = localScopeID
+            ?? enclosingPrivateFile
             ?? ((!header.isExtension && header.access.isPrivateSurface) ? context.path : nil)
         let key = TypeKey(
             module: context.module,
@@ -668,7 +671,7 @@ enum TypeFragmentBuilder {
         guard localTypeScope != nil else {
             return context.typeAliases
         }
-        var combined = enclosingLocalAliases
+        var combined = enclosingLocalAliases.isEmpty ? context.typeAliases : enclosingLocalAliases
         let own = FileTypePrepass.collectLocalAliases(
             from: header.memberBlock.members,
             parentPrefix: header.qualifiedName,
@@ -724,22 +727,10 @@ enum TypeFragmentBuilder {
             parentPrefix: scope.ownerKey.qualifiedName,
             context: context
         ) {
-            let nestedLocalScope: LocalTypeScope? = scope.localTypeScope.map { parentScope in
-                let start = decl.positionAfterSkippingLeadingTrivia.utf8Offset
-                let end = decl.endPositionBeforeTrailingTrivia.utf8Offset
-                return LocalTypeScope(
-                    declarationRange: start..<max(start, end),
-                    enclosingBlockRange: parentScope.enclosingBlockRange,
-                    shadowRange: parentScope.shadowRange,
-                    excludedSiblingRanges: parentScope.excludedSiblingRanges
-                )
-            }
-            build(
-                header: nested,
-                enclosingGenericParams: scope.genericParams,
-                enclosingLocalAliases: scope.localTypeScope != nil ? scope.effectiveTypeAliases : [:],
-                localScopeID: scope.localScopeID,
-                localTypeScope: nestedLocalScope,
+            buildNestedType(
+                nested,
+                from: decl,
+                scope: scope,
                 context: context,
                 accumulator: &accumulator
             )
@@ -760,12 +751,7 @@ enum TypeFragmentBuilder {
             return
         }
         if let alias = decl.as(TypeAliasDeclSyntax.self) {
-            TypeAliasExtractor.recordTypeAlias(
-                alias,
-                ownerKey: scope.ownerKey,
-                defaultAccess: scope.defaultAccess,
-                accumulator: &accumulator
-            )
+            recordTypeAliasIfNonLocal(alias, scope: scope, accumulator: &accumulator)
             return
         }
         extractCallableMember(
@@ -773,6 +759,49 @@ enum TypeFragmentBuilder {
             scope: scope,
             context: context,
             members: &members,
+            accumulator: &accumulator
+        )
+    }
+
+    private static func buildNestedType(
+        _ nested: TypeHeader,
+        from decl: DeclSyntax,
+        scope: MemberScope,
+        context: ExtractionContext,
+        accumulator: inout DeclarationAccumulator
+    ) {
+        let nestedLocalScope: LocalTypeScope? = scope.localTypeScope.map { parentScope in
+            let start = decl.positionAfterSkippingLeadingTrivia.utf8Offset
+            let end = decl.endPositionBeforeTrailingTrivia.utf8Offset
+            return LocalTypeScope(
+                declarationRange: start..<max(start, end),
+                enclosingBlockRange: parentScope.enclosingBlockRange,
+                shadowRange: parentScope.shadowRange,
+                excludedSiblingRanges: parentScope.excludedSiblingRanges
+            )
+        }
+        build(
+            header: nested,
+            enclosingGenericParams: scope.genericParams,
+            enclosingLocalAliases: scope.localTypeScope != nil ? scope.effectiveTypeAliases : [:],
+            enclosingPrivateFile: scope.localTypeScope == nil ? scope.ownerKey.privateFile : nil,
+            localScopeID: scope.localScopeID,
+            localTypeScope: nestedLocalScope,
+            context: context,
+            accumulator: &accumulator
+        )
+    }
+
+    private static func recordTypeAliasIfNonLocal(
+        _ alias: TypeAliasDeclSyntax,
+        scope: MemberScope,
+        accumulator: inout DeclarationAccumulator
+    ) {
+        guard scope.localTypeScope == nil else { return }
+        TypeAliasExtractor.recordTypeAlias(
+            alias,
+            ownerKey: scope.ownerKey,
+            defaultAccess: scope.defaultAccess,
             accumulator: &accumulator
         )
     }

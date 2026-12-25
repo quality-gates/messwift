@@ -1,17 +1,6 @@
 import SwiftSyntax
 
 enum TypeAliasExtractor {
-    private static let nonClosureBuiltinTypes: Set<String> = [
-        "Int", "Int8", "Int16", "Int32", "Int64",
-        "UInt", "UInt8", "UInt16", "UInt32", "UInt64",
-        "Float", "Float16", "Float32", "Float64", "Double",
-        "Bool", "String", "Substring", "Character", "StaticString",
-        "Void", "Never", "Array", "Dictionary", "Set",
-        "Range", "ClosedRange", "Data", "URL", "Date", "UUID", "Decimal",
-    ]
-
-    private static let stdlibQualifierPrefixes: Set<String> = ["Swift", "Foundation"]
-
     static func isNonClosureParameterType(
         _ type: TypeSyntax,
         ownerType: String? = nil,
@@ -31,18 +20,7 @@ enum TypeAliasExtractor {
             return false
         }
         let resolved = TypeAliasPathResolver.resolve(name, ownerType: ownerType, aliases: typeAliases)
-        return isKnownNonClosureBuiltinName(resolved)
-    }
-
-    private static func isKnownNonClosureBuiltinName(_ name: String) -> Bool {
-        let parts = name.split(separator: ".").map(String.init)
-        if parts.count == 1 {
-            return nonClosureBuiltinTypes.contains(parts[0])
-        }
-        if parts.count == 2, stdlibQualifierPrefixes.contains(parts[0]) {
-            return nonClosureBuiltinTypes.contains(parts[1])
-        }
-        return false
+        return TypeAliasPathResolver.isKnownBuiltinType(resolved)
     }
 
     static func isCallableBinding(_ binding: PatternBindingSyntax) -> Bool {
@@ -76,7 +54,8 @@ enum TypeAliasExtractor {
         defaultAccess: AccessLevel = .internal,
         accumulator: inout DeclarationAccumulator
     ) {
-        guard let target = typeAliasTarget(from: alias.initializer.value) else { return }
+        guard let rawTarget = typeAliasTarget(from: alias.initializer.value) else { return }
+        let target = TypeAliasPathResolver.qualifySelfTarget(rawTarget, ownerType: ownerKey?.qualifiedName)
         let aliasName = SyntaxHelpers.normalizedIdentifier(alias.name.text)
         let key = ownerKey.map { "\($0.qualifiedName).\(aliasName)" } ?? aliasName
         let access = SyntaxHelpers.accessLevel(from: alias.modifiers, defaultAccess: defaultAccess)

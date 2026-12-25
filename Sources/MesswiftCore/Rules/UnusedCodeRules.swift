@@ -189,23 +189,56 @@ private struct SiteMatchContext {
         }
     }
 
-    static func allowsCurried(
-        literalKind: CurriedLiteralKind?,
-        hasStaticOneArgOverload: Bool,
+    static func hasMatchingStaticCurriedOverload(
+        for method: FunctionFacts,
+        curried: CallSignature,
         on type: TypeFacts
     ) -> Bool {
-        guard let literalKind, hasStaticOneArgOverload else {
+        let innerStatic: CallSignature
+        if curried.exactMatch {
+            guard curried.labels.count == 1 else { return false }
+            innerStatic = CallSignature(labels: curried.labels, dispatch: .staticOnly, exactMatch: true)
+        } else {
+            innerStatic = CallSignature(labels: [.unlabeled()], dispatch: .staticOnly)
+        }
+        return type.methods.contains {
+            $0.name == method.name
+                && $0.signature.isStatic
+                && CallSignatureMatcher.matches(innerStatic, for: $0)
+        }
+    }
+
+    static func allowsCurried(
+        literalKind: CurriedLiteralKind?,
+        curried: CallSignature,
+        for method: FunctionFacts,
+        on type: TypeFacts
+    ) -> Bool {
+        guard let literalKind,
+              hasMatchingStaticCurriedOverload(for: method, curried: curried, on: type) else {
             return true
         }
         return literalKind.matchesConformance(in: type.inheritedTypes)
     }
 }
 
+private struct NonLocalPrivateKey: Hashable {
+    let module: String
+    let name: String
+    let file: String
+}
+
+private struct NonLocalSharedKey: Hashable {
+    let module: String
+    let name: String
+}
+
 private struct TypeOwnershipResolver {
     let knownTypeNames: Set<String>
     let typeAliasesByFile: [String: [String: String]]
     let moduleTypeAliases: [String: [String: String]]
-    let nonLocalTypesByModule: [String: [TypeFacts]]
+    let privateNonLocalTypes: [NonLocalPrivateKey: TypeFacts]
+    let sharedNonLocalTypes: [NonLocalSharedKey: TypeFacts]
 
     init(project: ProjectFacts) {
         var aliasesByFile: [String: [String: String]] = [:]
@@ -220,14 +253,20 @@ private struct TypeOwnershipResolver {
             }
             aliasesByFile[file.path] = fileAliases
         }
-        var nonLocalByMod: [String: [TypeFacts]] = [:]
+        var privateTypes: [NonLocalPrivateKey: TypeFacts] = [:]
+        var sharedTypes: [NonLocalSharedKey: TypeFacts] = [:]
         for type in project.types where type.localTypeScope == nil {
-            nonLocalByMod[type.key.module, default: []].append(type)
+            if let privateFile = type.key.privateFile {
+                privateTypes[NonLocalPrivateKey(module: type.key.module, name: type.name, file: privateFile)] = type
+            } else {
+                sharedTypes[NonLocalSharedKey(module: type.key.module, name: type.name)] = type
+            }
         }
         self.knownTypeNames = Set(project.types.map(\.name))
         self.typeAliasesByFile = aliasesByFile
         self.moduleTypeAliases = aliasesByModule
-        self.nonLocalTypesByModule = nonLocalByMod
+        self.privateNonLocalTypes = privateTypes
+        self.sharedNonLocalTypes = sharedTypes
     }
 
     func isMismatchedExplicitReceiver(
@@ -248,22 +287,50 @@ private struct TypeOwnershipResolver {
         return knownTypeNames.contains(resolved) || resolved.contains(".")
     }
 
-    private func resolveType(
-        _ typeName: String,
-        ownerType: String?,
+    func isCompatibleReceiverType(_ typeName: String, for owner: TypeFacts, file: String) -> Bool {
+        ReceiverCompatibilityChecker.isCompatibleReceiverType(
+            typeName,
+            for: owner,
+            file: file,
+            resolver: self
+        )
+    }
+
+    func isCompatibleStaticFirstArg(
+        _ argType: String,
+        paramType: String?,
         file: String,
-        module: String
-    ) -> String {
+        owner: TypeFacts
+    ) -> Bool {
+        ReceiverCompatibilityChecker.isCompatibleStaticFirstArg(
+            argType,
+            paramType: paramType,
+            file: file,
+            owner: owner,
+            resolver: self
+        )
+    }
+
+    func combinedAliases(file: String, module: String) -> [String: String] {
         var combined = moduleTypeAliases[module] ?? [:]
         if let fileAliases = typeAliasesByFile[file] {
             for (alias, target) in fileAliases {
                 combined[alias] = target
             }
         }
-        return TypeAliasPathResolver.resolve(typeName, ownerType: ownerType, aliases: combined)
+        return combined
     }
 
-    private func isSubtype(_ candidateName: String, of owner: TypeFacts, file: String) -> Bool {
+    func resolveType(
+        _ typeName: String,
+        ownerType: String?,
+        file: String,
+        module: String
+    ) -> String {
+        TypeAliasPathResolver.resolve(typeName, ownerType: ownerType, aliases: combinedAliases(file: file, module: module))
+    }
+
+    func isSubtype(_ candidateName: String, of owner: TypeFacts, file: String) -> Bool {
         guard let startType = resolveVisibleType(
             named: candidateName,
             enclosingName: nil,
@@ -275,28 +342,20 @@ private struct TypeOwnershipResolver {
         var visited: Set<TypeKey> = [startType.key]
         var queue = [startType]
         while let current = queue.popLast() {
-            let currentFile = current.primarySpan.file
-            let enclosing = enclosingPrefix(of: current.name)
             for inherited in current.inheritedTypes {
-                let resolvedName = resolveType(
+                let (superType, fallbackName) = resolveInheritedSupertype(
                     inherited,
-                    ownerType: current.name,
-                    file: currentFile,
+                    inType: current,
                     module: owner.key.module
                 )
-                if let superType = resolveVisibleType(
-                    named: resolvedName,
-                    enclosingName: enclosing,
-                    inFile: currentFile,
-                    module: owner.key.module
-                ) {
+                if let superType {
                     if superType.key == owner.key {
                         return true
                     }
                     if visited.insert(superType.key).inserted {
                         queue.append(superType)
                     }
-                } else if matchesOwnerType(resolvedName, owner: owner) {
+                } else if matchesOwnerType(fallbackName, owner: owner) {
                     return true
                 }
             }
@@ -304,43 +363,137 @@ private struct TypeOwnershipResolver {
         return false
     }
 
-    private func resolveVisibleType(
+    private func resolveInheritedSupertype(
+        _ inherited: String,
+        inType current: TypeFacts,
+        module: String
+    ) -> (type: TypeFacts?, fallbackName: String) {
+        let file = current.primarySpan.file
+        let aliases = combinedAliases(file: file, module: module)
+        var scope = current.name
+        while true {
+            let candidate = scope.isEmpty ? inherited : "\(scope).\(inherited)"
+            if let directType = pickBestMatch(named: candidate, inFile: file, module: module) {
+                return (directType, directType.name)
+            }
+            if let aliasTarget = aliases[candidate], aliasTarget != TypeAliasPathResolver.functionTypeSentinel {
+                let ownerScope = scope.isEmpty ? nil : scope
+                let resolved = TypeAliasPathResolver.resolve(aliasTarget, ownerType: ownerScope, aliases: aliases)
+                let superType = resolveVisibleType(named: resolved, enclosingName: ownerScope, inFile: file, module: module)
+                return (superType, superType?.name ?? resolved)
+            }
+            if scope.isEmpty { break }
+            scope = enclosingPrefix(of: scope)
+        }
+        let fallback = TypeAliasPathResolver.resolve(inherited, ownerType: current.name, aliases: aliases)
+        let superType = resolveVisibleType(
+            named: fallback,
+            enclosingName: enclosingPrefix(of: current.name),
+            inFile: file,
+            module: module
+        )
+        return (superType, superType?.name ?? fallback)
+    }
+
+    func resolveVisibleType(
         named name: String,
         enclosingName: String?,
         inFile file: String,
         module: String
     ) -> TypeFacts? {
-        let candidates = (nonLocalTypesByModule[module] ?? []).filter {
-            $0.key.privateFile == nil || $0.key.privateFile == file
-        }
         var prefix = enclosingName ?? ""
         while !prefix.isEmpty {
-            let qualified = "\(prefix).\(name)"
-            if let hit = pickBestMatch(named: qualified, inFile: file, from: candidates) {
+            if let hit = pickBestMatch(named: "\(prefix).\(name)", inFile: file, module: module) {
                 return hit
             }
             prefix = enclosingPrefix(of: prefix)
         }
-        return pickBestMatch(named: name, inFile: file, from: candidates)
+        return pickBestMatch(named: name, inFile: file, module: module)
     }
 
-    private func pickBestMatch(named name: String, inFile file: String, from types: [TypeFacts]) -> TypeFacts? {
-        if let privateMatch = types.first(where: { $0.name == name && $0.key.privateFile == file }) {
+    private func pickBestMatch(named name: String, inFile file: String, module: String) -> TypeFacts? {
+        if let privateMatch = privateNonLocalTypes[NonLocalPrivateKey(module: module, name: name, file: file)] {
             return privateMatch
         }
-        return types.first(where: { $0.name == name && $0.key.privateFile == nil })
+        return sharedNonLocalTypes[NonLocalSharedKey(module: module, name: name)]
     }
 
-    private func enclosingPrefix(of qualifiedName: String) -> String {
+    func enclosingPrefix(of qualifiedName: String) -> String {
         guard let dot = qualifiedName.lastIndex(of: ".") else { return "" }
         return String(qualifiedName[..<dot])
     }
 
-    private func matchesOwnerType(_ explicitType: String, owner: TypeFacts) -> Bool {
+    func matchesOwnerType(_ explicitType: String, owner: TypeFacts) -> Bool {
         explicitType == "Self"
             || explicitType == owner.name
             || owner.name.hasSuffix(".\(explicitType)")
             || explicitType == "\(owner.key.module).\(owner.name)"
+    }
+}
+
+private enum ReceiverCompatibilityChecker {
+    static func isCompatibleReceiverType(
+        _ typeName: String,
+        for owner: TypeFacts,
+        file: String,
+        resolver: TypeOwnershipResolver
+    ) -> Bool {
+        let resolved = resolver.resolveType(typeName, ownerType: owner.name, file: file, module: owner.key.module)
+        if resolver.matchesOwnerType(resolved, owner: owner) {
+            return true
+        }
+        guard owner.localTypeScope == nil else { return false }
+        return resolver.isSubtype(resolved, of: owner, file: file)
+    }
+
+    static func isCompatibleStaticFirstArg(
+        _ argType: String,
+        paramType: String?,
+        file: String,
+        owner: TypeFacts,
+        resolver: TypeOwnershipResolver
+    ) -> Bool {
+        guard let paramType else { return true }
+        let resolvedArg = resolver.resolveType(argType, ownerType: owner.name, file: file, module: owner.key.module)
+        let resolvedParam = resolver.resolveType(paramType, ownerType: owner.name, file: file, module: owner.key.module)
+        if isDirectOrOpenTypeMatch(arg: resolvedArg, param: resolvedParam) {
+            return true
+        }
+        if TypeAliasPathResolver.isKnownBuiltinType(resolvedParam) {
+            return false
+        }
+        return matchesTargetType(
+            resolvedArg: resolvedArg,
+            resolvedParam: resolvedParam,
+            file: file,
+            owner: owner,
+            resolver: resolver
+        )
+    }
+
+    private static func isDirectOrOpenTypeMatch(arg: String, param: String) -> Bool {
+        if param == "Self" || param == "Any" || param == "AnyObject" {
+            return true
+        }
+        return arg == param || arg.hasSuffix(".\(param)") || param.hasSuffix(".\(arg)")
+    }
+
+    private static func matchesTargetType(
+        resolvedArg: String,
+        resolvedParam: String,
+        file: String,
+        owner: TypeFacts,
+        resolver: TypeOwnershipResolver
+    ) -> Bool {
+        guard let targetType = resolver.resolveVisibleType(
+            named: resolvedParam,
+            enclosingName: resolver.enclosingPrefix(of: owner.name),
+            inFile: file,
+            module: owner.key.module
+        ) else {
+            return true
+        }
+        return targetType.kind == .protocolDecl || resolver.isSubtype(resolvedArg, of: targetType, file: file)
     }
 }
 
@@ -414,20 +567,54 @@ private struct PrivateMethodCallLookup {
         guard siteInScope(site, context: context) else { return false }
         guard context.checkArity else { return true }
         if site.isPartialInstanceApp && !context.method.signature.isStatic {
-            return true
+            return partialInstanceMatches(site, context: context)
         }
         if let curried = site.curriedSignature, !context.method.signature.isStatic {
-            guard SiteMatchContext.allowsCurried(
-                literalKind: site.literalCurriedKind,
-                hasStaticOneArgOverload: context.hasStaticOneArgOverload,
-                on: context.ownerType
-            ) else {
-                return false
-            }
-            return CallSignatureMatcher.matches(curried, for: context.method)
+            return curriedSiteMatches(site, curried: curried, context: context)
         }
         guard let callSignature = site.callSignature else { return true }
-        return CallSignatureMatcher.matches(callSignature, for: context.method)
+        return CallSignatureMatcher.matches(
+            callSignature,
+            for: context.method,
+            owner: context.ownerType,
+            ownership: ownership
+        )
+    }
+
+    private func curriedSiteMatches(
+        _ site: CallSiteFact,
+        curried: CallSignature,
+        context: SiteMatchContext
+    ) -> Bool {
+        if let argType = site.receiverTypeName,
+           !ownership.isCompatibleReceiverType(argType, for: context.ownerType, file: context.method.span.file) {
+            return false
+        }
+        guard SiteMatchContext.allowsCurried(
+            literalKind: site.literalCurriedKind,
+            curried: curried,
+            for: context.method,
+            on: context.ownerType
+        ) else {
+            return false
+        }
+        return CallSignatureMatcher.matches(
+            curried,
+            for: context.method,
+            owner: context.ownerType,
+            ownership: ownership
+        )
+    }
+
+    private func partialInstanceMatches(_ site: CallSiteFact, context: SiteMatchContext) -> Bool {
+        if let argType = site.receiverTypeName {
+            return ownership.isCompatibleReceiverType(
+                argType,
+                for: context.ownerType,
+                file: context.method.span.file
+            )
+        }
+        return !context.hasStaticOneArgOverload
     }
 
     private func siteInScope(_ site: CallSiteFact, context: SiteMatchContext) -> Bool {
@@ -440,7 +627,7 @@ private struct PrivateMethodCallLookup {
         if ownership.isMismatchedExplicitReceiver(site, file: context.method.span.file, owner: context.ownerType) {
             return false
         }
-        if isExcludedByShadowedRange(site, shadowedRanges: context.shadowedRanges) {
+        if ShadowedRangeFilter.isExcluded(site, shadowedRanges: context.shadowedRanges) {
             return false
         }
         if let range = context.method.byteOffsetRange, range.contains(site.offset) {
@@ -448,8 +635,10 @@ private struct PrivateMethodCallLookup {
         }
         return true
     }
+}
 
-    private func isExcludedByShadowedRange(
+private enum ShadowedRangeFilter {
+    static func isExcluded(
         _ site: CallSiteFact,
         shadowedRanges: [ShadowedLocalRange]
     ) -> Bool {
@@ -468,7 +657,7 @@ private struct PrivateMethodCallLookup {
         return false
     }
 
-    private func rootTypeName(of qualified: String) -> String {
+    private static func rootTypeName(of qualified: String) -> String {
         guard let dot = qualified.firstIndex(of: ".") else { return qualified }
         return String(qualified[..<dot])
     }
@@ -581,8 +770,8 @@ enum UnusedMethodEvaluator {
                 method,
                 excludingMethodAt: methodIndex,
                 hasOverloads: hasOverloads,
-                hasStaticOneArg: hasStaticOneArg,
-                on: type
+                on: type,
+                ownership: lookup.ownership
             ) {
             return true
         }
@@ -615,15 +804,15 @@ enum UnusedMethodEvaluator {
         _ method: FunctionFacts,
         excludingMethodAt excludedIndex: Int,
         hasOverloads: Bool,
-        hasStaticOneArg: Bool,
-        on type: TypeFacts
+        on type: TypeFacts,
+        ownership: TypeOwnershipResolver
     ) -> Bool {
         if callableReferencesMethod(
             type.initializerReferences,
             method: method,
             checkArity: hasOverloads,
-            hasStaticOneArg: hasStaticOneArg,
-            on: type
+            on: type,
+            ownership: ownership
         ) {
             return true
         }
@@ -632,8 +821,8 @@ enum UnusedMethodEvaluator {
                 other.usage.memberReferences,
                 method: method,
                 checkArity: hasOverloads,
-                hasStaticOneArg: hasStaticOneArg,
-                on: type
+                on: type,
+                ownership: ownership
             ) {
                 return true
             }
@@ -643,8 +832,8 @@ enum UnusedMethodEvaluator {
                 accessor.usage.memberReferences,
                 method: method,
                 checkArity: hasOverloads,
-                hasStaticOneArg: hasStaticOneArg,
-                on: type
+                on: type,
+                ownership: ownership
             )
         }
     }
@@ -653,8 +842,8 @@ enum UnusedMethodEvaluator {
         _ refs: TypeMemberReferences,
         method: FunctionFacts,
         checkArity: Bool,
-        hasStaticOneArg: Bool,
-        on type: TypeFacts
+        on type: TypeFacts,
+        ownership: TypeOwnershipResolver
     ) -> Bool {
         if refs.readMemberNames.contains(method.name)
             || (!method.signature.isStatic && refs.partialInstanceMethodNames.contains(method.name)) {
@@ -666,19 +855,15 @@ enum UnusedMethodEvaluator {
         guard checkArity, refs.hasAnyRecordedSignatures(for: method.name) else {
             return true
         }
-        let combined = candidateSignatures(
-            from: refs,
-            method: method,
-            hasStaticOneArg: hasStaticOneArg,
-            on: type
-        )
-        return combined.contains { CallSignatureMatcher.matches($0, for: method) }
+        let combined = candidateSignatures(from: refs, method: method, on: type)
+        return combined.contains {
+            CallSignatureMatcher.matches($0, for: method, owner: type, ownership: ownership)
+        }
     }
 
     private static func candidateSignatures(
         from refs: TypeMemberReferences,
         method: FunctionFacts,
-        hasStaticOneArg: Bool,
         on type: TypeFacts
     ) -> Set<CallSignature> {
         var combined = refs.calledMemberSignatures[method.name] ?? []
@@ -690,7 +875,8 @@ enum UnusedMethodEvaluator {
         for item in refs.literalCurriedMemberSignatures[method.name] ?? [] {
             if SiteMatchContext.allowsCurried(
                 literalKind: item.literalKind,
-                hasStaticOneArgOverload: hasStaticOneArg,
+                curried: item.signature,
+                for: method,
                 on: type
             ) {
                 combined.insert(item.signature)
@@ -708,9 +894,30 @@ enum UnusedMethodEvaluator {
 }
 
 private enum CallSignatureMatcher {
-    static func matches(_ signature: CallSignature, for method: FunctionFacts) -> Bool {
+    static func matches(
+        _ signature: CallSignature,
+        for method: FunctionFacts,
+        owner: TypeFacts? = nil,
+        ownership: TypeOwnershipResolver? = nil
+    ) -> Bool {
         guard dispatchMatches(signature.dispatch, isStatic: method.signature.isStatic) else {
             return false
+        }
+        if let argType = signature.singleArgTypeName, let owner, let ownership {
+            if method.signature.isStatic {
+                guard ownership.isCompatibleStaticFirstArg(
+                    argType,
+                    paramType: method.signature.parameters.first?.typeName,
+                    file: method.span.file,
+                    owner: owner
+                ) else {
+                    return false
+                }
+            } else {
+                guard ownership.isCompatibleReceiverType(argType, for: owner, file: method.span.file) else {
+                    return false
+                }
+            }
         }
         if signature.exactMatch {
             return matchesExact(signature.labels, params: method.signature.parameters)
@@ -754,7 +961,7 @@ private enum CallSignatureMatcher {
             var variadicTail = false
             for argIndex in (0..<argCount).reversed() {
                 if param.isVariadic {
-                    if argIndex + 1 < argCount, labels[argIndex + 1] == .unlabeled() {
+                    if argIndex + 1 < argCount, isVariadicContinuation(labels[argIndex + 1], param: param) {
                         variadicTail = dp[nextRow + argIndex + 2] || variadicTail
                     } else {
                         variadicTail = false
@@ -770,6 +977,13 @@ private enum CallSignatureMatcher {
             }
         }
         return dp[0]
+    }
+
+    private static func isVariadicContinuation(_ label: CallArgumentLabel, param: ParameterFacts) -> Bool {
+        guard case .unlabeled(let requiresClosure) = label else {
+            return false
+        }
+        return !requiresClosure || param.acceptsClosure
     }
 
     private static func cellMatches(

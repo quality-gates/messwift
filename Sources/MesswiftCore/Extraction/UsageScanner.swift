@@ -1485,50 +1485,10 @@ enum UsageMemberScanner {
             )
             return
         }
-        if scanCurriedSelfTypeCall(unwrapped, line: line, signature: signature, state: &state) {
+        if CurriedSelfTypeCallScanner.scan(unwrapped, line: line, signature: signature, state: &state) {
             return
         }
         UsageExprScanner.scanRead(target, state: &state)
-    }
-
-    private static func scanCurriedSelfTypeCall(
-        _ target: ExprSyntax,
-        line: Int,
-        signature: CallSignature,
-        state: inout UsageScopeState
-    ) -> Bool {
-        guard let innerCall = target.as(FunctionCallExprSyntax.self),
-              let receiverArg = CallArgumentExtractor.singleUnlabeledArgument(of: innerCall),
-              let member = unwrapExpr(innerCall.calledExpression).as(MemberAccessExprSyntax.self),
-              let base = member.base,
-              isSelfTypeReference(base, state: state) else {
-            return false
-        }
-        let name = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
-        let qualified = SameTypeInstanceTracker.normalizedQualifiedName(of: ExprSyntax(member))
-        let explicitLabels = CallArgumentExtractor.explicitDeclLabels(from: member.declName.argumentNames)
-        let staticSignature: CallSignature?
-        if let explicitLabels {
-            staticSignature = explicitLabels.count == 1
-                ? CallSignature(labels: explicitLabels, dispatch: .staticOnly, exactMatch: true)
-                : nil
-        } else {
-            staticSignature = CallSignature(labels: [.unlabeled()], dispatch: .staticOnly)
-        }
-        state.markCurriedTypeMemberCall(
-            name: name,
-            qualifiedName: qualified,
-            line: line,
-            signature: CallSignature(
-                labels: explicitLabels ?? signature.labels,
-                dispatch: .instance,
-                exactMatch: explicitLabels != nil
-            ),
-            literalKind: ExprUnwrapper.curriedLiteralKind(for: receiverArg, state: state),
-            staticSignature: staticSignature
-        )
-        UsageExprScanner.scanRead(receiverArg, state: &state)
-        return true
     }
 
     private static func scanMemberCallTarget(
@@ -1602,20 +1562,28 @@ enum UsageMemberScanner {
         singleUnlabeledArg: ExprSyntax?,
         state: inout UsageScopeState
     ) {
+        let argTypeName = singleUnlabeledArg.flatMap { CurriedSelfTypeCallScanner.resolveArgType($0, state: state) }
+        let isSameType = singleUnlabeledArg.map {
+            SameTypeInstanceTracker.isSameTypeExpr($0, state: state)
+        } ?? false
         let dispatch: CallDispatchKind = (exact && singleUnlabeledArg != nil) ? .any : .staticOnly
         state.markTypeMemberCall(
             name: name,
             qualifiedName: qualifiedName,
             line: line,
-            signature: CallSignature(labels: labels, dispatch: dispatch, exactMatch: exact)
+            signature: CallSignature(
+                labels: labels,
+                dispatch: dispatch,
+                exactMatch: exact,
+                singleArgTypeName: argTypeName
+            )
         )
-        if !exact, let receiver = singleUnlabeledArg,
-           SameTypeInstanceTracker.isSameTypeExpr(receiver, state: state) {
+        if !exact && isSameType {
             state.markPartialInstanceMethod(name)
         }
     }
 
-    private static func unwrapExpr(_ expr: ExprSyntax) -> ExprSyntax {
+    static func unwrapExpr(_ expr: ExprSyntax) -> ExprSyntax {
         var current = expr
         while true {
             let deparen = ExprUnwrapper.unwrapParentheses(current)
@@ -1636,12 +1604,80 @@ enum UsageMemberScanner {
             && state.resolve("self") == nil
     }
 
-    private static func isSelfTypeReference(_ expr: ExprSyntax, state: UsageScopeState) -> Bool {
+    static func isSelfTypeReference(_ expr: ExprSyntax, state: UsageScopeState) -> Bool {
         SameTypeInstanceTracker.matchesOwnerType(
             SameTypeInstanceTracker.normalizedQualifiedName(of: expr),
             ownerType: state.ownerType,
             sameTypes: state.sameTypes,
             typeAliases: state.typeAliases
+        )
+    }
+}
+
+private enum CurriedSelfTypeCallScanner {
+    static func scan(
+        _ target: ExprSyntax,
+        line: Int,
+        signature: CallSignature,
+        state: inout UsageScopeState
+    ) -> Bool {
+        guard let innerCall = target.as(FunctionCallExprSyntax.self),
+              let receiverArg = CallArgumentExtractor.singleUnlabeledArgument(of: innerCall),
+              let member = UsageMemberScanner.unwrapExpr(innerCall.calledExpression).as(MemberAccessExprSyntax.self),
+              let base = member.base,
+              UsageMemberScanner.isSelfTypeReference(base, state: state) else {
+            return false
+        }
+        let name = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
+        let qualified = SameTypeInstanceTracker.normalizedQualifiedName(of: ExprSyntax(member))
+        let explicitLabels = CallArgumentExtractor.explicitDeclLabels(from: member.declName.argumentNames)
+        let argTypeName = resolveArgType(receiverArg, state: state)
+        let staticSignature = buildStaticSignature(explicitLabels: explicitLabels, argTypeName: argTypeName)
+        state.markCurriedTypeMemberCall(
+            name: name,
+            qualifiedName: qualified,
+            line: line,
+            signature: CallSignature(
+                labels: explicitLabels ?? signature.labels,
+                dispatch: .instance,
+                exactMatch: explicitLabels != nil,
+                singleArgTypeName: argTypeName
+            ),
+            literalKind: ExprUnwrapper.curriedLiteralKind(for: receiverArg, state: state),
+            staticSignature: staticSignature
+        )
+        UsageExprScanner.scanRead(receiverArg, state: &state)
+        return true
+    }
+
+    static func resolveArgType(_ expr: ExprSyntax, state: UsageScopeState) -> String? {
+        if SameTypeInstanceTracker.isSameTypeExpr(expr, state: state) {
+            return state.ownerType
+        }
+        guard let ref = UsageMemberScanner.unwrapExpr(expr).as(DeclReferenceExprSyntax.self),
+              case .bindings(let ids, _) = state.resolve(SyntaxHelpers.normalizedIdentifier(ref.baseName.text)) else {
+            return nil
+        }
+        return ids.compactMap { state.bindings[$0].originalParameter?.typeName }.first
+    }
+
+    private static func buildStaticSignature(
+        explicitLabels: [CallArgumentLabel]?,
+        argTypeName: String?
+    ) -> CallSignature? {
+        guard let explicitLabels else {
+            return CallSignature(
+                labels: [.unlabeled()],
+                dispatch: .staticOnly,
+                singleArgTypeName: argTypeName
+            )
+        }
+        guard explicitLabels.count == 1 else { return nil }
+        return CallSignature(
+            labels: explicitLabels,
+            dispatch: .staticOnly,
+            exactMatch: true,
+            singleArgTypeName: argTypeName
         )
     }
 }

@@ -16,6 +16,11 @@ struct ReceiverTypeBinding: Sendable, Hashable {
     let originOffset: Int
 }
 
+struct ScopeBindings {
+    var types: [String: ReceiverTypeBinding] = [:]
+    var names: Set<String> = []
+}
+
 struct FileWalkScope {
     var enclosingType: String?
     var enclosingDeclOffset: Int?
@@ -23,7 +28,7 @@ struct FileWalkScope {
     var insideCallableBody = false
     var insideStaticCallable = false
     var selfShadowed = false
-    var localTypeBindings: [String: ReceiverTypeBinding] = [:]
+    var localBindings = ScopeBindings()
 
     mutating func updateCallableContext(for node: Syntax) {
         if let modifiers = staticBearingModifiers(of: node) {
@@ -36,7 +41,9 @@ struct FileWalkScope {
         } else if node.is(InitializerDeclSyntax.self) || node.is(DeinitializerDeclSyntax.self) {
             insideCallableBody = true
             insideStaticCallable = false
-        } else if node.is(AccessorDeclSyntax.self) || node.is(ClosureExprSyntax.self) {
+        } else if node.is(AccessorDeclSyntax.self)
+            || node.is(AccessorBlockSyntax.self)
+            || node.is(ClosureExprSyntax.self) {
             insideCallableBody = true
         }
     }
@@ -181,7 +188,7 @@ enum FileReferenceScanner {
                 insideCallableBody: false,
                 insideStaticCallable: false,
                 selfShadowed: false,
-                localTypeBindings: [:]
+                localBindings: ScopeBindings()
             )
         }
         var next = current
@@ -189,7 +196,7 @@ enum FileReferenceScanner {
         if !next.selfShadowed, SelfShadowScanner.nodeShadowsSelf(node) {
             next.selfShadowed = true
         }
-        ReceiverOriginResolver.recordNodeBindings(from: node, into: &next.localTypeBindings)
+        ReceiverOriginResolver.recordNodeBindings(from: node, into: &next.localBindings)
         return next
     }
 
@@ -288,9 +295,9 @@ private enum FileScopeWalker {
         }
         let ifOffset = ifConfig.positionAfterSkippingLeadingTrivia.utf8Offset
         PatternBindingTracker.mergeExhaustiveBindings(
-            branchScopes: branchScopes.map(\.localTypeBindings),
+            branchScopes: branchScopes.map(\.localBindings),
             ifOffset: ifOffset,
-            into: &scope.localTypeBindings
+            into: &scope.localBindings
         )
     }
 
@@ -323,7 +330,10 @@ private enum FileScopeWalker {
                 into: &scope
             )
             if let accessorBlock = binding.accessorBlock {
-                FileReferenceScanner.walk(Syntax(accessorBlock), scope: scope, into: &summary)
+                var accessorScope = scope
+                accessorScope.updateCallableContext(for: Syntax(variable))
+                accessorScope.insideCallableBody = true
+                FileReferenceScanner.walk(Syntax(accessorBlock), scope: accessorScope, into: &summary)
             }
         }
     }
@@ -348,7 +358,7 @@ private enum FileScopeWalker {
                     into: &scope
                 )
             case .matchingPattern(let matching):
-                PatternBindingTracker.clearPatternBindings(from: matching.pattern, into: &scope.localTypeBindings)
+                PatternBindingTracker.clearPatternBindings(from: matching.pattern, into: &scope.localBindings)
             default:
                 break
             }
@@ -383,13 +393,14 @@ private enum FileScopeWalker {
             }
         }
         var bodyScope = scope
+        bodyScope.insideCallableBody = true
         if SelfShadowScanner.closureBindsEscapedSelf(closure) {
             bodyScope.selfShadowed = true
         }
         ReceiverOriginResolver.recordClosureBindings(
             from: closure,
             outerScope: scope,
-            into: &bodyScope.localTypeBindings
+            into: &bodyScope.localBindings
         )
         walkBlock(closure.statements, scope: bodyScope, into: &summary)
     }
@@ -457,8 +468,8 @@ private enum FileClauseScopeWalker {
                     itemScope.selfShadowed = true
                     caseScope.selfShadowed = true
                 }
-                PatternBindingTracker.clearPatternBindings(from: item.pattern, into: &itemScope.localTypeBindings)
-                PatternBindingTracker.clearPatternBindings(from: item.pattern, into: &caseScope.localTypeBindings)
+                PatternBindingTracker.clearPatternBindings(from: item.pattern, into: &itemScope.localBindings)
+                PatternBindingTracker.clearPatternBindings(from: item.pattern, into: &caseScope.localBindings)
                 if let whereClause = item.whereClause {
                     FileReferenceScanner.walk(Syntax(whereClause), scope: itemScope, into: &summary)
                 }
@@ -474,7 +485,8 @@ private enum FileClauseScopeWalker {
     ) {
         var catchScope = scope
         if catchClause.catchItems.isEmpty {
-            catchScope.localTypeBindings.removeValue(forKey: "error")
+            catchScope.localBindings.types.removeValue(forKey: "error")
+            catchScope.localBindings.names.insert("error")
         }
         for item in catchClause.catchItems {
             var itemScope = scope
@@ -484,11 +496,13 @@ private enum FileClauseScopeWalker {
                     itemScope.selfShadowed = true
                     catchScope.selfShadowed = true
                 }
-                PatternBindingTracker.clearPatternBindings(from: pattern, into: &itemScope.localTypeBindings)
-                PatternBindingTracker.clearPatternBindings(from: pattern, into: &catchScope.localTypeBindings)
+                PatternBindingTracker.clearPatternBindings(from: pattern, into: &itemScope.localBindings)
+                PatternBindingTracker.clearPatternBindings(from: pattern, into: &catchScope.localBindings)
             } else {
-                itemScope.localTypeBindings.removeValue(forKey: "error")
-                catchScope.localTypeBindings.removeValue(forKey: "error")
+                itemScope.localBindings.types.removeValue(forKey: "error")
+                itemScope.localBindings.names.insert("error")
+                catchScope.localBindings.types.removeValue(forKey: "error")
+                catchScope.localBindings.names.insert("error")
             }
             if let whereClause = item.whereClause {
                 FileReferenceScanner.walk(Syntax(whereClause), scope: itemScope, into: &summary)
@@ -510,7 +524,7 @@ private enum ReceiverTypeExtractor {
     ) -> ReceiverTypeBinding? {
         let unwrapped = ReceiverOriginResolver.unwrapReceiver(expr)
         if let ref = unwrapped.as(DeclReferenceExprSyntax.self) {
-            return scope.localTypeBindings[SyntaxHelpers.normalizedIdentifier(ref.baseName.text)]
+            return scope.localBindings.types[SyntaxHelpers.normalizedIdentifier(ref.baseName.text)]
         }
         if let call = unwrapped.as(FunctionCallExprSyntax.self),
            let prefix = constructedTypePrefix(of: call.calledExpression) {
@@ -553,33 +567,37 @@ private enum ReceiverTypeExtractor {
 
 private enum PatternBindingTracker {
     static func mergeExhaustiveBindings(
-        branchScopes: [[String: ReceiverTypeBinding]],
+        branchScopes: [ScopeBindings],
         ifOffset: Int,
-        into bindings: inout [String: ReceiverTypeBinding]
+        into bindings: inout ScopeBindings
     ) {
-        guard !branchScopes.isEmpty else { return }
-        var affectedNames = Set(bindings.keys)
+        guard let firstBranch = branchScopes.first else { return }
+        var commonNames = firstBranch.names
+        var affectedNames = Set(bindings.types.keys)
         for branch in branchScopes {
-            affectedNames.formUnion(branch.keys)
+            commonNames.formIntersection(branch.names)
+            affectedNames.formUnion(branch.types.keys)
         }
+        bindings.names.formUnion(commonNames)
         for name in affectedNames {
-            let branchValues = branchScopes.map { $0[name] }
+            let branchValues = branchScopes.map { $0.types[name] }
             guard branchValues.allSatisfy({ $0 != nil }) else {
-                bindings.removeValue(forKey: name)
+                bindings.types.removeValue(forKey: name)
                 continue
             }
             let typeNames = Set(branchValues.compactMap { $0?.typeName })
             if typeNames.count == 1, let commonType = typeNames.first {
                 let earliest = branchValues.compactMap { $0?.originOffset }.min() ?? ifOffset
-                bindings[name] = ReceiverTypeBinding(typeName: commonType, originOffset: earliest)
+                bindings.types[name] = ReceiverTypeBinding(typeName: commonType, originOffset: earliest)
             } else {
-                bindings.removeValue(forKey: name)
+                bindings.types.removeValue(forKey: name)
             }
         }
     }
+
     static func recordParameterClause(
         _ clause: FunctionParameterClauseSyntax,
-        into bindings: inout [String: ReceiverTypeBinding]
+        into bindings: inout ScopeBindings
     ) {
         for param in clause.parameters {
             recordTypedToken(param.secondName ?? param.firstName, type: param.type, into: &bindings)
@@ -589,31 +607,34 @@ private enum PatternBindingTracker {
     static func recordTypedToken(
         _ token: TokenSyntax,
         type: TypeSyntax?,
-        into bindings: inout [String: ReceiverTypeBinding]
+        into bindings: inout ScopeBindings
     ) {
         let raw = token.text
         guard raw != "_" else { return }
         let name = SyntaxHelpers.normalizedIdentifier(raw)
+        bindings.names.insert(name)
         if let type, let resolvedName = ReceiverTypeExtractor.typeName(from: type) {
             let offset = token.positionAfterSkippingLeadingTrivia.utf8Offset
-            bindings[name] = ReceiverTypeBinding(typeName: resolvedName, originOffset: offset)
+            bindings.types[name] = ReceiverTypeBinding(typeName: resolvedName, originOffset: offset)
         } else {
-            bindings.removeValue(forKey: name)
+            bindings.types.removeValue(forKey: name)
         }
     }
 
     static func clearToken(
         _ token: TokenSyntax,
-        from bindings: inout [String: ReceiverTypeBinding]
+        from bindings: inout ScopeBindings
     ) {
         let raw = token.text
         guard raw != "_" else { return }
-        bindings.removeValue(forKey: SyntaxHelpers.normalizedIdentifier(raw))
+        let name = SyntaxHelpers.normalizedIdentifier(raw)
+        bindings.names.insert(name)
+        bindings.types.removeValue(forKey: name)
     }
 
     static func clearPatternBindings(
         from pattern: PatternSyntax,
-        into bindings: inout [String: ReceiverTypeBinding]
+        into bindings: inout ScopeBindings
     ) {
         applyBinding(nil, to: pattern, preserveExisting: false, into: &bindings)
     }
@@ -622,7 +643,7 @@ private enum PatternBindingTracker {
         _ resolved: ReceiverTypeBinding?,
         to pattern: PatternSyntax,
         preserveExisting: Bool,
-        into bindings: inout [String: ReceiverTypeBinding]
+        into bindings: inout ScopeBindings
     ) {
         if let ident = pattern.as(IdentifierPatternSyntax.self) {
             applyIdentifierBinding(
@@ -650,24 +671,25 @@ private enum PatternBindingTracker {
         _ resolved: ReceiverTypeBinding?,
         ident: IdentifierPatternSyntax,
         preserveExisting: Bool,
-        into bindings: inout [String: ReceiverTypeBinding]
+        into bindings: inout ScopeBindings
     ) {
         let raw = ident.identifier.text
         guard raw != "_" else { return }
         let name = SyntaxHelpers.normalizedIdentifier(raw)
-        if preserveExisting, bindings[name] != nil {
+        bindings.names.insert(name)
+        if preserveExisting, bindings.types[name] != nil {
             return
         }
         if let resolved {
-            bindings[name] = resolved
+            bindings.types[name] = resolved
         } else {
-            bindings.removeValue(forKey: name)
+            bindings.types.removeValue(forKey: name)
         }
     }
 
     private static func clearNestedPatterns(
         in node: Syntax,
-        into bindings: inout [String: ReceiverTypeBinding]
+        into bindings: inout ScopeBindings
     ) {
         if let patternExpr = node.as(PatternExprSyntax.self) {
             applyBinding(nil, to: patternExpr.pattern, preserveExisting: false, into: &bindings)
@@ -725,7 +747,7 @@ private enum ReceiverOriginResolver {
             resolved,
             to: pattern,
             preserveExisting: preserveExistingOnShorthand,
-            into: &scope.localTypeBindings
+            into: &scope.localBindings
         )
     }
 
@@ -744,7 +766,7 @@ private enum ReceiverOriginResolver {
                     into: &scope
                 )
             case .matchingPattern(let matching):
-                PatternBindingTracker.clearPatternBindings(from: matching.pattern, into: &scope.localTypeBindings)
+                PatternBindingTracker.clearPatternBindings(from: matching.pattern, into: &scope.localBindings)
             default:
                 break
             }
@@ -753,7 +775,7 @@ private enum ReceiverOriginResolver {
 
     static func recordNodeBindings(
         from node: Syntax,
-        into bindings: inout [String: ReceiverTypeBinding]
+        into bindings: inout ScopeBindings
     ) {
         if let fn = node.as(FunctionDeclSyntax.self) {
             PatternBindingTracker.recordParameterClause(fn.signature.parameterClause, into: &bindings)
@@ -769,7 +791,7 @@ private enum ReceiverOriginResolver {
     static func recordClosureBindings(
         from closure: ClosureExprSyntax,
         outerScope: FileWalkScope,
-        into bindings: inout [String: ReceiverTypeBinding]
+        into bindings: inout ScopeBindings
     ) {
         if let capture = closure.signature?.capture {
             recordCaptureBindings(capture, outerScope: outerScope, into: &bindings)
@@ -794,22 +816,23 @@ private enum ReceiverOriginResolver {
     private static func recordCaptureBindings(
         _ capture: ClosureCaptureClauseSyntax,
         outerScope: FileWalkScope,
-        into bindings: inout [String: ReceiverTypeBinding]
+        into bindings: inout ScopeBindings
     ) {
         for item in capture.items {
             guard let nameToken = item.name else { continue }
             let raw = nameToken.text
             guard raw != "_" else { continue }
             let name = SyntaxHelpers.normalizedIdentifier(raw)
+            bindings.names.insert(name)
             let offset = nameToken.positionAfterSkippingLeadingTrivia.utf8Offset
             if let resolved = ReceiverTypeExtractor.bindingFromExpression(
                 item.expression,
                 offset: offset,
                 scope: outerScope
             ) {
-                bindings[name] = resolved
+                bindings.types[name] = resolved
             } else {
-                bindings.removeValue(forKey: name)
+                bindings.types.removeValue(forKey: name)
             }
         }
     }
@@ -847,11 +870,26 @@ private enum CallDispatchResolver {
         isUnshadowedSelf: Bool,
         hasExplicitLabels: Bool,
         hasSingleUnlabeledArg: Bool,
+        hasCurriedOuter: Bool,
         scope: FileWalkScope
     ) -> CallDispatchKind {
-        if typeQualification != nil { return (hasExplicitLabels && hasSingleUnlabeledArg) ? .any : .staticOnly }
+        if typeQualification != nil {
+            return (hasExplicitLabels && hasSingleUnlabeledArg && !hasCurriedOuter) ? .any : .staticOnly
+        }
         if isUnshadowedSelf { return scope.insideStaticCallable ? .staticOnly : .instance }
         return .instance
+    }
+
+    static func resolveSingleArgType(
+        _ arg: ExprSyntax?,
+        offset: Int,
+        scope: FileWalkScope
+    ) -> String? {
+        guard let arg else { return nil }
+        if isUnshadowedSelfBase(arg, scope: scope) {
+            return scope.enclosingType
+        }
+        return ReceiverOriginResolver.resolveReceiver(for: arg, offset: offset, scope: scope)?.typeName
     }
 
     static func isPartialInstanceApplication(
@@ -908,20 +946,26 @@ private enum CallReferenceScanner {
             )
         }
         let singleArg = CallArgumentExtractor.singleUnlabeledArgument(of: innerCall)
+        let curried = typeQualification != nil
+            ? enclosingCurriedCallInfo(for: innerCall, explicitLabels: explicitLabels)
+            : nil
+        let argTypeName = typeQualification != nil
+            ? CallDispatchResolver.resolveSingleArgType(singleArg, offset: offset, scope: scope)
+            : nil
         let callDispatch = CallDispatchResolver.callDispatchKind(
             typeQualification: typeQualification,
             isUnshadowedSelf: isUnshadowedSelf,
             hasExplicitLabels: explicitLabels != nil,
             hasSingleUnlabeledArg: singleArg != nil,
+            hasCurriedOuter: curried != nil,
             scope: scope
         )
-        let rawSignature = CallArgumentExtractor.signature(of: innerCall, dispatch: callDispatch)
-        let signature = explicitLabels.map {
-            CallSignature(labels: $0, dispatch: callDispatch, exactMatch: true)
-        } ?? rawSignature
-        let curried = typeQualification != nil
-            ? enclosingCurriedCallInfo(for: innerCall, explicitLabels: explicitLabels)
-            : nil
+        let signature = buildCallSignature(
+            innerCall: innerCall,
+            explicitLabels: explicitLabels,
+            dispatch: callDispatch,
+            singleArgTypeName: argTypeName
+        )
         let isPartial = CallDispatchResolver.isPartialInstanceApplication(
             typeQualification: typeQualification,
             hasExplicitLabels: explicitLabels != nil,
@@ -934,9 +978,32 @@ private enum CallReferenceScanner {
             curriedSignature: curried?.signature,
             literalCurriedKind: curried?.literalKind,
             typeQualification: typeQualification,
-            receiverTypeName: receiverBinding?.typeName,
+            receiverTypeName: typeQualification != nil ? argTypeName : receiverBinding?.typeName,
             receiverOriginOffset: receiverBinding?.originOffset,
             isPartialInstanceApp: isPartial
+        )
+    }
+
+    private static func buildCallSignature(
+        innerCall: FunctionCallExprSyntax,
+        explicitLabels: [CallArgumentLabel]?,
+        dispatch: CallDispatchKind,
+        singleArgTypeName: String?
+    ) -> CallSignature {
+        if let explicitLabels {
+            return CallSignature(
+                labels: explicitLabels,
+                dispatch: dispatch,
+                exactMatch: true,
+                singleArgTypeName: singleArgTypeName
+            )
+        }
+        let raw = CallArgumentExtractor.signature(of: innerCall, dispatch: dispatch)
+        return CallSignature(
+            labels: raw.labels,
+            dispatch: raw.dispatch,
+            exactMatch: raw.exactMatch,
+            singleArgTypeName: singleArgTypeName
         )
     }
 
@@ -1003,12 +1070,17 @@ private enum CallReferenceScanner {
         let offset = member.declName.positionAfterSkippingLeadingTrivia.utf8Offset
         let explicitLabels = CallArgumentExtractor.explicitDeclLabels(from: member.declName.argumentNames)
         let singleArg = CallArgumentExtractor.singleUnlabeledArgument(of: call)
-        let dispatch: CallDispatchKind = (explicitLabels != nil && singleArg != nil) ? .any : .staticOnly
-        let rawSignature = CallArgumentExtractor.signature(of: call, dispatch: dispatch)
-        let signature = explicitLabels.map {
-            CallSignature(labels: $0, dispatch: dispatch, exactMatch: true)
-        } ?? rawSignature
         let curried = enclosingCurriedCallInfo(for: call, explicitLabels: explicitLabels)
+        let argTypeName = CallDispatchResolver.resolveSingleArgType(singleArg, offset: offset, scope: scope)
+        let dispatch: CallDispatchKind = (explicitLabels != nil && singleArg != nil && curried == nil)
+            ? .any
+            : .staticOnly
+        let signature = buildCallSignature(
+            innerCall: call,
+            explicitLabels: explicitLabels,
+            dispatch: dispatch,
+            singleArgTypeName: argTypeName
+        )
         let isPartial = CallDispatchResolver.isPartialInstanceApplication(
             typeQualification: typePrefix,
             hasExplicitLabels: explicitLabels != nil,
@@ -1023,6 +1095,7 @@ private enum CallReferenceScanner {
                 curriedSignature: curried?.signature,
                 literalCurriedKind: curried?.literalKind,
                 typeQualification: typePrefix,
+                receiverTypeName: argTypeName,
                 isPartialInstanceApp: isPartial
             )
         )
@@ -1280,6 +1353,9 @@ enum FileMutationScanner {
             summary.mutatedIdentifiers.insert(baseName)
         } else {
             recordEnclosingPublicMutations(enclosingType: scope.enclosingType, target: target, into: &summary)
+        }
+        guard !scope.localBindings.names.contains(baseName) else {
+            return
         }
         summary.staticMutationSites.append(
             StaticMutationSite(

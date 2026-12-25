@@ -251,7 +251,7 @@ enum SameTypeInstanceTracker {
             return false
         }
         let resolved = TypeAliasPathResolver.resolve(typeName, ownerType: ownerType, aliases: typeAliases)
-        return resolved == "Self" || resolved == ownerType || ownerType.hasSuffix(".\(resolved)")
+        return resolved == ownerType || ownerType.hasSuffix(".\(resolved)")
     }
 
     static func matchesOwnerType(
