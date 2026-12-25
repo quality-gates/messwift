@@ -847,3 +847,82 @@ private func writeXML(_ xml: String, to url: URL) throws {
     #expect(loaded.rules.map(\.descriptor.name) == ["CyclomaticComplexity"])
     #expect(elapsed < .seconds(1))
 }
+
+@Test func referencedRulesetExcludePatternsPropagateTransitivelyAndDeduplicate() throws {
+    let dir = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let leaf = dir.appendingPathComponent("leaf.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Leaf">
+            <exclude-pattern>**/Generated/**</exclude-pattern>
+            <exclude-pattern>**/Vendor/**</exclude-pattern>
+            <rule ref="design/DevelopmentCodeFragment"/>
+            <rule ref="design/EmptyCatchBlock"/>
+        </ruleset>
+        """,
+        to: leaf
+    )
+
+    let left = dir.appendingPathComponent("left.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Left">
+            <exclude-pattern>**/Fixtures/**</exclude-pattern>
+            <rule ref="leaf.xml"/>
+        </ruleset>
+        """,
+        to: left
+    )
+
+    let right = dir.appendingPathComponent("right.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Right">
+            <exclude-pattern>**/Vendor/**</exclude-pattern>
+            <rule ref="leaf.xml"/>
+        </ruleset>
+        """,
+        to: right
+    )
+
+    let top = dir.appendingPathComponent("top.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Top">
+            <exclude-pattern>**/Build/**</exclude-pattern>
+            <rule ref="left.xml"/>
+            <rule ref="right.xml"/>
+        </ruleset>
+        """,
+        to: top
+    )
+
+    let loaded = try RulesetLoader.load(spec: top.path)
+    #expect(loaded.excludePatterns == [
+        "**/Build/**",
+        "**/Fixtures/**",
+        "**/Generated/**",
+        "**/Vendor/**",
+    ])
+
+    let singleRuleImporter = dir.appendingPathComponent("single-only.xml")
+    try writeXML(
+        """
+        <?xml version="1.0"?>
+        <ruleset name="Single Only">
+            <rule ref="leaf.xml/DevelopmentCodeFragment"/>
+        </ruleset>
+        """,
+        to: singleRuleImporter
+    )
+
+    let singleLoaded = try RulesetLoader.load(spec: singleRuleImporter.path)
+    #expect(singleLoaded.rules.map(\.descriptor.name) == ["DevelopmentCodeFragment"])
+    #expect(singleLoaded.excludePatterns.isEmpty)
+}
