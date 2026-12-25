@@ -182,7 +182,7 @@ enum DeclarationExtractor {
     static func extract(tree: SourceFileSyntax, context: ExtractionContext) -> FileFacts {
         var accumulator = DeclarationAccumulator()
         extractStatements(tree.statements, context: context, accumulator: &accumulator)
-        let refs = FileReferenceScanner.scan(tree: tree)
+        let refs = FileReferenceScanner.scan(tree: tree, converter: context.converter)
         return FileFacts(
             path: context.path,
             module: context.module,
@@ -194,7 +194,9 @@ enum DeclarationExtractor {
                 mutatedQualifiedMembers: refs.mutatedQualifiedMembers,
                 referencedMemberNames: refs.referencedMemberNames,
                 referencedPropertyNames: refs.referencedPropertyNames,
-                typeQualifiedCalls: refs.typeQualifiedCalls
+                typeQualifiedCalls: refs.typeQualifiedCalls,
+                referencedMemberLines: refs.referencedMemberLines,
+                typeQualifiedCallLines: refs.typeQualifiedCallLines
             ),
             typeAliasTargets: accumulator.typeAliasTargets,
             privateTypeAliasTargets: accumulator.privateTypeAliasTargets
@@ -300,6 +302,8 @@ struct TypeMemberAccumulator {
     var subscriptAccessLevels: [AccessLevel] = []
     var readMemberNames: Set<String> = []
     var calledMemberNames: Set<String> = []
+    var initializerReadMemberNames: Set<String> = []
+    var initializerCalledMemberNames: Set<String> = []
 }
 
 enum TypeFragmentBuilder {
@@ -369,7 +373,9 @@ enum TypeFragmentBuilder {
                 conformsToSynthesizedProtocol: synthesized,
                 references: TypeMemberReferences(
                     readMemberNames: members.readMemberNames,
-                    calledMemberNames: members.calledMemberNames
+                    calledMemberNames: members.calledMemberNames,
+                    initializerReadMemberNames: members.initializerReadMemberNames,
+                    initializerCalledMemberNames: members.initializerCalledMemberNames
                 )
             )
         )
@@ -547,6 +553,8 @@ enum TypeFragmentBuilder {
             UsageExprScanner.scanRead(initializer, state: &state)
             members.readMemberNames.formUnion(state.readMemberNames)
             members.calledMemberNames.formUnion(state.calledMemberNames)
+            members.initializerReadMemberNames.formUnion(state.readMemberNames)
+            members.initializerCalledMemberNames.formUnion(state.calledMemberNames)
         }
         if let accessorBlock = binding.accessorBlock, CallableFinalizer.hasAccessorBody(accessorBlock) {
             let descriptor = CallableDescriptor(
@@ -899,7 +907,8 @@ enum CallableFinalizer {
             selfMethodCalls: baseUsage.selfMethodCalls,
             wrappedAccessorField: baseUsage.wrappedAccessorField,
             emptyCatchLines: baseUsage.emptyCatchLines,
-            loopCountHits: baseUsage.loopCountHits
+            loopCountHits: baseUsage.loopCountHits,
+            memberReferences: baseUsage.memberReferences
         )
         let adjustedScan = UsageScanResult(
             usage: adjustedUsage,

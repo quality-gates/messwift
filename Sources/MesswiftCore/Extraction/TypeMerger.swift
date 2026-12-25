@@ -161,6 +161,8 @@ public enum TypeMerger {
         var genericParameterNames = inheritedGenerics
         var readMemberNames: Set<String> = []
         var calledMemberNames: Set<String> = []
+        var initializerReadMemberNames: Set<String> = []
+        var initializerCalledMemberNames: Set<String> = []
         var synthesized = false
 
         for fragment in fragments {
@@ -173,6 +175,8 @@ public enum TypeMerger {
             genericParameterNames.formUnion(fragment.genericParameterNames)
             readMemberNames.formUnion(fragment.readMemberNames)
             calledMemberNames.formUnion(fragment.calledMemberNames)
+            initializerReadMemberNames.formUnion(fragment.initializerReadMemberNames)
+            initializerCalledMemberNames.formUnion(fragment.initializerCalledMemberNames)
             synthesized = synthesized || fragment.conformsToSynthesizedProtocol
         }
 
@@ -210,7 +214,9 @@ public enum TypeMerger {
                 conformsToSynthesizedProtocol: synthesized,
                 references: TypeMemberReferences(
                     readMemberNames: readMemberNames,
-                    calledMemberNames: calledMemberNames
+                    calledMemberNames: calledMemberNames,
+                    initializerReadMemberNames: initializerReadMemberNames,
+                    initializerCalledMemberNames: initializerCalledMemberNames
                 )
             )
         )

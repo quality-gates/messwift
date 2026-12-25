@@ -27,7 +27,7 @@ public enum UnusedCodeRules {
                 since: "0.2"
             )
         )
-        return RuleEntry(descriptor: descriptor, evaluator: .project(UnusedMemberEvaluator.evaluatePrivateFields))
+        return RuleEntry(descriptor: descriptor, evaluator: .project(UnusedFieldEvaluator.evaluate))
     }
 
     private static func unusedLocalVariable() -> RuleEntry {
@@ -64,7 +64,7 @@ public enum UnusedCodeRules {
                 since: "0.2"
             )
         )
-        return RuleEntry(descriptor: descriptor, evaluator: .project(UnusedMemberEvaluator.evaluatePrivateMethods))
+        return RuleEntry(descriptor: descriptor, evaluator: .project(UnusedMethodEvaluator.evaluate))
     }
 
     private static func unusedFormalParameter() -> RuleEntry {
@@ -84,8 +84,8 @@ public enum UnusedCodeRules {
     }
 }
 
-enum UnusedMemberEvaluator {
-    static func evaluatePrivateFields(project: ProjectFacts, context: RuleContext) -> [Violation] {
+enum UnusedFieldEvaluator {
+    static func evaluate(project: ProjectFacts, context: RuleContext) -> [Violation] {
         var violations: [Violation] = []
         for type in project.types where type.kind != .protocolDecl && !type.conformsToSynthesizedProtocol {
             let methodNames = Set(type.methods.map(\.name))
@@ -106,24 +106,89 @@ enum UnusedMemberEvaluator {
         return violations
     }
 
-    static func evaluatePrivateMethods(project: ProjectFacts, context: RuleContext) -> [Violation] {
-        let typeCallsByFile = Dictionary(
-            project.files.map { ($0.path, $0.typeQualifiedCalls) },
-            uniquingKeysWith: { $0.union($1) }
-        )
+    private static func isCheckablePrivateField(_ field: FieldFacts) -> Bool {
+        field.isStored && field.access.isPrivateSurface && field.name != "_"
+    }
+
+    private static func isPrivateFieldUsed(
+        _ field: FieldFacts,
+        inFile fieldFile: String,
+        methodNames: Set<String>,
+        on type: TypeFacts,
+        in project: ProjectFacts
+    ) -> Bool {
+        let names = candidateFieldNames(for: field)
+        if names.contains(where: { type.readMemberNames.contains($0) }) {
+            return true
+        }
+        if field.isCallable || !methodNames.contains(field.name),
+           names.contains(where: { type.calledMemberNames.contains($0) }) {
+            return true
+        }
+        guard field.access == .fileprivate else {
+            return false
+        }
+        let fileRefs = field.isCallable
+            ? project.referencedMembersByFile[fieldFile]
+            : project.referencedPropertiesByFile[fieldFile]
+        return names.contains { fileRefs?.contains($0) == true }
+    }
+
+    private static func candidateFieldNames(for field: FieldFacts) -> [String] {
+        guard field.hasPropertyWrapper else { return [field.name] }
+        return [field.name, "$\(field.name)", "_\(field.name)"]
+    }
+}
+
+private struct PrivateMethodCallLookup {
+    let typeCallLinesByFile: [String: [String: Set<Int>]]
+    let memberLinesByFile: [String: [String: Set<Int>]]
+
+    init(files: [FileFacts]) {
+        var typeCalls: [String: [String: Set<Int>]] = [:]
+        var memberLines: [String: [String: Set<Int>]] = [:]
+        for file in files {
+            for (key, lines) in file.typeQualifiedCallLines {
+                typeCalls[file.path, default: [:]][key, default: []].formUnion(lines)
+            }
+            for (key, lines) in file.referencedMemberLines {
+                memberLines[file.path, default: [:]][key, default: []].formUnion(lines)
+            }
+        }
+        self.typeCallLinesByFile = typeCalls
+        self.memberLinesByFile = memberLines
+    }
+
+    func hasExternalTypeCall(_ qualified: String, inFile file: String, excluding span: SourceSpan) -> Bool {
+        hasLineOutside(typeCallLinesByFile[file]?[qualified], span: span)
+    }
+
+    func hasExternalMemberRef(_ name: String, inFile file: String, excluding span: SourceSpan) -> Bool {
+        hasLineOutside(memberLinesByFile[file]?[name], span: span)
+    }
+
+    private func hasLineOutside(_ lines: Set<Int>?, span: SourceSpan) -> Bool {
+        guard let lines else { return false }
+        return lines.contains { $0 < span.beginLine || $0 > span.endLine }
+    }
+}
+
+enum UnusedMethodEvaluator {
+    static func evaluate(project: ProjectFacts, context: RuleContext) -> [Violation] {
+        let lookup = PrivateMethodCallLookup(files: project.files)
         var violations: [Violation] = []
 
         for type in project.types where type.kind != .protocolDecl {
             let protocolMethods = conformedProtocolMethods(for: type, in: project)
             let shortName = shortTypeName(of: type.name)
-            for method in type.methods where isCheckablePrivateMethod(method) {
+            for (methodIndex, method) in type.methods.enumerated() where isCheckablePrivateMethod(method) {
                 if !isPrivateMethodUsed(
                     method,
+                    at: methodIndex,
                     on: type,
                     shortTypeName: shortName,
                     protocolMethods: protocolMethods,
-                    typeCallsByFile: typeCallsByFile,
-                    referencedMembersByFile: project.referencedMembersByFile
+                    lookup: lookup
                 ) {
                     violations.append(context.makeFunctionViolation(for: method, args: [method.name]))
                 }
@@ -182,39 +247,6 @@ enum UnusedMemberEvaluator {
         return String(qualifiedName[..<dot])
     }
 
-    private static func isCheckablePrivateField(_ field: FieldFacts) -> Bool {
-        field.isStored && field.access.isPrivateSurface && field.name != "_"
-    }
-
-    private static func isPrivateFieldUsed(
-        _ field: FieldFacts,
-        inFile fieldFile: String,
-        methodNames: Set<String>,
-        on type: TypeFacts,
-        in project: ProjectFacts
-    ) -> Bool {
-        let names = candidateFieldNames(for: field)
-        if names.contains(where: { type.readMemberNames.contains($0) }) {
-            return true
-        }
-        if field.isCallable || !methodNames.contains(field.name),
-           names.contains(where: { type.calledMemberNames.contains($0) }) {
-            return true
-        }
-        guard field.access == .fileprivate else {
-            return false
-        }
-        let fileRefs = field.isCallable
-            ? project.referencedMembersByFile[fieldFile]
-            : project.referencedPropertiesByFile[fieldFile]
-        return names.contains { fileRefs?.contains($0) == true }
-    }
-
-    private static func candidateFieldNames(for field: FieldFacts) -> [String] {
-        guard field.hasPropertyWrapper else { return [field.name] }
-        return [field.name, "$\(field.name)", "_\(field.name)"]
-    }
-
     private static func isCheckablePrivateMethod(_ method: FunctionFacts) -> Bool {
         method.kind == .method
             && method.signature.access.isPrivateSurface
@@ -224,27 +256,46 @@ enum UnusedMemberEvaluator {
 
     private static func isPrivateMethodUsed(
         _ method: FunctionFacts,
+        at methodIndex: Int,
         on type: TypeFacts,
         shortTypeName: String,
         protocolMethods: Set<String>,
-        typeCallsByFile: [String: Set<String>],
-        referencedMembersByFile: [String: Set<String>]
+        lookup: PrivateMethodCallLookup
     ) -> Bool {
-        if type.calledMemberNames.contains(method.name)
-            || type.readMemberNames.contains(method.name)
-            || protocolMethods.contains(method.name) {
+        if protocolMethods.contains(method.name)
+            || isReferencedExternallyInType(method.name, excludingMethodAt: methodIndex, on: type) {
             return true
         }
-        let fileCalls = typeCallsByFile[method.span.file] ?? []
-        if fileCalls.contains("\(type.name).\(method.name)")
-            || fileCalls.contains("\(shortTypeName).\(method.name)") {
+        if lookup.hasExternalTypeCall("\(type.name).\(method.name)", inFile: method.span.file, excluding: method.span)
+            || lookup.hasExternalTypeCall("\(shortTypeName).\(method.name)", inFile: method.span.file, excluding: method.span) {
             return true
         }
         if method.signature.access == .fileprivate,
-           referencedMembersByFile[method.span.file]?.contains(method.name) == true {
+           lookup.hasExternalMemberRef(method.name, inFile: method.span.file, excluding: method.span) {
             return true
         }
         return false
+    }
+
+    private static func isReferencedExternallyInType(
+        _ name: String,
+        excludingMethodAt excludedIndex: Int,
+        on type: TypeFacts
+    ) -> Bool {
+        if type.initializerCalledMemberNames.contains(name)
+            || type.initializerReadMemberNames.contains(name) {
+            return true
+        }
+        for (index, other) in type.methods.enumerated() where index != excludedIndex {
+            let refs = other.usage.memberReferences
+            if refs.calledMemberNames.contains(name) || refs.readMemberNames.contains(name) {
+                return true
+            }
+        }
+        return type.propertyAccessors.contains { accessor in
+            let refs = accessor.usage.memberReferences
+            return refs.calledMemberNames.contains(name) || refs.readMemberNames.contains(name)
+        }
     }
 
     private static func shortTypeName(of qualifiedName: String) -> String {

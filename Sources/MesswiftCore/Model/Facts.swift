@@ -169,6 +169,7 @@ public struct FunctionUsageFacts: Sendable, Hashable {
     public let wrappedAccessorField: String?
     public let emptyCatchLines: [Int]
     public let loopCountHits: [LoopCountHit]
+    public let memberReferences: TypeMemberReferences
 
     public static let empty = FunctionUsageFacts(
         unreadParameters: [],
@@ -178,7 +179,8 @@ public struct FunctionUsageFacts: Sendable, Hashable {
         selfMethodCalls: [],
         wrappedAccessorField: nil,
         emptyCatchLines: [],
-        loopCountHits: []
+        loopCountHits: [],
+        memberReferences: TypeMemberReferences()
     )
 
     public init(
@@ -189,7 +191,8 @@ public struct FunctionUsageFacts: Sendable, Hashable {
         selfMethodCalls: Set<String> = [],
         wrappedAccessorField: String? = nil,
         emptyCatchLines: [Int] = [],
-        loopCountHits: [LoopCountHit] = []
+        loopCountHits: [LoopCountHit] = [],
+        memberReferences: TypeMemberReferences = TypeMemberReferences()
     ) {
         self.unreadParameters = unreadParameters
         self.locals = locals
@@ -199,6 +202,7 @@ public struct FunctionUsageFacts: Sendable, Hashable {
         self.wrappedAccessorField = wrappedAccessorField
         self.emptyCatchLines = emptyCatchLines
         self.loopCountHits = loopCountHits
+        self.memberReferences = memberReferences
     }
 }
 
@@ -236,13 +240,19 @@ public struct FunctionFacts: Sendable, Hashable {
 public struct TypeMemberReferences: Sendable, Hashable {
     public let readMemberNames: Set<String>
     public let calledMemberNames: Set<String>
+    public let initializerReadMemberNames: Set<String>
+    public let initializerCalledMemberNames: Set<String>
 
     public init(
         readMemberNames: Set<String> = [],
-        calledMemberNames: Set<String> = []
+        calledMemberNames: Set<String> = [],
+        initializerReadMemberNames: Set<String> = [],
+        initializerCalledMemberNames: Set<String> = []
     ) {
         self.readMemberNames = readMemberNames
         self.calledMemberNames = calledMemberNames
+        self.initializerReadMemberNames = initializerReadMemberNames
+        self.initializerCalledMemberNames = initializerCalledMemberNames
     }
 }
 
@@ -257,6 +267,8 @@ public struct TypeMembers: Sendable, Hashable {
     public let conformsToSynthesizedProtocol: Bool
     public let readMemberNames: Set<String>
     public let calledMemberNames: Set<String>
+    public let initializerReadMemberNames: Set<String>
+    public let initializerCalledMemberNames: Set<String>
 
     public init(
         fields: [FieldFacts] = [],
@@ -279,6 +291,8 @@ public struct TypeMembers: Sendable, Hashable {
         self.conformsToSynthesizedProtocol = conformsToSynthesizedProtocol
         self.readMemberNames = references.readMemberNames
         self.calledMemberNames = references.calledMemberNames
+        self.initializerReadMemberNames = references.initializerReadMemberNames
+        self.initializerCalledMemberNames = references.initializerCalledMemberNames
     }
 }
 
@@ -301,6 +315,8 @@ public struct TypeFragment: Sendable, Hashable {
     public var conformsToSynthesizedProtocol: Bool { members.conformsToSynthesizedProtocol }
     public var readMemberNames: Set<String> { members.readMemberNames }
     public var calledMemberNames: Set<String> { members.calledMemberNames }
+    public var initializerReadMemberNames: Set<String> { members.initializerReadMemberNames }
+    public var initializerCalledMemberNames: Set<String> { members.initializerCalledMemberNames }
 
     public init(
         key: TypeKey,
@@ -340,6 +356,8 @@ public struct TypeFacts: Sendable, Hashable {
     public var conformsToSynthesizedProtocol: Bool { members.conformsToSynthesizedProtocol }
     public var readMemberNames: Set<String> { members.readMemberNames }
     public var calledMemberNames: Set<String> { members.calledMemberNames }
+    public var initializerReadMemberNames: Set<String> { members.initializerReadMemberNames }
+    public var initializerCalledMemberNames: Set<String> { members.initializerCalledMemberNames }
 
     public init(
         key: TypeKey,
@@ -380,19 +398,25 @@ public struct FileReferenceFacts: Sendable, Hashable {
     public let referencedMemberNames: Set<String>
     public let referencedPropertyNames: Set<String>
     public let typeQualifiedCalls: Set<String>
+    public let referencedMemberLines: [String: Set<Int>]
+    public let typeQualifiedCallLines: [String: Set<Int>]
 
     public init(
         mutatedIdentifiers: Set<String> = [],
         mutatedQualifiedMembers: Set<String> = [],
         referencedMemberNames: Set<String> = [],
         referencedPropertyNames: Set<String> = [],
-        typeQualifiedCalls: Set<String> = []
+        typeQualifiedCalls: Set<String> = [],
+        referencedMemberLines: [String: Set<Int>] = [:],
+        typeQualifiedCallLines: [String: Set<Int>] = [:]
     ) {
         self.mutatedIdentifiers = mutatedIdentifiers
         self.mutatedQualifiedMembers = mutatedQualifiedMembers
         self.referencedMemberNames = referencedMemberNames
         self.referencedPropertyNames = referencedPropertyNames
         self.typeQualifiedCalls = typeQualifiedCalls
+        self.referencedMemberLines = referencedMemberLines
+        self.typeQualifiedCallLines = typeQualifiedCallLines
     }
 }
 
@@ -407,6 +431,8 @@ public struct FileFacts: Sendable, Hashable {
     public let referencedMemberNames: Set<String>
     public let referencedPropertyNames: Set<String>
     public let typeQualifiedCalls: Set<String>
+    public let referencedMemberLines: [String: Set<Int>]
+    public let typeQualifiedCallLines: [String: Set<Int>]
     public let typeAliasTargets: [String: String]
     public let privateTypeAliasTargets: [String: String]
 
@@ -430,6 +456,8 @@ public struct FileFacts: Sendable, Hashable {
         self.referencedMemberNames = references.referencedMemberNames
         self.referencedPropertyNames = references.referencedPropertyNames
         self.typeQualifiedCalls = references.typeQualifiedCalls
+        self.referencedMemberLines = references.referencedMemberLines
+        self.typeQualifiedCallLines = references.typeQualifiedCallLines
         self.typeAliasTargets = typeAliasTargets
         self.privateTypeAliasTargets = privateTypeAliasTargets
     }

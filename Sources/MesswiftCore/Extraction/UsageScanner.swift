@@ -208,7 +208,11 @@ struct UsageScopeState {
             selfMethodCalls: selfMethodCalls,
             wrappedAccessorField: wrappedField,
             emptyCatchLines: emptyCatchLines,
-            loopCountHits: loopCountHits
+            loopCountHits: loopCountHits,
+            memberReferences: TypeMemberReferences(
+                readMemberNames: readMemberNames,
+                calledMemberNames: calledMemberNames
+            )
         )
         return UsageScanResult(
             usage: usage,

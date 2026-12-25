@@ -1163,3 +1163,63 @@ private func analyzeUnusedMulti(
         "nestedSwitchDoesNotLeakFallthrough",
     ])
 }
+
+@Test func unusedPrivateMethodFlagsUnreachableSelfRecursiveMethodsAndKeepsReachableAndOverloadedClean() throws {
+    let source = """
+    struct RecursionCheck {
+        private func deadDirect(_ n: Int) -> Int {
+            if n <= 0 { return 0 }
+            return deadDirect(n - 1)
+        }
+
+        private func deadSelfCall(_ n: Int) -> Int {
+            if n <= 0 { return 0 }
+            return self.deadSelfCall(n - 1)
+        }
+
+        private static func deadTypeCall(_ n: Int) -> Int {
+            if n <= 0 { return 0 }
+            return RecursionCheck.deadTypeCall(n - 1)
+        }
+
+        private func deadSelfRef() -> Int {
+            let fn = deadSelfRef
+            _ = fn
+            return 0
+        }
+
+        fileprivate func deadFilePrivateRecursive(_ n: Int) -> Int {
+            if n <= 0 { return 0 }
+            return deadFilePrivateRecursive(n - 1)
+        }
+
+        private func reachableRecursive(_ n: Int) -> Int {
+            if n <= 0 { return 1 }
+            return n * reachableRecursive(n - 1)
+        }
+
+        private func overloaded(_ n: Int) -> Int {
+            if n <= 0 { return 0 }
+            return overloaded(n - 1)
+        }
+
+        func overloaded() -> Int {
+            overloaded(3)
+        }
+
+        func publicEntry() -> Int {
+            reachableRecursive(5)
+        }
+    }
+    """
+
+    let violations = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateMethod")
+    #expect(violations.map(\.description) == [
+        "Avoid unused private methods such as 'deadDirect'.",
+        "Avoid unused private methods such as 'deadSelfCall'.",
+        "Avoid unused private methods such as 'deadTypeCall'.",
+        "Avoid unused private methods such as 'deadSelfRef'.",
+        "Avoid unused private methods such as 'deadFilePrivateRecursive'.",
+    ])
+    #expect(violations.map(\.beginLine) == [2, 7, 12, 17, 23])
+}
