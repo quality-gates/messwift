@@ -4,7 +4,7 @@ private struct LocalBlockRanges {
     let enclosing: Range<Int>
     let shadow: Range<Int>
     let excludedSiblings: [Range<Int>]
-    let exhaustiveShadowedTypes: Set<String>
+    let exhaustiveShadowRanges: [String: Range<Int>]
 
     static func resolve(
         for statements: CodeBlockItemListSyntax,
@@ -14,18 +14,22 @@ private struct LocalBlockRanges {
         let blockEnd = statements.endPositionBeforeTrailingTrivia.utf8Offset
         let ownRange = blockStart..<max(blockStart, blockEnd)
         if let inherited, let clause = statements.parent?.as(IfConfigClauseSyntax.self) {
+            var nextExhaustive = inherited.exhaustiveShadowRanges
+            for name in exhaustiveTypeNames(for: clause) where nextExhaustive[name] == nil {
+                nextExhaustive[name] = inherited.shadowRange(for: name)
+            }
             return LocalBlockRanges(
                 enclosing: inherited.enclosing,
                 shadow: ownRange,
                 excludedSiblings: inherited.excludedSiblings + siblingClauseRanges(of: clause),
-                exhaustiveShadowedTypes: inherited.exhaustiveShadowedTypes.union(exhaustiveTypeNames(for: clause))
+                exhaustiveShadowRanges: nextExhaustive
             )
         }
         return LocalBlockRanges(
             enclosing: ownRange,
             shadow: ownRange,
             excludedSiblings: [],
-            exhaustiveShadowedTypes: []
+            exhaustiveShadowRanges: [:]
         )
     }
 
@@ -37,12 +41,12 @@ private struct LocalBlockRanges {
             enclosing: range,
             shadow: range,
             excludedSiblings: [],
-            exhaustiveShadowedTypes: []
+            exhaustiveShadowRanges: [:]
         )
     }
 
     func shadowRange(for typeName: String) -> Range<Int> {
-        exhaustiveShadowedTypes.contains(typeName) ? enclosing : shadow
+        exhaustiveShadowRanges[typeName] ?? shadow
     }
 
     private static func siblingClauseRanges(of clause: IfConfigClauseSyntax) -> [Range<Int>] {
@@ -60,14 +64,14 @@ private struct LocalBlockRanges {
               clauses.contains(where: { $0.poundKeyword.tokenKind == .poundElse }) else {
             return []
         }
+        return intersectClauseTypeNames(clauses)
+    }
+
+    private static func intersectClauseTypeNames(_ clauses: IfConfigClauseListSyntax) -> Set<String> {
         var intersection: Set<String>?
         for branch in clauses {
             let names = directNominalTypeNames(in: branch)
-            if let existing = intersection {
-                intersection = existing.intersection(names)
-            } else {
-                intersection = names
-            }
+            intersection = intersection?.intersection(names) ?? names
         }
         return intersection ?? []
     }
@@ -79,6 +83,9 @@ private struct LocalBlockRanges {
             guard case .decl(let decl) = item.item else { continue }
             if let name = nominalDeclName(of: decl) {
                 names.insert(name)
+            } else if let nestedIf = decl.as(IfConfigDeclSyntax.self),
+                      nestedIf.clauses.contains(where: { $0.poundKeyword.tokenKind == .poundElse }) {
+                names.formUnion(intersectClauseTypeNames(nestedIf.clauses))
             }
         }
         return names
@@ -171,7 +178,7 @@ enum NestedDeclarationExtractor {
         accumulator: inout DeclarationAccumulator
     ) -> Set<String> {
         let blockRanges = LocalBlockRanges.resolve(for: statements, inherited: inheritedBlockRanges)
-        var shadows = enclosingShadows.union(hoistedFunctionShadows(in: statements))
+        var shadows = enclosingShadows.union(BlockHoistCollector.hoistedFunctionShadows(in: statements))
         for item in statements {
             if case .decl(let decl) = item.item {
                 if let variable = decl.as(VariableDeclSyntax.self) {
@@ -232,17 +239,7 @@ enum NestedDeclarationExtractor {
                 accumulator: &accumulator
             )
         }
-        NestedShadowCollector.mergeExhaustiveShadows(branchShadows, isExhaustive: isExhaustive, into: &shadows)
-    }
-
-    private static func hoistedFunctionShadows(in statements: CodeBlockItemListSyntax) -> Set<String> {
-        var names: Set<String> = []
-        for item in statements {
-            if case .decl(let decl) = item.item, let fn = decl.as(FunctionDeclSyntax.self) {
-                names.insert(SyntaxHelpers.normalizedIdentifier(fn.name.text))
-            }
-        }
-        return names
+        BlockHoistCollector.mergeExhaustiveShadows(branchShadows, isExhaustive: isExhaustive, into: &shadows)
     }
 
     private static func walkVariableDecl(
@@ -553,7 +550,25 @@ enum NestedDeclarationExtractor {
     }
 }
 
-private enum NestedShadowCollector {
+private enum BlockHoistCollector {
+    static func hoistedFunctionShadows(in statements: CodeBlockItemListSyntax) -> Set<String> {
+        var names: Set<String> = []
+        for item in statements {
+            guard case .decl(let decl) = item.item else { continue }
+            if let fn = decl.as(FunctionDeclSyntax.self) {
+                names.insert(SyntaxHelpers.normalizedIdentifier(fn.name.text))
+            } else if let ifConfig = decl.as(IfConfigDeclSyntax.self),
+                      ifConfig.clauses.contains(where: { $0.poundKeyword.tokenKind == .poundElse }) {
+                let branches = ifConfig.clauses.map { clause -> Set<String> in
+                    guard case .statements(let nested) = clause.elements else { return [] }
+                    return hoistedFunctionShadows(in: nested)
+                }
+                mergeExhaustiveShadows(branches, isExhaustive: true, into: &names)
+            }
+        }
+        return names
+    }
+
     static func mergeExhaustiveShadows(
         _ branchShadows: [Set<String>],
         isExhaustive: Bool,
@@ -566,7 +581,9 @@ private enum NestedShadowCollector {
         }
         shadows.formUnion(intersection)
     }
+}
 
+private enum NestedShadowCollector {
     static func collectGuardShadows(
         _ guardStmt: GuardStmtSyntax,
         converter: SourceLocationConverter,

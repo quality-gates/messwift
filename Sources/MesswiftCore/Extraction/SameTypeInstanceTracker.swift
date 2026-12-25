@@ -172,7 +172,7 @@ enum UsageDeclScanner {
             if let initExpr {
                 UsageExprScanner.scanRead(initExpr, state: &state)
             }
-            UsageScanner.scanAccessorBlock(binding.accessorBlock, state: &state)
+            UsageAccessorScanner.scanAccessorBlock(binding.accessorBlock, state: &state)
             for item in PatternNameExtractor.bindings(from: binding.pattern, converter: state.converter) {
                 state.declareLocal(
                     name: item.name,
@@ -238,7 +238,8 @@ enum SameTypeInstanceTracker {
     static func matchesOwnerType(
         _ typeName: String?,
         ownerType: String?,
-        sameTypes: SameTypeScopeStack? = nil
+        sameTypes: SameTypeScopeStack? = nil,
+        typeAliases: [String: String] = [:]
     ) -> Bool {
         guard let typeName, let ownerType, !ownerType.isEmpty else {
             return false
@@ -246,22 +247,35 @@ enum SameTypeInstanceTracker {
         if typeName == "Self" {
             return true
         }
-        if let sameTypes, sameTypes.isRootTypeShadowed(typeName) {
+        let resolved = TypeAliasPathResolver.resolve(typeName, aliases: typeAliases)
+        if isShadowedType(typeName, resolved: resolved, in: sameTypes) {
             return false
         }
-        return typeName == ownerType || ownerType.hasSuffix(".\(typeName)")
+        return resolved == ownerType || ownerType.hasSuffix(".\(resolved)")
+    }
+
+    private static func isShadowedType(
+        _ original: String,
+        resolved: String,
+        in sameTypes: SameTypeScopeStack?
+    ) -> Bool {
+        guard let sameTypes else { return false }
+        return sameTypes.isRootTypeShadowed(original)
+            || (resolved != original && sameTypes.isRootTypeShadowed(resolved))
     }
 
     static func matchesOwnerType(
         _ typeSyntax: TypeSyntax?,
         ownerType: String?,
-        sameTypes: SameTypeScopeStack? = nil
+        sameTypes: SameTypeScopeStack? = nil,
+        typeAliases: [String: String] = [:]
     ) -> Bool {
         guard let typeSyntax else { return false }
         return matchesOwnerType(
             TypeAliasExtractor.namedType(from: typeSyntax),
             ownerType: ownerType,
-            sameTypes: sameTypes
+            sameTypes: sameTypes,
+            typeAliases: typeAliases
         )
     }
 
@@ -270,7 +284,12 @@ enum SameTypeInstanceTracker {
         initExpr: ExprSyntax?,
         state: UsageScopeState
     ) -> Bool {
-        if matchesOwnerType(typeSyntax, ownerType: state.ownerType, sameTypes: state.sameTypes) {
+        if matchesOwnerType(
+            typeSyntax,
+            ownerType: state.ownerType,
+            sameTypes: state.sameTypes,
+            typeAliases: state.typeAliases
+        ) {
             return true
         }
         guard let initExpr else { return false }
@@ -290,7 +309,8 @@ enum SameTypeInstanceTracker {
             return isOwnerConstructorCall(
                 call.calledExpression,
                 ownerType: ownerType,
-                sameTypes: state.sameTypes
+                sameTypes: state.sameTypes,
+                typeAliases: state.typeAliases
             )
         }
         return false
@@ -317,38 +337,51 @@ enum SameTypeInstanceTracker {
         return state.sameTypeMemberNames.contains(memberName)
     }
 
-    static func isSameTypeInitializer(_ expr: ExprSyntax, ownerType: String) -> Bool {
+    static func isSameTypeInitializer(
+        _ expr: ExprSyntax,
+        ownerType: String,
+        typeAliases: [String: String] = [:]
+    ) -> Bool {
         let unwrapped = unwrapExpr(expr)
         guard let call = unwrapped.as(FunctionCallExprSyntax.self) else { return false }
         return isOwnerConstructorCall(
             call.calledExpression,
             ownerType: ownerType,
-            sameTypes: SameTypeScopeStack()
+            sameTypes: SameTypeScopeStack(),
+            typeAliases: typeAliases
         )
     }
 
     private static func isOwnerConstructorCall(
         _ expr: ExprSyntax,
         ownerType: String,
-        sameTypes: SameTypeScopeStack
+        sameTypes: SameTypeScopeStack,
+        typeAliases: [String: String]
     ) -> Bool {
         let unwrapped = unwrapExpr(expr)
         if let ref = unwrapped.as(DeclReferenceExprSyntax.self) {
             return matchesOwnerType(
                 SyntaxHelpers.normalizedIdentifier(ref.baseName.text),
                 ownerType: ownerType,
-                sameTypes: sameTypes
+                sameTypes: sameTypes,
+                typeAliases: typeAliases
             )
         }
         if let member = unwrapped.as(MemberAccessExprSyntax.self) {
             let leaf = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
             if leaf == "init", let base = member.base {
-                return isOwnerConstructorCall(base, ownerType: ownerType, sameTypes: sameTypes)
+                return isOwnerConstructorCall(
+                    base,
+                    ownerType: ownerType,
+                    sameTypes: sameTypes,
+                    typeAliases: typeAliases
+                )
             }
             return matchesOwnerType(
                 normalizedQualifiedName(of: ExprSyntax(member)),
                 ownerType: ownerType,
-                sameTypes: sameTypes
+                sameTypes: sameTypes,
+                typeAliases: typeAliases
             )
         }
         return false

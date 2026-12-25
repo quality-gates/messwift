@@ -1,6 +1,30 @@
 import SwiftSyntax
 
 enum TypeAliasExtractor {
+    private static let nonClosureBuiltinTypes: Set<String> = [
+        "Int", "Int8", "Int16", "Int32", "Int64",
+        "UInt", "UInt8", "UInt16", "UInt32", "UInt64",
+        "Float", "Float16", "Float32", "Float64", "Double",
+        "Bool", "String", "Substring", "Character", "StaticString",
+        "Void", "Never", "Array", "Dictionary", "Set",
+        "Range", "ClosedRange", "Data", "URL", "Date", "UUID", "Decimal",
+    ]
+
+    static func isNonClosureParameterType(_ type: TypeSyntax) -> Bool {
+        let base = unwrappedType(type)
+        if base.is(FunctionTypeSyntax.self) {
+            return false
+        }
+        if base.is(ArrayTypeSyntax.self) || base.is(DictionaryTypeSyntax.self) {
+            return true
+        }
+        guard let name = namedType(from: base) else {
+            return false
+        }
+        let leaf = name.split(separator: ".").last.map(String.init) ?? name
+        return nonClosureBuiltinTypes.contains(leaf)
+    }
+
     static func isCallableBinding(_ binding: PatternBindingSyntax) -> Bool {
         if let type = binding.typeAnnotation?.type, unwrappedType(type).is(FunctionTypeSyntax.self) {
             return true

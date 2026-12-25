@@ -180,8 +180,17 @@ enum DeclarationExtractor {
     static let functionTypeSentinel = "<function>"
 
     static func extract(tree: SourceFileSyntax, context: ExtractionContext) -> FileFacts {
+        let prepass = FileTypePrepass.collect(from: tree, context: context)
+        let enrichedContext = ExtractionContext(
+            path: context.path,
+            module: context.module,
+            converter: context.converter,
+            effectiveLOC: context.effectiveLOC,
+            typeAliases: prepass.typeAliases,
+            sameTypePropertiesByType: prepass.sameTypePropertiesByType
+        )
         var accumulator = DeclarationAccumulator()
-        extractStatements(tree.statements, context: context, accumulator: &accumulator)
+        extractStatements(tree.statements, context: enrichedContext, accumulator: &accumulator)
         let refs = FileReferenceScanner.scan(tree: tree)
         return FileFacts(
             path: context.path,
@@ -196,7 +205,8 @@ enum DeclarationExtractor {
                 referencedPropertyNames: refs.referencedPropertyNames,
                 typeQualifiedCalls: refs.typeQualifiedCalls,
                 referencedMemberSites: refs.referencedMemberSites,
-                typeQualifiedCallSites: refs.typeQualifiedCallSites
+                typeQualifiedCallSites: refs.typeQualifiedCallSites,
+                mutatedQualifiedMemberOffsets: refs.mutatedQualifiedMemberOffsets
             ),
             typeAliasTargets: accumulator.typeAliasTargets,
             privateTypeAliasTargets: accumulator.privateTypeAliasTargets
@@ -328,30 +338,171 @@ struct TypeMemberAccumulator {
     var initializerReferences = TypeMemberReferences()
 }
 
+private struct FileTypePrepassResult {
+    var typeAliases: [String: String] = [:]
+    var sameTypePropertiesByType: [String: Set<String>] = [:]
+}
+
+private enum FileTypePrepass {
+    static func collect(from tree: SourceFileSyntax, context: ExtractionContext) -> FileTypePrepassResult {
+        var result = FileTypePrepassResult()
+        collectAliases(in: tree.statements, parentPrefix: nil, context: context, into: &result.typeAliases)
+        collectProperties(
+            in: tree.statements,
+            parentPrefix: nil,
+            aliases: result.typeAliases,
+            context: context,
+            into: &result.sameTypePropertiesByType
+        )
+        return result
+    }
+
+    private static func collectAliases(
+        in statements: CodeBlockItemListSyntax,
+        parentPrefix: String?,
+        context: ExtractionContext,
+        into aliases: inout [String: String]
+    ) {
+        for item in statements {
+            guard case .decl(let decl) = item.item else { continue }
+            collectAliasesFromDecl(decl, parentPrefix: parentPrefix, context: context, into: &aliases)
+        }
+    }
+
+    private static func collectAliasesFromDecl(
+        _ decl: DeclSyntax,
+        parentPrefix: String?,
+        context: ExtractionContext,
+        into aliases: inout [String: String]
+    ) {
+        if let alias = decl.as(TypeAliasDeclSyntax.self),
+           let target = TypeAliasExtractor.namedType(from: alias.initializer.value) {
+            let name = SyntaxHelpers.normalizedIdentifier(alias.name.text)
+            let key = parentPrefix.map { "\($0).\(name)" } ?? name
+            aliases[key] = target
+            return
+        }
+        if let ifConfig = decl.as(IfConfigDeclSyntax.self) {
+            collectAliasesFromIfConfig(ifConfig, parentPrefix: parentPrefix, context: context, into: &aliases)
+            return
+        }
+        guard let header = TypeHeaderFactory.make(from: decl, parentPrefix: parentPrefix, context: context) else {
+            return
+        }
+        for member in header.memberBlock.members {
+            collectAliasesFromDecl(member.decl, parentPrefix: header.qualifiedName, context: context, into: &aliases)
+        }
+    }
+
+    private static func collectAliasesFromIfConfig(
+        _ ifConfig: IfConfigDeclSyntax,
+        parentPrefix: String?,
+        context: ExtractionContext,
+        into aliases: inout [String: String]
+    ) {
+        for clause in ifConfig.clauses {
+            switch clause.elements {
+            case .statements(let stmts):
+                collectAliases(in: stmts, parentPrefix: parentPrefix, context: context, into: &aliases)
+            case .decls(let decls):
+                for member in decls {
+                    collectAliasesFromDecl(member.decl, parentPrefix: parentPrefix, context: context, into: &aliases)
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    private static func collectProperties(
+        in statements: CodeBlockItemListSyntax,
+        parentPrefix: String?,
+        aliases: [String: String],
+        context: ExtractionContext,
+        into properties: inout [String: Set<String>]
+    ) {
+        for item in statements {
+            guard case .decl(let decl) = item.item else { continue }
+            collectPropertiesFromDecl(
+                decl,
+                parentPrefix: parentPrefix,
+                aliases: aliases,
+                context: context,
+                into: &properties
+            )
+        }
+    }
+
+    private static func collectPropertiesFromDecl(
+        _ decl: DeclSyntax,
+        parentPrefix: String?,
+        aliases: [String: String],
+        context: ExtractionContext,
+        into properties: inout [String: Set<String>]
+    ) {
+        if let ifConfig = decl.as(IfConfigDeclSyntax.self) {
+            for clause in ifConfig.clauses {
+                switch clause.elements {
+                case .statements(let stmts):
+                    collectProperties(in: stmts, parentPrefix: parentPrefix, aliases: aliases, context: context, into: &properties)
+                case .decls(let decls):
+                    for member in decls {
+                        collectPropertiesFromDecl(member.decl, parentPrefix: parentPrefix, aliases: aliases, context: context, into: &properties)
+                    }
+                default:
+                    break
+                }
+            }
+            return
+        }
+        guard let header = TypeHeaderFactory.make(from: decl, parentPrefix: parentPrefix, context: context) else {
+            return
+        }
+        let found = SameTypeMemberCollector.collect(
+            from: header.memberBlock.members,
+            ownerType: header.qualifiedName,
+            typeAliases: aliases,
+            converter: context.converter
+        )
+        properties[header.qualifiedName, default: []].formUnion(found)
+        for member in header.memberBlock.members {
+            collectPropertiesFromDecl(
+                member.decl,
+                parentPrefix: header.qualifiedName,
+                aliases: aliases,
+                context: context,
+                into: &properties
+            )
+        }
+    }
+}
+
 private enum SameTypeMemberCollector {
     static func collect(
         from members: MemberBlockItemListSyntax,
         ownerType: String,
+        typeAliases: [String: String] = [:],
         converter: SourceLocationConverter
     ) -> Set<String> {
         var result: Set<String> = []
-        collectMembers(members, ownerType: ownerType, converter: converter, into: &result)
+        collectMembers(members, ownerType: ownerType, typeAliases: typeAliases, converter: converter, into: &result)
         return result
     }
 
     private static func collectMembers(
         _ members: MemberBlockItemListSyntax,
         ownerType: String,
+        typeAliases: [String: String],
         converter: SourceLocationConverter,
         into result: inout Set<String>
     ) {
         for item in members {
             if let variable = item.decl.as(VariableDeclSyntax.self) {
-                collectVariable(variable, ownerType: ownerType, converter: converter, into: &result)
+                collectVariable(variable, ownerType: ownerType, typeAliases: typeAliases, converter: converter, into: &result)
             } else if let ifConfig = item.decl.as(IfConfigDeclSyntax.self) {
                 for clause in ifConfig.clauses {
                     if case .decls(let nested) = clause.elements {
-                        collectMembers(nested, ownerType: ownerType, converter: converter, into: &result)
+                        collectMembers(nested, ownerType: ownerType, typeAliases: typeAliases, converter: converter, into: &result)
                     }
                 }
             }
@@ -361,16 +512,22 @@ private enum SameTypeMemberCollector {
     private static func collectVariable(
         _ variable: VariableDeclSyntax,
         ownerType: String,
+        typeAliases: [String: String],
         converter: SourceLocationConverter,
         into result: inout Set<String>
     ) {
         for binding in variable.bindings {
             let matchesType = SameTypeInstanceTracker.matchesOwnerType(
                 binding.typeAnnotation?.type,
-                ownerType: ownerType
+                ownerType: ownerType,
+                typeAliases: typeAliases
             )
             let matchesInit = binding.initializer.map {
-                SameTypeInstanceTracker.isSameTypeInitializer($0.value, ownerType: ownerType)
+                SameTypeInstanceTracker.isSameTypeInitializer(
+                    $0.value,
+                    ownerType: ownerType,
+                    typeAliases: typeAliases
+                )
             } ?? false
             guard matchesType || matchesInit else { continue }
             for (name, _) in PatternNameExtractor.names(from: binding.pattern, converter: converter) {
@@ -420,11 +577,17 @@ enum TypeFragmentBuilder {
             excluding: [header.qualifiedName, shortName]
         )
         let defaultAccess = defaultMemberAccess(for: header)
-        let sameTypeMemberNames = SameTypeMemberCollector.collect(
-            from: header.memberBlock.members,
-            ownerType: header.qualifiedName,
-            converter: context.converter
-        )
+        let sameTypeMemberNames: Set<String>
+        if localTypeScope == nil {
+            sameTypeMemberNames = context.sameTypePropertiesByType[header.qualifiedName] ?? []
+        } else {
+            sameTypeMemberNames = SameTypeMemberCollector.collect(
+                from: header.memberBlock.members,
+                ownerType: header.qualifiedName,
+                typeAliases: context.typeAliases,
+                converter: context.converter
+            )
+        }
         let scope = MemberScope(
             ownerKey: key,
             defaultAccess: defaultAccess,
@@ -545,6 +708,7 @@ enum TypeFragmentBuilder {
                 ownerKey: scope.ownerKey,
                 defaultAccess: scope.defaultAccess,
                 sameTypeMemberNames: scope.sameTypeMemberNames,
+                localScope: scope.localTypeScope,
                 context: context,
                 members: &members,
                 accumulator: &accumulator
@@ -673,6 +837,7 @@ private enum PropertyMemberExtractor {
         ownerKey: TypeKey,
         defaultAccess: AccessLevel,
         sameTypeMemberNames: Set<String>,
+        localScope: LocalTypeScope?,
         context: ExtractionContext,
         members: inout TypeMemberAccumulator,
         accumulator: inout DeclarationAccumulator
@@ -712,7 +877,8 @@ private enum PropertyMemberExtractor {
                             name: name,
                             ownerType: ownerKey.qualifiedName,
                             line: line,
-                            isStatic: true
+                            isStatic: true,
+                            localScope: localScope
                         )
                     )
                 }
@@ -750,10 +916,14 @@ private enum PropertyMemberExtractor {
         let propertyName = propertyNames.first ?? "_"
         if let initializer = binding.initializer?.value {
             var state = UsageScopeState(
-                ownerType: ownerKey.qualifiedName,
+                owner: UsageOwnerContext(
+                    ownerType: ownerKey.qualifiedName,
+                    isStaticContext: signature.isStatic,
+                    sameTypeMemberNames: sameTypeMemberNames,
+                    typeAliases: context.typeAliases
+                ),
                 parameters: [],
-                converter: context.converter,
-                sameTypeMemberNames: sameTypeMemberNames
+                converter: context.converter
             )
             UsageExprScanner.scanRead(initializer, state: &state)
             let refs = state.memberReferences()
@@ -1037,12 +1207,15 @@ enum CallableFinalizer {
         let usageResult = UsageScanner.scan(
             statements: statements,
             parameters: descriptor.signature.parameters,
-            ownerType: descriptor.ownerKey?.qualifiedName,
-            isStatic: descriptor.signature.isStatic,
+            owner: UsageOwnerContext(
+                ownerType: descriptor.ownerKey?.qualifiedName,
+                isStaticContext: descriptor.signature.isStatic,
+                sameTypeMemberNames: descriptor.sameTypeMemberNames,
+                typeAliases: context.typeAliases
+            ),
             controlFlow: controlResult,
             converter: context.converter,
-            outerShadows: outerShadows,
-            sameTypeMemberNames: descriptor.sameTypeMemberNames
+            outerShadows: outerShadows
         )
         return makeResult(descriptor: descriptor, controlFlow: controlResult.node, usageResult: usageResult)
     }
@@ -1078,13 +1251,17 @@ enum CallableFinalizer {
                 converter: context.converter
             )
             let controlResult = ControlFlowLowerer.lower(statements: body.statements, context: loweringCtx)
-            let usageResult = UsageScanner.scanAccessor(
+            let usageResult = UsageAccessorScanner.scanAccessor(
                 accessor,
                 parameters: descriptor.signature.parameters,
-                ownerType: descriptor.ownerKey?.qualifiedName,
+                owner: UsageOwnerContext(
+                    ownerType: descriptor.ownerKey?.qualifiedName,
+                    isStaticContext: descriptor.signature.isStatic,
+                    sameTypeMemberNames: descriptor.sameTypeMemberNames,
+                    typeAliases: context.typeAliases
+                ),
                 controlFlow: controlResult,
-                converter: context.converter,
-                sameTypeMemberNames: descriptor.sameTypeMemberNames
+                converter: context.converter
             )
             recordReadParams(
                 descriptor.signature.parameters,

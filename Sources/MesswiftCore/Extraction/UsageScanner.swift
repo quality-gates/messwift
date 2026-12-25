@@ -33,11 +33,59 @@ struct MemberSignatureBuffer {
     var curried: [String: Set<CallSignature>] = [:]
     var literalCurried: [String: Set<LiteralCurriedArity>] = [:]
     var curriedStatic: [String: Set<CallSignature>] = [:]
+
+    mutating func recordCurried(
+        name: String,
+        signature: CallSignature,
+        literalKind: CurriedLiteralKind?
+    ) {
+        if let literalKind {
+            literalCurried[name, default: []].insert(
+                LiteralCurriedArity(signature: signature, literalKind: literalKind)
+            )
+        } else {
+            curried[name, default: []].insert(signature)
+        }
+        curriedStatic[name, default: []].insert(
+            CallSignature(labels: [.unlabeled], dispatch: .staticOnly)
+        )
+    }
+
+    func toReferences(read: Set<String>, called: Set<String>) -> TypeMemberReferences {
+        TypeMemberReferences(
+            readMemberNames: read,
+            calledMemberNames: called,
+            calledMemberSignatures: self.called,
+            curriedMemberSignatures: curried,
+            literalCurriedMemberSignatures: literalCurried,
+            curriedStaticMemberSignatures: curriedStatic
+        )
+    }
+}
+
+struct UsageOwnerContext {
+    let ownerType: String?
+    let isStaticContext: Bool
+    let sameTypeMemberNames: Set<String>
+    let typeAliases: [String: String]
+
+    var selfDispatchKind: CallDispatchKind { isStaticContext ? .staticOnly : .instance }
+
+    init(
+        ownerType: String? = nil,
+        isStaticContext: Bool = false,
+        sameTypeMemberNames: Set<String> = [],
+        typeAliases: [String: String] = [:]
+    ) {
+        self.ownerType = ownerType
+        self.isStaticContext = isStaticContext
+        self.sameTypeMemberNames = sameTypeMemberNames
+        self.typeAliases = typeAliases
+    }
 }
 
 struct UsageScopeState {
-    let ownerType: String?
-    let sameTypeMemberNames: Set<String>
+    let owner: UsageOwnerContext
     let converter: SourceLocationConverter
     var scopes: [[String: ScopeEntry]]
     var sameTypes: SameTypeScopeStack
@@ -50,15 +98,18 @@ struct UsageScopeState {
     var memberSignatures = MemberSignatureBuffer()
     var captureOuterOnly = false
 
+    var ownerType: String? { owner.ownerType }
+    var isStaticContext: Bool { owner.isStaticContext }
+    var sameTypeMemberNames: Set<String> { owner.sameTypeMemberNames }
+    var typeAliases: [String: String] { owner.typeAliases }
+
     init(
-        ownerType: String?,
+        owner: UsageOwnerContext,
         parameters: [ParameterFacts],
         converter: SourceLocationConverter,
-        outerShadows: Set<String> = [],
-        sameTypeMemberNames: Set<String> = []
+        outerShadows: Set<String> = []
     ) {
-        self.ownerType = ownerType
-        self.sameTypeMemberNames = sameTypeMemberNames
+        self.owner = owner
         self.converter = converter
         self.scopes = [[:]]
         self.sameTypes = SameTypeScopeStack()
@@ -86,7 +137,11 @@ struct UsageScopeState {
                 )
             )
             scopes[0][param.name] = .bindings([index])
-            if SameTypeInstanceTracker.matchesOwnerType(param.typeName, ownerType: ownerType) {
+            if SameTypeInstanceTracker.matchesOwnerType(
+                param.typeName,
+                ownerType: owner.ownerType,
+                typeAliases: owner.typeAliases
+            ) {
                 sameTypes.set(param.name, isSameType: true)
             }
         }
@@ -193,6 +248,14 @@ struct UsageScopeState {
         readMemberNames.insert(name)
     }
 
+    mutating func markLabeledMethodRef(
+        _ name: String,
+        signature: CallSignature
+    ) {
+        calledMemberNames.insert(name)
+        memberSignatures.called[name, default: []].insert(signature)
+    }
+
     mutating func markTypeMemberCall(
         name: String,
         qualifiedName: String,
@@ -229,16 +292,7 @@ struct UsageScopeState {
             )
         )
         calledMemberNames.insert(name)
-        if let literalKind {
-            memberSignatures.literalCurried[name, default: []].insert(
-                LiteralCurriedArity(signature: signature, literalKind: literalKind)
-            )
-        } else {
-            memberSignatures.curried[name, default: []].insert(signature)
-        }
-        memberSignatures.curriedStatic[name, default: []].insert(
-            CallSignature(argumentCount: 1, labels: [.unlabeled])
-        )
+        memberSignatures.recordCurried(name: name, signature: signature, literalKind: literalKind)
     }
 
     mutating func markCall(
@@ -305,27 +359,7 @@ struct UsageScopeState {
     }
 
     func memberReferences() -> TypeMemberReferences {
-        TypeMemberReferences(
-            readMemberNames: readMemberNames,
-            calledMemberNames: calledMemberNames,
-            calledMemberSignatures: memberSignatures.called,
-            curriedMemberSignatures: memberSignatures.curried,
-            literalCurriedMemberSignatures: memberSignatures.literalCurried,
-            curriedStaticMemberSignatures: memberSignatures.curriedStatic
-        )
-    }
-
-    func buildResult(
-        wrappedField: String?,
-        emptyCatchLines: [Int],
-        loopCountHits: [LoopCountHit]
-    ) -> UsageScanResult {
-        UsageResultBuilder.build(
-            from: self,
-            wrappedField: wrappedField,
-            emptyCatchLines: emptyCatchLines,
-            loopCountHits: loopCountHits
-        )
+        memberSignatures.toReferences(read: readMemberNames, called: calledMemberNames)
     }
 
     func resolve(_ name: String) -> ScopeEntry? {
@@ -478,76 +512,8 @@ private enum ScopeBranchMerger {
     }
 }
 
-enum UsageScanner {
-    static func scan(
-        statements: CodeBlockItemListSyntax,
-        parameters: [ParameterFacts],
-        ownerType: String?,
-        isStatic: Bool,
-        controlFlow: ControlFlowResult,
-        converter: SourceLocationConverter,
-        outerShadows: Set<String> = [],
-        sameTypeMemberNames: Set<String> = []
-    ) -> UsageScanResult {
-        var state = UsageScopeState(
-            ownerType: ownerType,
-            parameters: parameters,
-            converter: converter,
-            outerShadows: outerShadows,
-            sameTypeMemberNames: sameTypeMemberNames
-        )
-        state.pushScope()
-        scanStatements(statements, state: &state)
-        state.popScope()
-
-        let wrapped = AccessorDetector.detectWrappedField(
-            statements: statements,
-            parameters: parameters,
-            ownerType: ownerType,
-            isStatic: isStatic
-        )
-        return state.buildResult(
-            wrappedField: wrapped,
-            emptyCatchLines: controlFlow.emptyCatchLines,
-            loopCountHits: controlFlow.loopCountHits
-        )
-    }
-
-    static func scanAccessor(
-        _ accessor: AccessorDeclSyntax,
-        parameters: [ParameterFacts],
-        ownerType: String?,
-        controlFlow: ControlFlowResult,
-        converter: SourceLocationConverter,
-        sameTypeMemberNames: Set<String> = []
-    ) -> UsageScanResult {
-        var state = UsageScopeState(
-            ownerType: ownerType,
-            parameters: parameters,
-            converter: converter,
-            sameTypeMemberNames: sameTypeMemberNames
-        )
-        scanAccessor(accessor, state: &state)
-        return state.buildResult(
-            wrappedField: nil,
-            emptyCatchLines: controlFlow.emptyCatchLines,
-            loopCountHits: controlFlow.loopCountHits
-        )
-    }
-
-    static func scanStatements(
-        _ statements: CodeBlockItemListSyntax,
-        state: inout UsageScopeState
-    ) {
-        for item in statements {
-            hoistBlockDecl(item, state: &state)
-        }
-        for item in statements {
-            scanItem(item, state: &state)
-        }
-    }
-
-    private static func hoistBlockDecl(_ item: CodeBlockItemSyntax, state: inout UsageScopeState) {
+private enum BlockDeclHoister {
+    static func hoist(_ item: CodeBlockItemSyntax, state: inout UsageScopeState) {
         guard case .decl(let decl) = item.item else { return }
         if let fn = decl.as(FunctionDeclSyntax.self) {
             state.declareShadow(name: SyntaxHelpers.normalizedIdentifier(fn.name.text))
@@ -555,7 +521,61 @@ enum UsageScanner {
         }
         if let localType = localTypeDeclName(of: decl) {
             state.sameTypes.shadowType(localType)
+            return
         }
+        if let ifConfig = decl.as(IfConfigDeclSyntax.self) {
+            hoistExhaustiveIfConfigDecls(ifConfig, state: &state)
+        }
+    }
+
+    private static func hoistExhaustiveIfConfigDecls(
+        _ ifConfig: IfConfigDeclSyntax,
+        state: inout UsageScopeState
+    ) {
+        let (fnNames, typeNames) = collectExhaustiveHoistedDecls(ifConfig)
+        for fnName in fnNames {
+            state.declareShadow(name: fnName)
+        }
+        for typeName in typeNames {
+            state.sameTypes.shadowType(typeName)
+        }
+    }
+
+    private static func collectExhaustiveHoistedDecls(
+        _ ifConfig: IfConfigDeclSyntax
+    ) -> (functions: Set<String>, types: Set<String>) {
+        guard ifConfig.clauses.contains(where: { $0.poundKeyword.tokenKind == .poundElse }) else {
+            return ([], [])
+        }
+        var fnIntersection: Set<String>?
+        var typeIntersection: Set<String>?
+        for clause in ifConfig.clauses {
+            let (fns, types) = collectDirectHoistedDecls(in: clause)
+            fnIntersection = fnIntersection?.intersection(fns) ?? fns
+            typeIntersection = typeIntersection?.intersection(types) ?? types
+        }
+        return (fnIntersection ?? [], typeIntersection ?? [])
+    }
+
+    private static func collectDirectHoistedDecls(
+        in clause: IfConfigClauseSyntax
+    ) -> (functions: Set<String>, types: Set<String>) {
+        guard case .statements(let statements) = clause.elements else { return ([], []) }
+        var functions: Set<String> = []
+        var types: Set<String> = []
+        for item in statements {
+            guard case .decl(let decl) = item.item else { continue }
+            if let fn = decl.as(FunctionDeclSyntax.self) {
+                functions.insert(SyntaxHelpers.normalizedIdentifier(fn.name.text))
+            } else if let localType = localTypeDeclName(of: decl) {
+                types.insert(localType)
+            } else if let nestedIf = decl.as(IfConfigDeclSyntax.self) {
+                let (nestedFns, nestedTypes) = collectExhaustiveHoistedDecls(nestedIf)
+                functions.formUnion(nestedFns)
+                types.formUnion(nestedTypes)
+            }
+        }
+        return (functions, types)
     }
 
     private static func localTypeDeclName(of decl: DeclSyntax) -> String? {
@@ -566,6 +586,29 @@ enum UsageScanner {
         if let alias = decl.as(TypeAliasDeclSyntax.self) { return SyntaxHelpers.normalizedIdentifier(alias.name.text) }
         return nil
     }
+}
+
+enum UsageAccessorScanner {
+    static func scanAccessor(
+        _ accessor: AccessorDeclSyntax,
+        parameters: [ParameterFacts],
+        owner: UsageOwnerContext,
+        controlFlow: ControlFlowResult,
+        converter: SourceLocationConverter
+    ) -> UsageScanResult {
+        var state = UsageScopeState(
+            owner: owner,
+            parameters: parameters,
+            converter: converter
+        )
+        scanAccessor(accessor, state: &state)
+        return UsageResultBuilder.build(
+            from: state,
+            wrappedField: nil,
+            emptyCatchLines: controlFlow.emptyCatchLines,
+            loopCountHits: controlFlow.loopCountHits
+        )
+    }
 
     static func scanAccessorBlock(
         _ accessorBlock: AccessorBlockSyntax?,
@@ -575,7 +618,7 @@ enum UsageScanner {
         switch accessorBlock.accessors {
         case .getter(let stmts):
             state.pushScope()
-            scanStatements(stmts, state: &state)
+            UsageScanner.scanStatements(stmts, state: &state)
             state.popScope()
         case .accessors(let list):
             for accessor in list {
@@ -588,7 +631,7 @@ enum UsageScanner {
         guard let body = accessor.body else { return }
         state.pushScope()
         declareAccessorImplicitParam(for: accessor, state: &state)
-        scanStatements(body.statements, state: &state)
+        UsageScanner.scanStatements(body.statements, state: &state)
         state.popScope()
     }
 
@@ -609,6 +652,52 @@ enum UsageScanner {
             state.declareShadow(name: "oldValue")
         default:
             break
+        }
+    }
+}
+
+enum UsageScanner {
+    static func scan(
+        statements: CodeBlockItemListSyntax,
+        parameters: [ParameterFacts],
+        owner: UsageOwnerContext,
+        controlFlow: ControlFlowResult,
+        converter: SourceLocationConverter,
+        outerShadows: Set<String> = []
+    ) -> UsageScanResult {
+        var state = UsageScopeState(
+            owner: owner,
+            parameters: parameters,
+            converter: converter,
+            outerShadows: outerShadows
+        )
+        state.pushScope()
+        scanStatements(statements, state: &state)
+        state.popScope()
+
+        let wrapped = AccessorDetector.detectWrappedField(
+            statements: statements,
+            parameters: parameters,
+            ownerType: owner.ownerType,
+            isStatic: owner.isStaticContext
+        )
+        return UsageResultBuilder.build(
+            from: state,
+            wrappedField: wrapped,
+            emptyCatchLines: controlFlow.emptyCatchLines,
+            loopCountHits: controlFlow.loopCountHits
+        )
+    }
+
+    static func scanStatements(
+        _ statements: CodeBlockItemListSyntax,
+        state: inout UsageScopeState
+    ) {
+        for item in statements {
+            BlockDeclHoister.hoist(item, state: &state)
+        }
+        for item in statements {
+            scanItem(item, state: &state)
         }
     }
 
@@ -854,7 +943,8 @@ enum UsageControlScanner {
             let isSameType = SameTypeInstanceTracker.matchesOwnerType(
                 forStmt.typeAnnotation?.type,
                 ownerType: state.ownerType,
-                sameTypes: state.sameTypes
+                sameTypes: state.sameTypes,
+                typeAliases: state.typeAliases
             )
             for (name, line) in PatternNameExtractor.names(from: forStmt.pattern, converter: state.converter) {
                 state.declareLocal(name: name, line: line, isLoopVariable: true)
@@ -1126,10 +1216,16 @@ enum UsageExprScanner {
         if let ref = expr.as(DeclReferenceExprSyntax.self) {
             let raw = ref.baseName.text
             if raw != "_" {
-                state.markIdentifierRead(
-                    SyntaxHelpers.normalizedIdentifier(raw),
-                    isEscaped: raw.hasPrefix("`")
-                )
+                let name = SyntaxHelpers.normalizedIdentifier(raw)
+                if let explicitLabels = CallArgumentExtractor.explicitDeclLabels(from: ref.argumentNames),
+                   state.resolve(name) == nil {
+                    state.markLabeledMethodRef(
+                        name,
+                        signature: CallSignature(labels: explicitLabels, dispatch: state.owner.selfDispatchKind)
+                    )
+                    return
+                }
+                state.markIdentifierRead(name, isEscaped: raw.hasPrefix("`"))
             }
             return
         }
@@ -1264,16 +1360,38 @@ enum UsageMemberScanner {
     static func scanMemberAccess(_ member: MemberAccessExprSyntax, state: inout UsageScopeState) {
         guard let base = member.base else { return }
         let name = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
+        let explicitLabels = CallArgumentExtractor.explicitDeclLabels(from: member.declName.argumentNames)
         if isSelfReference(base, state: state) {
-            state.markSelfFieldRead(name)
+            if let explicitLabels {
+                state.markLabeledMethodRef(
+                    name,
+                    signature: CallSignature(labels: explicitLabels, dispatch: state.owner.selfDispatchKind)
+                )
+            } else {
+                state.markSelfFieldRead(name)
+            }
             return
         }
         if isSelfTypeReference(base, state: state) {
-            state.markTypeMemberRead(name)
+            if let explicitLabels {
+                state.markLabeledMethodRef(
+                    name,
+                    signature: CallSignature(labels: explicitLabels, dispatch: .any)
+                )
+            } else {
+                state.markTypeMemberRead(name)
+            }
             return
         }
         if SameTypeInstanceTracker.isSameTypeExpr(base, state: state) {
-            state.markTypeMemberRead(name)
+            if let explicitLabels {
+                state.markLabeledMethodRef(
+                    name,
+                    signature: CallSignature(labels: explicitLabels, dispatch: .instance)
+                )
+            } else {
+                state.markTypeMemberRead(name)
+            }
         }
         UsageExprScanner.scanRead(base, state: &state)
     }
@@ -1309,13 +1427,14 @@ enum UsageMemberScanner {
         if let ref = unwrapped.as(DeclReferenceExprSyntax.self) {
             let raw = ref.baseName.text
             let name = SyntaxHelpers.normalizedIdentifier(raw)
+            let effectiveLabels = CallArgumentExtractor.explicitDeclLabels(from: ref.argumentNames) ?? signature.labels
             state.markCall(
                 name: name,
                 qualifiedName: name,
                 line: line,
                 isSelfCall: false,
                 isUnqualified: true,
-                signature: signature,
+                signature: CallSignature(labels: effectiveLabels, dispatch: state.owner.selfDispatchKind),
                 isEscaped: raw.hasPrefix("`")
             )
             return
@@ -1345,11 +1464,13 @@ enum UsageMemberScanner {
         }
         let name = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
         let qualified = SameTypeInstanceTracker.normalizedQualifiedName(of: ExprSyntax(member))
+        let effectiveLabels = CallArgumentExtractor.explicitDeclLabels(from: member.declName.argumentNames)
+            ?? signature.labels
         state.markCurriedTypeMemberCall(
             name: name,
             qualifiedName: qualified,
             line: line,
-            signature: signature,
+            signature: CallSignature(labels: effectiveLabels, dispatch: .instance),
             literalKind: ExprUnwrapper.curriedLiteralKind(for: receiverArg, state: state)
         )
         UsageExprScanner.scanRead(receiverArg, state: &state)
@@ -1363,6 +1484,8 @@ enum UsageMemberScanner {
         state: inout UsageScopeState
     ) {
         let name = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
+        let effectiveLabels = CallArgumentExtractor.explicitDeclLabels(from: member.declName.argumentNames)
+            ?? signature.labels
         if let base = member.base, isSelfReference(base, state: state) {
             state.markCall(
                 name: name,
@@ -1370,17 +1493,27 @@ enum UsageMemberScanner {
                 line: line,
                 isSelfCall: true,
                 isUnqualified: false,
-                signature: signature
+                signature: CallSignature(labels: effectiveLabels, dispatch: state.owner.selfDispatchKind)
             )
             return
         }
         let qualified = SameTypeInstanceTracker.normalizedQualifiedName(of: ExprSyntax(member))
         if let base = member.base, isSelfTypeReference(base, state: state) {
-            state.markTypeMemberCall(name: name, qualifiedName: qualified, line: line, signature: signature)
+            state.markTypeMemberCall(
+                name: name,
+                qualifiedName: qualified,
+                line: line,
+                signature: CallSignature(labels: effectiveLabels, dispatch: .staticOnly)
+            )
             return
         }
         if let base = member.base, SameTypeInstanceTracker.isSameTypeExpr(base, state: state) {
-            state.markTypeMemberCall(name: name, qualifiedName: qualified, line: line, signature: signature)
+            state.markTypeMemberCall(
+                name: name,
+                qualifiedName: qualified,
+                line: line,
+                signature: CallSignature(labels: effectiveLabels, dispatch: .instance)
+            )
             UsageExprScanner.scanRead(base, state: &state)
             return
         }
@@ -1390,7 +1523,7 @@ enum UsageMemberScanner {
             line: line,
             isSelfCall: false,
             isUnqualified: false,
-            signature: signature
+            signature: CallSignature(labels: effectiveLabels, dispatch: .any)
         )
         if let base = member.base {
             UsageExprScanner.scanRead(base, state: &state)
@@ -1422,7 +1555,8 @@ enum UsageMemberScanner {
         SameTypeInstanceTracker.matchesOwnerType(
             SameTypeInstanceTracker.normalizedQualifiedName(of: expr),
             ownerType: state.ownerType,
-            sameTypes: state.sameTypes
+            sameTypes: state.sameTypes,
+            typeAliases: state.typeAliases
         )
     }
 }

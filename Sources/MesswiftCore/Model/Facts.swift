@@ -116,6 +116,7 @@ public struct ParameterFacts: Sendable, Hashable {
     public let hasDefaultValue: Bool
     public let isVariadic: Bool
     let externalLabel: String?
+    let acceptsClosure: Bool
 
     public init(name: String, line: Int, isWildcard: Bool, isInOut: Bool) {
         self.name = name
@@ -126,6 +127,7 @@ public struct ParameterFacts: Sendable, Hashable {
         self.hasDefaultValue = false
         self.isVariadic = false
         self.externalLabel = nil
+        self.acceptsClosure = true
     }
 
     init(
@@ -136,7 +138,8 @@ public struct ParameterFacts: Sendable, Hashable {
         typeName: String?,
         hasDefaultValue: Bool = false,
         isVariadic: Bool = false,
-        externalLabel: String? = nil
+        externalLabel: String? = nil,
+        acceptsClosure: Bool = true
     ) {
         self.name = name
         self.line = line
@@ -146,6 +149,7 @@ public struct ParameterFacts: Sendable, Hashable {
         self.hasDefaultValue = hasDefaultValue
         self.isVariadic = isVariadic
         self.externalLabel = externalLabel
+        self.acceptsClosure = acceptsClosure
     }
 }
 
@@ -399,13 +403,52 @@ enum CallArgumentLabel: Sendable, Hashable {
     case trailingClosure
 }
 
-struct CallSignature: Sendable, Hashable {
-    let argumentCount: Int
-    let labels: [CallArgumentLabel]?
+enum CallDispatchKind: Sendable, Hashable {
+    case any
+    case instance
+    case staticOnly
+}
 
-    init(argumentCount: Int, labels: [CallArgumentLabel]? = nil) {
-        self.argumentCount = argumentCount
+struct CallSignature: Sendable, Hashable {
+    let labels: [CallArgumentLabel]
+    let dispatch: CallDispatchKind
+
+    var argumentCount: Int { labels.count }
+
+    init(labels: [CallArgumentLabel], dispatch: CallDispatchKind = .any) {
         self.labels = labels
+        self.dispatch = dispatch
+    }
+}
+
+enum TypeAliasPathResolver {
+    static func resolve(_ typeName: String, aliases: [String: String]) -> String {
+        guard !aliases.isEmpty else { return typeName }
+        var current = typeName
+        var seen: Set<String> = [current]
+        for _ in 0..<8 {
+            guard let next = step(current, aliases: aliases), seen.insert(next).inserted else {
+                break
+            }
+            current = next
+        }
+        return current
+    }
+
+    private static func step(_ typeName: String, aliases: [String: String]) -> String? {
+        if let direct = aliases[typeName], direct != "<function>" {
+            return direct
+        }
+        let parts = typeName.split(separator: ".").map(String.init)
+        guard parts.count > 1 else { return nil }
+        for prefixLength in stride(from: parts.count - 1, through: 1, by: -1) {
+            let prefix = parts[0..<prefixLength].joined(separator: ".")
+            if let target = aliases[prefix], target != "<function>" {
+                let tail = parts[prefixLength...].joined(separator: ".")
+                return "\(target).\(tail)"
+            }
+        }
+        return nil
     }
 }
 
@@ -679,12 +722,28 @@ public struct GlobalVarFacts: Sendable, Hashable {
     public let ownerType: String?
     public let line: Int
     public let isStatic: Bool
+    let localScope: LocalTypeScope?
 
     public init(name: String, ownerType: String?, line: Int, isStatic: Bool) {
         self.name = name
         self.ownerType = ownerType
         self.line = line
         self.isStatic = isStatic
+        self.localScope = nil
+    }
+
+    init(
+        name: String,
+        ownerType: String?,
+        line: Int,
+        isStatic: Bool,
+        localScope: LocalTypeScope?
+    ) {
+        self.name = name
+        self.ownerType = ownerType
+        self.line = line
+        self.isStatic = isStatic
+        self.localScope = localScope
     }
 }
 
@@ -724,6 +783,7 @@ public struct FileReferenceFacts: Sendable, Hashable {
     public let typeQualifiedCalls: Set<String>
     let referencedMemberSites: [String: Set<CallSiteFact>]
     let typeQualifiedCallSites: [String: Set<CallSiteFact>]
+    let mutatedQualifiedMemberOffsets: [String: Set<Int>]
 
     public init(
         mutatedIdentifiers: Set<String> = [],
@@ -739,6 +799,7 @@ public struct FileReferenceFacts: Sendable, Hashable {
         self.typeQualifiedCalls = typeQualifiedCalls
         self.referencedMemberSites = [:]
         self.typeQualifiedCallSites = [:]
+        self.mutatedQualifiedMemberOffsets = [:]
     }
 
     init(
@@ -748,7 +809,8 @@ public struct FileReferenceFacts: Sendable, Hashable {
         referencedPropertyNames: Set<String> = [],
         typeQualifiedCalls: Set<String> = [],
         referencedMemberSites: [String: Set<CallSiteFact>],
-        typeQualifiedCallSites: [String: Set<CallSiteFact>]
+        typeQualifiedCallSites: [String: Set<CallSiteFact>],
+        mutatedQualifiedMemberOffsets: [String: Set<Int>] = [:]
     ) {
         self.mutatedIdentifiers = mutatedIdentifiers
         self.mutatedQualifiedMembers = mutatedQualifiedMembers
@@ -757,6 +819,7 @@ public struct FileReferenceFacts: Sendable, Hashable {
         self.typeQualifiedCalls = typeQualifiedCalls
         self.referencedMemberSites = referencedMemberSites
         self.typeQualifiedCallSites = typeQualifiedCallSites
+        self.mutatedQualifiedMemberOffsets = mutatedQualifiedMemberOffsets
     }
 }
 
@@ -773,6 +836,7 @@ public struct FileFacts: Sendable, Hashable {
     public let typeQualifiedCalls: Set<String>
     let referencedMemberSites: [String: Set<CallSiteFact>]
     let typeQualifiedCallSites: [String: Set<CallSiteFact>]
+    let mutatedQualifiedMemberOffsets: [String: Set<Int>]
     public let typeAliasTargets: [String: String]
     public let privateTypeAliasTargets: [String: String]
 
@@ -798,6 +862,7 @@ public struct FileFacts: Sendable, Hashable {
         self.typeQualifiedCalls = references.typeQualifiedCalls
         self.referencedMemberSites = references.referencedMemberSites
         self.typeQualifiedCallSites = references.typeQualifiedCallSites
+        self.mutatedQualifiedMemberOffsets = references.mutatedQualifiedMemberOffsets
         self.typeAliasTargets = typeAliasTargets
         self.privateTypeAliasTargets = privateTypeAliasTargets
     }

@@ -5,6 +5,24 @@ struct ExtractionContext {
     let module: String
     let converter: SourceLocationConverter
     let effectiveLOC: EffectiveLOC
+    let typeAliases: [String: String]
+    let sameTypePropertiesByType: [String: Set<String>]
+
+    init(
+        path: String,
+        module: String,
+        converter: SourceLocationConverter,
+        effectiveLOC: EffectiveLOC,
+        typeAliases: [String: String] = [:],
+        sameTypePropertiesByType: [String: Set<String>] = [:]
+    ) {
+        self.path = path
+        self.module = module
+        self.converter = converter
+        self.effectiveLOC = effectiveLOC
+        self.typeAliases = typeAliases
+        self.sameTypePropertiesByType = sameTypePropertiesByType
+    }
 }
 
 enum SyntaxHelpers {
@@ -89,7 +107,8 @@ enum SyntaxHelpers {
                 typeName: TypeAliasExtractor.namedType(from: param.type),
                 hasDefaultValue: param.defaultValue != nil,
                 isVariadic: param.ellipsis != nil,
-                externalLabel: externalLabel
+                externalLabel: externalLabel,
+                acceptsClosure: !TypeAliasExtractor.isNonClosureParameterType(param.type)
             )
         }
     }
@@ -177,7 +196,10 @@ enum PropertyWrapperAttributeScanner {
 }
 
 enum CallArgumentExtractor {
-    static func signature(of call: FunctionCallExprSyntax) -> CallSignature {
+    static func signature(
+        of call: FunctionCallExprSyntax,
+        dispatch: CallDispatchKind = .any
+    ) -> CallSignature {
         var labels: [CallArgumentLabel] = []
         for arg in call.arguments {
             if let label = arg.label?.text {
@@ -190,9 +212,22 @@ enum CallArgumentExtractor {
             labels.append(.trailingClosure)
         }
         for extra in call.additionalTrailingClosures {
-            labels.append(.named(SyntaxHelpers.normalizedIdentifier(extra.label.text)))
+            let raw = extra.label.text
+            if raw == "_" {
+                labels.append(.unlabeled)
+            } else {
+                labels.append(.named(SyntaxHelpers.normalizedIdentifier(raw)))
+            }
         }
-        return CallSignature(argumentCount: labels.count, labels: labels)
+        return CallSignature(labels: labels, dispatch: dispatch)
+    }
+
+    static func explicitDeclLabels(from argumentNames: DeclNameArgumentsSyntax?) -> [CallArgumentLabel]? {
+        guard let argumentNames else { return nil }
+        return argumentNames.arguments.map { arg in
+            let raw = arg.name.text
+            return raw == "_" ? .unlabeled : .named(SyntaxHelpers.normalizedIdentifier(raw))
+        }
     }
 
     static func singleUnlabeledArgument(of call: FunctionCallExprSyntax) -> ExprSyntax? {

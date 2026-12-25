@@ -66,6 +66,8 @@ enum DesignStructureRules {
                 for global in file.globals {
                     if shouldReportGlobal(
                         global,
+                        in: file,
+                        project: project,
                         reportImmutable: reportImmutable,
                         mutatedGlobals: mutatedGlobals,
                         mutatedStatics: mutatedStatics
@@ -115,6 +117,8 @@ enum DesignStructureRules {
 
     private static func shouldReportGlobal(
         _ global: GlobalVarFacts,
+        in file: FileFacts,
+        project: ProjectFacts,
         reportImmutable: Bool,
         mutatedGlobals: Set<String>,
         mutatedStatics: Set<String>
@@ -122,10 +126,58 @@ enum DesignStructureRules {
         if reportImmutable {
             return true
         }
-        if let owner = global.ownerType {
-            return mutatedStatics.contains("\(owner).\(global.name)")
-                || mutatedStatics.contains("Self.\(global.name)")
+        guard let owner = global.ownerType else {
+            return mutatedGlobals.contains(global.name)
         }
-        return mutatedGlobals.contains(global.name)
+        let qualifiedKey = "\(owner).\(global.name)"
+        if let localScope = global.localScope {
+            if !file.mutatedQualifiedMemberOffsets.isEmpty {
+                let offsets = file.mutatedQualifiedMemberOffsets[qualifiedKey] ?? []
+                return offsets.contains { offset in
+                    localScope.enclosingBlockRange.contains(offset)
+                        && !localScope.excludedSiblingRanges.contains { $0.contains(offset) }
+                }
+            }
+            return mutatedStatics.contains(qualifiedKey)
+        }
+        return hasUnshadowedStaticMutation(
+            qualifiedKey: qualifiedKey,
+            owner: owner,
+            in: project,
+            module: file.module,
+            mutatedStatics: mutatedStatics
+        )
+    }
+
+    private static func hasUnshadowedStaticMutation(
+        qualifiedKey: String,
+        owner: String,
+        in project: ProjectFacts,
+        module: String,
+        mutatedStatics: Set<String>
+    ) -> Bool {
+        let filesWithOffsets = project.files.filter {
+            $0.module == module && !$0.mutatedQualifiedMemberOffsets.isEmpty
+        }
+        guard !filesWithOffsets.isEmpty else {
+            return mutatedStatics.contains(qualifiedKey)
+        }
+        let ownerComponents = Set(owner.split(separator: ".").map(String.init))
+        for file in filesWithOffsets {
+            let offsets = file.mutatedQualifiedMemberOffsets[qualifiedKey] ?? []
+            guard !offsets.isEmpty else { continue }
+            let localShadowRanges = project.types.compactMap { type -> Range<Int>? in
+                guard type.primarySpan.file == file.path,
+                      ownerComponents.contains(type.name),
+                      let localScope = type.localTypeScope else {
+                    return nil
+                }
+                return localScope.shadowRange
+            }
+            if offsets.contains(where: { offset in !localShadowRanges.contains { $0.contains(offset) } }) {
+                return true
+            }
+        }
+        return false
     }
 }

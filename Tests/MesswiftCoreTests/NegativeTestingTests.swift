@@ -1511,3 +1511,239 @@ private func makeNegTempDir() throws -> URL {
         "UnusedFormalParameter:.inner@52",
     ])
 }
+
+@Test func overloadSignatureMatchingRunsInPolynomialTimeForManyDefaultedParameters() throws {
+    let params = (0..<32).map { "_ p\($0): Int = 0" }.joined(separator: ", ")
+    let args = (0..<16).map { "\($0)" }.joined(separator: ", ")
+    let source = """
+    struct HugeDefaults {
+        private func run(\(params), tail: Int) {
+            _ = tail
+        }
+        func run(\(params), other: Int) {
+            _ = other
+        }
+        func enter() {
+            run(\(args), other: 1)
+        }
+    }
+    """
+
+    let loaded = try RulesetLoader.load(spec: "unusedcode/UnusedPrivateMethod")
+    let report = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/HugeDefaults.swift", source: source)],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.map { "\($0.rule):\($0.typeName).\($0.methodName)@\($0.beginLine)" } == [
+        "UnusedPrivateMethod:HugeDefaults.run@2",
+    ])
+}
+
+@Test func localAndRelativeNestedStaticMutationsIsolateDeclarations() throws {
+    let source = """
+    func mutateLocalA() {
+        struct Local { static var flag = 0 }
+        Local.flag = 1
+    }
+
+    func keepLocalBImmutable() {
+        struct Local { static var flag = 0 }
+    }
+
+    struct Host {
+        func run() {
+            struct Local {
+                static var flag = 0
+                static func bump() { Self.flag = 1 }
+            }
+            Local.bump()
+        }
+    }
+
+    enum Outer {
+        enum Middle {
+            enum `Inner` { static var flag = 0 }
+        }
+
+        static func update() {
+            Middle.`Inner`.flag = 1
+        }
+    }
+    """
+
+    let loaded = try RulesetLoader.load(spec: "design")
+    let report = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/LocalAndRelativeMutations.swift", source: source)],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.map { "\($0.rule)@\($0.beginLine)" } == [
+        "GlobalVariable@2",
+        "GlobalVariable@13",
+        "GlobalVariable@22",
+    ])
+}
+
+@Test func inheritanceQualifiedAliasesAndSameTypeAliasesAndExtensionsResolveReceivers() throws {
+    let source = """
+    class Base {
+        fileprivate func ping() {}
+    }
+    final class Child: Base {}
+    func useChild(_ child: Child) { child.ping() }
+
+    struct AliasContainer {
+        struct Inner {
+            fileprivate static func ping() {}
+        }
+    }
+    typealias ContainerAlias = AliasContainer
+    func useQualifiedAlias() {
+        struct Inner {
+            fileprivate static func ping() {}
+        }
+        ContainerAlias.Inner.ping()
+    }
+
+    typealias PairAlias = AliasPair
+    struct AliasPair {
+        private let secret = 1
+        private func helper() -> Int { 1 }
+        static func use(_ lhs: PairAlias) -> Int {
+            lhs.secret + lhs.helper()
+        }
+    }
+
+    final class SplitItem {
+        private let secret = 1
+        private func helper() -> Int { 1 }
+        var other: SplitItem?
+    }
+    extension SplitItem {
+        func show() -> Int {
+            guard let other else { return 0 }
+            return other.secret + other.helper()
+        }
+    }
+    """
+
+    let loaded = try RulesetLoader.load(spec: "unusedcode")
+    let report = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/InheritanceAliasesExtensions.swift", source: source)],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.map { "\($0.typeName).\($0.methodName)@\($0.beginLine)" } == [
+        "Inner.ping@15",
+    ])
+}
+
+@Test func nestedNonExhaustiveIfConfigForwardConditionalFunctionsAndExhaustiveFileReceiversWork() throws {
+    let source = """
+    struct NestedBox {
+        fileprivate static func ping() {}
+    }
+
+    func runNestedNonExhaustive() {
+        #if FEATURE
+        #if DEBUG
+        struct NestedBox { fileprivate static func ping() {} }
+        #else
+        struct NestedBox { fileprivate static func ping() {} }
+        #endif
+        #endif
+        NestedBox.ping()
+    }
+
+    func forwardConditionalShadow() {
+        print(1)
+        #if DEBUG
+        func print(_ x: Int) { _ = x }
+        #else
+        func print(_ x: Int) { _ = x }
+        #endif
+    }
+
+    struct BranchA { fileprivate func ping() {} }
+    struct BranchB { fileprivate func ping() {} }
+
+    func useMergedReceiver() {
+        #if DEBUG
+        let value = BranchA()
+        #else
+        let value = BranchA()
+        #endif
+        value.ping()
+    }
+    """
+
+    let loaded = try RulesetLoader.load(spec: "design,unusedcode")
+    let report = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/ConditionalEdgeCases.swift", source: source)],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.map { "\($0.rule):\($0.typeName).\($0.methodName)@\($0.beginLine)" } == [
+        "UnusedPrivateMethod:BranchB.ping@26",
+    ])
+}
+
+@Test func trailingClosuresLabeledMethodReferencesAndStaticVsInstanceOverloadsResolveAccurately() throws {
+    let source = """
+    struct TrailingClosureOverloads {
+        private func f(_ a: () -> Void, _ b: () -> Void) {
+            a()
+            b()
+        }
+        func f() {}
+        func run() {
+            f {} _: {}
+        }
+    }
+
+    struct LabeledMethodRefs {
+        private func loop(x: Int) {
+            if x > 0 { loop(x: x - 1) }
+        }
+        private func loop(y: Int) { _ = y }
+        func takeRef() -> (Int) -> Void {
+            self.loop(y:)
+        }
+
+        private func curried(x: Int) { _ = x }
+        func curried() {}
+        func invokeCurried() {
+            LabeledMethodRefs.curried(x:)(self)(1)
+        }
+    }
+
+    struct TrailingVsInt {
+        private func loop(dead: Int) {
+            if dead > 0 { loop(dead: dead - 1) }
+        }
+        func loop(_ body: () -> Void) { body() }
+        func run() { loop {} }
+    }
+
+    struct StaticVsInstance {
+        private func ping(_ x: Int) {
+            if x > 0 { ping(x - 1) }
+        }
+        static func ping(_ x: Int) { _ = x }
+        func use() { StaticVsInstance.ping(1) }
+    }
+    """
+
+    let loaded = try RulesetLoader.load(spec: "unusedcode")
+    let report = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/OverloadDispatchAndClosures.swift", source: source)],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.map { "\($0.typeName).\($0.methodName)@\($0.beginLine)" } == [
+        "LabeledMethodRefs.loop@13",
+        "TrailingVsInt.loop@29",
+        "StaticVsInstance.ping@37",
+    ])
+}
