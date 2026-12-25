@@ -13,6 +13,7 @@ struct FileReferenceSummary {
 struct FileWalkScope {
     var enclosingType: String?
     var selfShadowed = false
+    var localBindingOffsets: [String: Int] = [:]
 }
 
 enum FileReferenceScanner {
@@ -104,7 +105,7 @@ enum FileReferenceScanner {
         if let member = node.as(MemberAccessExprSyntax.self) {
             let name = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
             let offset = member.declName.positionAfterSkippingLeadingTrivia.utf8Offset
-            let site = CallReferenceScanner.directCallSite(for: member, offset: offset)
+            let site = CallReferenceScanner.directCallSite(for: member, offset: offset, scope: scope)
             summary.referencedMemberNames.insert(name)
             summary.referencedMemberSites[name, default: []].insert(site)
             if site.argumentCount == nil {
@@ -136,10 +137,14 @@ enum FileReferenceScanner {
     private static func updatedScope(for node: Syntax, current: FileWalkScope) -> FileWalkScope {
         if let typeName = declaredTypeName(of: node) {
             let qualified = current.enclosingType.map { "\($0).\(typeName)" } ?? typeName
-            return FileWalkScope(enclosingType: qualified, selfShadowed: false)
+            return FileWalkScope(enclosingType: qualified, selfShadowed: false, localBindingOffsets: [:])
         }
         if !current.selfShadowed, SelfShadowScanner.nodeShadowsSelf(node) {
-            return FileWalkScope(enclosingType: current.enclosingType, selfShadowed: true)
+            return FileWalkScope(
+                enclosingType: current.enclosingType,
+                selfShadowed: true,
+                localBindingOffsets: current.localBindingOffsets
+            )
         }
         return current
     }
@@ -236,6 +241,11 @@ private enum FileScopeWalker {
             if SelfShadowScanner.patternBindsEscapedSelf(binding.pattern) {
                 scope.selfShadowed = true
             }
+            SelfShadowScanner.recordBindingOffsets(
+                from: binding.pattern,
+                initializer: binding.initializer?.value,
+                into: &scope
+            )
             if let accessorBlock = binding.accessorBlock {
                 FileReferenceScanner.walk(Syntax(accessorBlock), scope: scope, into: &summary)
             }
@@ -377,16 +387,69 @@ private enum FileClauseScopeWalker {
     }
 }
 
+private enum ReceiverOriginResolver {
+    static func originOffset(
+        for base: ExprSyntax?,
+        offset: Int,
+        scope: FileWalkScope
+    ) -> Int? {
+        guard let base else { return nil }
+        let unwrapped = unwrapReceiver(base)
+        if let ref = unwrapped.as(DeclReferenceExprSyntax.self) {
+            return scope.localBindingOffsets[SyntaxHelpers.normalizedIdentifier(ref.baseName.text)]
+        }
+        if let call = unwrapped.as(FunctionCallExprSyntax.self),
+           isConstructorReceiver(call.calledExpression) {
+            return offset
+        }
+        return nil
+    }
+
+    private static func unwrapReceiver(_ expr: ExprSyntax) -> ExprSyntax {
+        var current = ExprUnwrapper.unwrapParentheses(expr)
+        while true {
+            if let opt = current.as(OptionalChainingExprSyntax.self) {
+                current = ExprUnwrapper.unwrapParentheses(opt.expression)
+            } else if let forced = current.as(ForceUnwrapExprSyntax.self) {
+                current = ExprUnwrapper.unwrapParentheses(forced.expression)
+            } else {
+                return current
+            }
+        }
+    }
+
+    private static func isConstructorReceiver(_ expr: ExprSyntax) -> Bool {
+        let unwrapped = ExprUnwrapper.unwrapParentheses(expr)
+        if CallReferenceScanner.qualifiedTypePrefix(of: unwrapped) != nil {
+            return true
+        }
+        if let member = unwrapped.as(MemberAccessExprSyntax.self),
+           SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text) == "init",
+           let base = member.base {
+            return CallReferenceScanner.qualifiedTypePrefix(of: base) != nil
+        }
+        return false
+    }
+}
+
 private enum CallReferenceScanner {
-    static func directCallSite(for member: MemberAccessExprSyntax, offset: Int) -> CallSiteFact {
+    static func directCallSite(
+        for member: MemberAccessExprSyntax,
+        offset: Int,
+        scope: FileWalkScope
+    ) -> CallSiteFact {
         let isTypeQualified = member.base.flatMap(qualifiedTypePrefix(of:)) != nil
+        let receiverOrigin = isTypeQualified
+            ? nil
+            : ReceiverOriginResolver.originOffset(for: member.base, offset: offset, scope: scope)
         guard let innerCall = enclosingDirectCall(of: Syntax(member)) else {
             return CallSiteFact(
                 offset: offset,
                 argumentCount: nil,
                 curriedArgumentCount: nil,
-                isLiteralCurriedReceiver: false,
-                isTypeQualified: isTypeQualified
+                literalCurriedKind: nil,
+                isTypeQualified: isTypeQualified,
+                receiverOriginOffset: receiverOrigin
             )
         }
         let argCount = callArgumentCount(innerCall)
@@ -395,8 +458,9 @@ private enum CallReferenceScanner {
             offset: offset,
             argumentCount: argCount,
             curriedArgumentCount: curried?.argumentCount,
-            isLiteralCurriedReceiver: curried?.isLiteralReceiver ?? false,
-            isTypeQualified: isTypeQualified
+            literalCurriedKind: curried?.literalKind,
+            isTypeQualified: isTypeQualified,
+            receiverOriginOffset: receiverOrigin
         )
     }
 
@@ -417,14 +481,14 @@ private enum CallReferenceScanner {
 
     private static func enclosingCurriedCallInfo(
         for innerCall: FunctionCallExprSyntax
-    ) -> (argumentCount: Int, isLiteralReceiver: Bool)? {
+    ) -> (argumentCount: Int, literalKind: CurriedLiteralKind?)? {
         guard let receiver = singleUnlabeledArgument(of: innerCall),
               let outerCall = enclosingDirectCall(of: Syntax(innerCall)) else {
             return nil
         }
         return (
             argumentCount: callArgumentCount(outerCall),
-            isLiteralReceiver: !ExprUnwrapper.canBeCurriedReceiver(receiver)
+            literalKind: ExprUnwrapper.curriedLiteralKind(for: receiver)
         )
     }
 
@@ -478,13 +542,13 @@ private enum CallReferenceScanner {
                 offset: offset,
                 argumentCount: callArgumentCount(call),
                 curriedArgumentCount: curried?.argumentCount,
-                isLiteralCurriedReceiver: curried?.isLiteralReceiver ?? false,
+                literalCurriedKind: curried?.literalKind,
                 isTypeQualified: true
             )
         )
     }
 
-    private static func qualifiedTypePrefix(of expr: ExprSyntax) -> String? {
+    static func qualifiedTypePrefix(of expr: ExprSyntax) -> String? {
         let unwrapped = ExprUnwrapper.unwrapParentheses(expr)
         if let ref = unwrapped.as(DeclReferenceExprSyntax.self) {
             let name = SyntaxHelpers.normalizedIdentifier(ref.baseName.text)
@@ -503,6 +567,45 @@ private enum CallReferenceScanner {
 }
 
 private enum SelfShadowScanner {
+    static func recordBindingOffsets(
+        from pattern: PatternSyntax,
+        initializer: ExprSyntax?,
+        into scope: inout FileWalkScope
+    ) {
+        let aliasOffset: Int?
+        if let initializer,
+           let ref = ExprUnwrapper.unwrapParentheses(initializer).as(DeclReferenceExprSyntax.self) {
+            aliasOffset = scope.localBindingOffsets[SyntaxHelpers.normalizedIdentifier(ref.baseName.text)]
+        } else {
+            aliasOffset = nil
+        }
+        collectBindingOffsets(from: pattern, overrideOffset: aliasOffset, into: &scope.localBindingOffsets)
+    }
+
+    private static func collectBindingOffsets(
+        from pattern: PatternSyntax,
+        overrideOffset: Int?,
+        into offsets: inout [String: Int]
+    ) {
+        if let ident = pattern.as(IdentifierPatternSyntax.self) {
+            let raw = ident.identifier.text
+            if raw != "_" {
+                let name = SyntaxHelpers.normalizedIdentifier(raw)
+                offsets[name] = overrideOffset ?? ident.identifier.positionAfterSkippingLeadingTrivia.utf8Offset
+            }
+            return
+        }
+        if let tuple = pattern.as(TuplePatternSyntax.self) {
+            for element in tuple.elements {
+                collectBindingOffsets(from: element.pattern, overrideOffset: nil, into: &offsets)
+            }
+            return
+        }
+        if let binding = pattern.as(ValueBindingPatternSyntax.self) {
+            collectBindingOffsets(from: binding.pattern, overrideOffset: overrideOffset, into: &offsets)
+        }
+    }
+
     static func nodeShadowsSelf(_ node: Syntax) -> Bool {
         if let fn = node.as(FunctionDeclSyntax.self) {
             return parametersBindEscapedSelf(fn.signature.parameterClause)

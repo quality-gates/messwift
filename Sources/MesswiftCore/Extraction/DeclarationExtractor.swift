@@ -387,10 +387,10 @@ enum TypeFragmentBuilder {
                 references: TypeReferenceSummary(
                     readMemberNames: members.readMemberNames,
                     calledMemberNames: members.calledMemberNames,
-                    initializerReferences: members.initializerReferences
+                    initializerReferences: members.initializerReferences,
+                    localTypeScope: localTypeScope
                 )
-            ),
-            localTypeScope: localTypeScope
+            )
         )
         accumulator.typeFragments.append(fragment)
     }

@@ -217,10 +217,10 @@ public enum TypeMerger {
                 references: TypeReferenceSummary(
                     readMemberNames: readMemberNames,
                     calledMemberNames: calledMemberNames,
-                    initializerReferences: initializerReferences
+                    initializerReferences: initializerReferences,
+                    localTypeScope: primary.localTypeScope
                 )
-            ),
-            localTypeScope: primary.localTypeScope
+            )
         )
     }
 

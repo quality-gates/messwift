@@ -142,10 +142,11 @@ enum UnusedFieldEvaluator {
 
 private struct SiteMatchContext {
     let method: FunctionFacts
+    let ownerType: TypeFacts
     let allowedRange: Range<Int>?
     let shadowedRanges: [Range<Int>]
     let checkArity: Bool
-    let allowLiteralCurried: Bool
+    let hasStaticOneArgOverload: Bool
 }
 
 private struct PrivateMethodCallLookup {
@@ -203,15 +204,23 @@ private struct PrivateMethodCallLookup {
         }
     }
 
-    func allowsLiteralCurried(for method: FunctionFacts, on type: TypeFacts) -> Bool {
-        if type.inheritedTypes.contains(where: { $0.hasPrefix("ExpressibleBy") }) {
-            return true
-        }
-        return !type.methods.contains {
+    func hasStaticOneArgOverload(for method: FunctionFacts, on type: TypeFacts) -> Bool {
+        type.methods.contains {
             $0.name == method.name
                 && $0.signature.isStatic
                 && UnusedMethodEvaluator.argumentCountMatches(1, for: $0)
         }
+    }
+
+    func allowsCurried(
+        literalKind: CurriedLiteralKind?,
+        hasStaticOneArgOverload: Bool,
+        on type: TypeFacts
+    ) -> Bool {
+        guard let literalKind, hasStaticOneArgOverload else {
+            return true
+        }
+        return literalKind.matchesConformance(in: type.inheritedTypes)
     }
 
     private func hasMatchingSite(
@@ -235,7 +244,7 @@ private struct PrivateMethodCallLookup {
         if let allowedRange = context.allowedRange, !allowedRange.contains(site.offset) {
             return false
         }
-        if site.isTypeQualified, context.shadowedRanges.contains(where: { $0.contains(site.offset) }) {
+        if isExcludedByShadowedRange(site, shadowedRanges: context.shadowedRanges) {
             return false
         }
         if let range = context.method.byteOffsetRange, range.contains(site.offset) {
@@ -244,9 +253,28 @@ private struct PrivateMethodCallLookup {
         return true
     }
 
+    private func isExcludedByShadowedRange(
+        _ site: CallSiteFact,
+        shadowedRanges: [Range<Int>]
+    ) -> Bool {
+        for shadowed in shadowedRanges where shadowed.contains(site.offset) {
+            if site.isTypeQualified {
+                return true
+            }
+            if let origin = site.receiverOriginOffset, shadowed.contains(origin) {
+                return true
+            }
+        }
+        return false
+    }
+
     private func effectiveArgumentCount(for site: CallSiteFact, context: SiteMatchContext) -> Int? {
         let useCurried = !context.method.signature.isStatic
-            && (!site.isLiteralCurriedReceiver || context.allowLiteralCurried)
+            && allowsCurried(
+                literalKind: site.literalCurriedKind,
+                hasStaticOneArgOverload: context.hasStaticOneArgOverload,
+                on: context.ownerType
+            )
         return (useCurried ? site.curriedArgumentCount : nil) ?? site.argumentCount
     }
 }
@@ -343,14 +371,15 @@ enum UnusedMethodEvaluator {
         lookup: PrivateMethodCallLookup
     ) -> Bool {
         let hasOverloads = type.methods.count(where: { $0.name == method.name }) > 1
-        let allowLiteralCurried = lookup.allowsLiteralCurried(for: method, on: type)
+        let hasStaticOneArg = lookup.hasStaticOneArgOverload(for: method, on: type)
         if protocolMethods.contains(method.name)
             || isReferencedExternallyInType(
                 method,
                 excludingMethodAt: methodIndex,
                 hasOverloads: hasOverloads,
-                allowLiteralCurried: allowLiteralCurried,
-                on: type
+                hasStaticOneArg: hasStaticOneArg,
+                on: type,
+                lookup: lookup
             ) {
             return true
         }
@@ -361,10 +390,11 @@ enum UnusedMethodEvaluator {
         }
         let matchContext = SiteMatchContext(
             method: method,
+            ownerType: type,
             allowedRange: allowedRange,
             shadowedRanges: shadowedRanges,
             checkArity: hasOverloads,
-            allowLiteralCurried: allowLiteralCurried
+            hasStaticOneArgOverload: hasStaticOneArg
         )
         if lookup.hasExternalTypeCall("\(type.name).\(method.name)", inFile: method.span.file, context: matchContext)
             || lookup.hasExternalTypeCall("\(shortTypeName).\(method.name)", inFile: method.span.file, context: matchContext) {
@@ -381,14 +411,17 @@ enum UnusedMethodEvaluator {
         _ method: FunctionFacts,
         excludingMethodAt excludedIndex: Int,
         hasOverloads: Bool,
-        allowLiteralCurried: Bool,
-        on type: TypeFacts
+        hasStaticOneArg: Bool,
+        on type: TypeFacts,
+        lookup: PrivateMethodCallLookup
     ) -> Bool {
         if callableReferencesMethod(
             type.initializerReferences,
             method: method,
             checkArity: hasOverloads,
-            allowLiteralCurried: allowLiteralCurried
+            hasStaticOneArg: hasStaticOneArg,
+            on: type,
+            lookup: lookup
         ) {
             return true
         }
@@ -397,7 +430,9 @@ enum UnusedMethodEvaluator {
                 other.usage.memberReferences,
                 method: method,
                 checkArity: hasOverloads,
-                allowLiteralCurried: allowLiteralCurried
+                hasStaticOneArg: hasStaticOneArg,
+                on: type,
+                lookup: lookup
             ) {
                 return true
             }
@@ -407,7 +442,9 @@ enum UnusedMethodEvaluator {
                 accessor.usage.memberReferences,
                 method: method,
                 checkArity: hasOverloads,
-                allowLiteralCurried: allowLiteralCurried
+                hasStaticOneArg: hasStaticOneArg,
+                on: type,
+                lookup: lookup
             )
         }
     }
@@ -416,7 +453,9 @@ enum UnusedMethodEvaluator {
         _ refs: TypeMemberReferences,
         method: FunctionFacts,
         checkArity: Bool,
-        allowLiteralCurried: Bool
+        hasStaticOneArg: Bool,
+        on type: TypeFacts,
+        lookup: PrivateMethodCallLookup
     ) -> Bool {
         if refs.readMemberNames.contains(method.name) {
             return true
@@ -424,14 +463,22 @@ enum UnusedMethodEvaluator {
         guard refs.calledMemberNames.contains(method.name) else {
             return false
         }
-        guard checkArity else { return true }
+        guard checkArity, refs.hasAnyRecordedArities(for: method.name) else {
+            return true
+        }
         var combined = refs.calledMemberArities[method.name] ?? []
         if method.signature.isStatic {
             combined.formUnion(refs.curriedStaticMemberArities[method.name] ?? [])
         } else {
             combined.formUnion(refs.curriedMemberArities[method.name] ?? [])
-            if allowLiteralCurried {
-                combined.formUnion(refs.literalCurriedMemberArities[method.name] ?? [])
+            for item in refs.literalCurriedMemberArities[method.name] ?? [] {
+                if lookup.allowsCurried(
+                    literalKind: item.literalKind,
+                    hasStaticOneArgOverload: hasStaticOneArg,
+                    on: type
+                ) {
+                    combined.insert(item.argumentCount)
+                }
             }
         }
         return combined.contains { argumentCountMatches($0, for: method) }

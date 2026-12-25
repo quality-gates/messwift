@@ -561,6 +561,13 @@ private func makeNegTempDir() throws -> URL {
         private func ping(_ x: Int) { _ = x }
         static func test() { LiteralCurriedHost.ping(1)() }
     }
+
+    struct StringLiteralMixedHost: ExpressibleByStringLiteral {
+        init(stringLiteral value: String) { _ = value }
+        private static func ping(_ x: Int) -> () -> Int { { x } }
+        private func ping() -> Int { 0 }
+        static let result = StringLiteralMixedHost.ping(1)()
+    }
     """
 
     let loaded = try RulesetLoader.load(spec: "unusedcode")
@@ -581,6 +588,7 @@ private func makeNegTempDir() throws -> URL {
         "InitializerCurriedTarget.inst@20",
         "MixedStaticInstanceOverload.ping@26",
         "LiteralCurriedHost.ping@33",
+        "StringLiteralMixedHost.ping@40",
     ])
 }
 
@@ -656,6 +664,26 @@ private func makeNegTempDir() throws -> URL {
             Local.ping()
         }
     }
+
+    func innerInstanceCallsInsideShadowingBlock() {
+        struct Local {
+            fileprivate func ping() {}
+        }
+        do {
+            struct Local {
+                fileprivate func ping() {}
+            }
+            Local().ping()
+        }
+        do {
+            struct Local {
+                fileprivate func ping() {}
+            }
+            let inner = Local()
+            inner.ping()
+        }
+        _ = Local.self
+    }
     """
 
     let loaded = try RulesetLoader.load(spec: "unusedcode")
@@ -668,9 +696,54 @@ private func makeNegTempDir() throws -> URL {
         "Local.ping@13",
         "Local.pong@27",
         "Local.ping@34",
+        "Local.ping@74",
     ])
+    let makeRefs = TypeMemberReferences.init
     let makeMembers = TypeMembers.init
-    _ = makeMembers([], [], [], [], [], [], [], false, TypeMemberReferences())
+    let span = SourceSpan(file: "Manual.swift", beginLine: 1, endLine: 3, effectiveLines: 3)
+    let key = TypeKey(module: "Manual", qualifiedName: "ManualHost")
+    let privateMethod = FunctionFacts(
+        name: "ping",
+        ownerType: "ManualHost",
+        ownerKey: key,
+        kind: .method,
+        span: span,
+        signature: FunctionSignatureFacts(
+            access: .private,
+            isStatic: false,
+            isOverride: false,
+            hasBody: true,
+            returnCount: 0,
+            parameters: []
+        ),
+        controlFlow: .empty,
+        usage: FunctionUsageFacts()
+    )
+    let manualMembers = makeMembers([], [privateMethod], [], [], [], [], [], false, makeRefs([], ["ping"]))
+    let manualType = TypeFacts(
+        key: key,
+        name: "ManualHost",
+        kind: .structDecl,
+        access: .internal,
+        primarySpan: span,
+        allSpans: [span],
+        members: manualMembers
+    )
+    let manualProject = ProjectFacts(
+        files: [],
+        types: [manualType],
+        allFunctions: [privateMethod],
+        mutatedGlobalsByModule: [:],
+        mutatedStaticMembersByModule: [:],
+        protocolMethodsByProtocol: [:],
+        referencedMembersByFile: [:]
+    )
+    let unusedMethodRule = try #require(loaded.rules.first { $0.descriptor.name == "UnusedPrivateMethod" })
+    if case .project(let evaluate) = unusedMethodRule.evaluator {
+        #expect(evaluate(manualProject, unusedMethodRule.context).isEmpty)
+    } else {
+        Issue.record("Expected project evaluator for UnusedPrivateMethod")
+    }
 }
 
 @Test func escapedSelfAndUnderscoreBindingsAreTrackedWithoutFalseGlobalMutations() throws {
@@ -732,10 +805,17 @@ private func makeNegTempDir() throws -> URL {
         }
     }
 
+    enum CatchPairError: Error { case pair(Int, MutableBox) }
+
     struct ForCaseAndSwitchPatternHost {
         static var switchCount = 0
+        static var catchCount = 0
         fileprivate static func target() -> Int { 1 }
         private static func next(_ value: inout Int) -> Int {
+            value += 1
+            return value
+        }
+        private static func catchNext(_ value: inout Int) -> Int {
             value += 1
             return value
         }
@@ -747,6 +827,13 @@ private func makeNegTempDir() throws -> URL {
                 _ = self
             default:
                 break
+            }
+            do {
+                throw CatchPairError.pair(1, box)
+            } catch CatchPairError.pair(catchNext(&self.catchCount), let `self`) {
+                _ = self
+            } catch {
+                _ = error
             }
         }
     }
@@ -783,6 +870,7 @@ private func makeNegTempDir() throws -> URL {
     #expect(report.violations.filter { $0.rule == "GlobalVariable" }.map(\.description) == [
         "Avoid using the mutable global variable CaptureInitializerMutationHost.count.",
         "Avoid using the mutable global variable ForCaseAndSwitchPatternHost.switchCount.",
+        "Avoid using the mutable global variable ForCaseAndSwitchPatternHost.catchCount.",
     ])
     #expect(report.violations.filter { $0.rule != "GlobalVariable" }.map { "\($0.rule)@\($0.beginLine):\($0.description)" } == [
         "UnusedPrivateField@6:Avoid unused private fields such as '_'.",
@@ -790,7 +878,7 @@ private func makeNegTempDir() throws -> URL {
         "UnusedFormalParameter@31:Avoid unused parameters such as 'self'.",
         "UnusedLocalVariable@36:Avoid unused local variables such as 'self'.",
         "UnusedLocalVariable@37:Avoid unused local variables such as '_'.",
-        "UnusedPrivateMethod@86:Avoid unused private methods such as '_'.",
+        "UnusedPrivateMethod@100:Avoid unused private methods such as '_'.",
     ])
 }
 

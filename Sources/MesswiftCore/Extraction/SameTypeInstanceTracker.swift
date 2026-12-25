@@ -63,32 +63,39 @@ enum ExprUnwrapper {
         return current
     }
 
-    static func canBeCurriedReceiver(_ expr: ExprSyntax, state: UsageScopeState? = nil) -> Bool {
+    static func curriedLiteralKind(
+        for expr: ExprSyntax,
+        state: UsageScopeState? = nil
+    ) -> CurriedLiteralKind? {
         let unwrapped = unwrapParentheses(expr)
         if let state, SameTypeInstanceTracker.isSameTypeExpr(unwrapped, state: state) {
-            return true
+            return nil
         }
-        if isLiteralReceiver(unwrapped) {
-            return false
+        if let kind = literalKind(of: unwrapped) {
+            return kind
         }
         if let state, let ref = unwrapped.as(DeclReferenceExprSyntax.self) {
             let name = SyntaxHelpers.normalizedIdentifier(ref.baseName.text)
-            if state.resolve(name) != nil {
-                return state.sameTypes.contains(name)
+            if state.resolve(name) != nil, !state.sameTypes.contains(name) {
+                return .nonLiteral
             }
         }
-        return true
+        return nil
     }
 
-    private static func isLiteralReceiver(_ expr: ExprSyntax) -> Bool {
-        expr.is(IntegerLiteralExprSyntax.self)
-            || expr.is(FloatLiteralExprSyntax.self)
-            || expr.is(StringLiteralExprSyntax.self)
-            || expr.is(BooleanLiteralExprSyntax.self)
-            || expr.is(NilLiteralExprSyntax.self)
-            || expr.is(ArrayExprSyntax.self)
-            || expr.is(DictionaryExprSyntax.self)
-            || expr.is(ClosureExprSyntax.self)
+    private static let literalKindsBySyntax: [SyntaxKind: CurriedLiteralKind] = [
+        .integerLiteralExpr: .integer,
+        .floatLiteralExpr: .float,
+        .stringLiteralExpr: .string,
+        .booleanLiteralExpr: .boolean,
+        .nilLiteralExpr: .nilLiteral,
+        .arrayExpr: .array,
+        .dictionaryExpr: .dictionary,
+        .closureExpr: .nonLiteral,
+    ]
+
+    private static func literalKind(of expr: ExprSyntax) -> CurriedLiteralKind? {
+        literalKindsBySyntax[expr.kind]
     }
 
     private static func singleUnlabeledElement(of expr: ExprSyntax) -> ExprSyntax? {

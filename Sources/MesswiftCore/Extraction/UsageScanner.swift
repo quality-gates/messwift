@@ -40,7 +40,7 @@ struct UsageScopeState {
     var calledMemberNames: Set<String>
     var calledMemberArities: [String: Set<Int>]
     var curriedMemberArities: [String: Set<Int>]
-    var literalCurriedMemberArities: [String: Set<Int>]
+    var literalCurriedMemberArities: [String: Set<LiteralCurriedArity>]
     var curriedStaticMemberArities: [String: Set<Int>]
     var captureOuterOnly = false
 
@@ -211,7 +211,7 @@ struct UsageScopeState {
         qualifiedName: String,
         line: Int,
         argumentCount: Int,
-        isLiteralReceiver: Bool
+        literalKind: CurriedLiteralKind?
     ) {
         appendCall(
             CallFact(
@@ -223,8 +223,10 @@ struct UsageScopeState {
             )
         )
         calledMemberNames.insert(name)
-        if isLiteralReceiver {
-            literalCurriedMemberArities[name, default: []].insert(argumentCount)
+        if let literalKind {
+            literalCurriedMemberArities[name, default: []].insert(
+                LiteralCurriedArity(argumentCount: argumentCount, literalKind: literalKind)
+            )
         } else {
             curriedMemberArities[name, default: []].insert(argumentCount)
         }
@@ -841,6 +843,7 @@ enum UsageControlScanner {
         var declaredInCatch: Set<String> = []
         for item in items {
             if let pattern = item.pattern {
+                UsageDeclScanner.scanPatternExpressions(pattern, state: &state)
                 for (name, line) in PatternNameExtractor.names(from: pattern, converter: state.converter) {
                     if declaredInCatch.insert(name).inserted {
                         state.declareLocal(name: name, line: line, isLoopVariable: false)
@@ -1277,7 +1280,7 @@ enum UsageMemberScanner {
             qualifiedName: qualified,
             line: line,
             argumentCount: argumentCount,
-            isLiteralReceiver: !ExprUnwrapper.canBeCurriedReceiver(receiverArg, state: state)
+            literalKind: ExprUnwrapper.curriedLiteralKind(for: receiverArg, state: state)
         )
         UsageExprScanner.scanRead(receiverArg, state: &state)
         return true
