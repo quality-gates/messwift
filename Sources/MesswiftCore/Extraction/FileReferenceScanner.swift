@@ -136,7 +136,9 @@ enum FileReferenceScanner {
         if let decl = node.as(EnumDeclSyntax.self) { return SyntaxHelpers.normalizedIdentifier(decl.name.text) }
         if let decl = node.as(ActorDeclSyntax.self) { return SyntaxHelpers.normalizedIdentifier(decl.name.text) }
         if let decl = node.as(ProtocolDeclSyntax.self) { return SyntaxHelpers.normalizedIdentifier(decl.name.text) }
-        if let decl = node.as(ExtensionDeclSyntax.self) { return decl.extendedType.trimmedDescription }
+        if let decl = node.as(ExtensionDeclSyntax.self) {
+            return TypeAliasExtractor.namedType(from: decl.extendedType) ?? decl.extendedType.trimmedDescription
+        }
         return nil
     }
 }

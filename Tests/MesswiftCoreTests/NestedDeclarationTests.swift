@@ -42,7 +42,6 @@ private func analyzeNested(_ source: String, ruleset: String = "codesize,design,
 
     let violations = try analyzeNested(source)
 
-    // Nested inner() gets its own complexity, parameter list, unused params, unused local, debug call, and empty catch
     #expect(violations.contains { $0.rule == "ExcessiveParameterList" && $0.functionName == "inner" })
     #expect(violations.contains { $0.rule == "CyclomaticComplexity" && $0.functionName == "inner" })
     #expect(violations.contains { $0.rule == "EmptyCatchBlock" && $0.functionName == "inner" })
@@ -57,7 +56,6 @@ private func analyzeNested(_ source: String, ruleset: String = "codesize,design,
     #expect(deadInnerHits.count == 1)
     #expect(deadInnerHits.first?.functionName == "inner")
 
-    // Outer captures remain marked read; truly dead outer bindings still fire
     let outerLocalHits = violations.filter {
         $0.rule == "UnusedLocalVariable" && $0.functionName == "outer"
     }

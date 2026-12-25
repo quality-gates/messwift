@@ -138,7 +138,7 @@ enum SameTypeInstanceTracker {
         }
         if let member = unwrapped.as(MemberAccessExprSyntax.self) {
             let leaf = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
-            guard let base = member.base else { return leaf }
+            guard let base = member.base else { return ".\(leaf)" }
             return "\(normalizedQualifiedName(of: base)).\(leaf)"
         }
         return unwrapped.trimmedDescription

@@ -163,6 +163,7 @@ public enum TypeMerger {
         var calledMemberNames: Set<String> = []
         var initializerReadMemberNames: Set<String> = []
         var initializerCalledMemberNames: Set<String> = []
+        var initializerCalledMemberArities: [String: Set<Int>] = [:]
         var synthesized = false
 
         for fragment in fragments {
@@ -177,6 +178,9 @@ public enum TypeMerger {
             calledMemberNames.formUnion(fragment.calledMemberNames)
             initializerReadMemberNames.formUnion(fragment.initializerReadMemberNames)
             initializerCalledMemberNames.formUnion(fragment.initializerCalledMemberNames)
+            for (name, arities) in fragment.initializerCalledMemberArities {
+                initializerCalledMemberArities[name, default: []].formUnion(arities)
+            }
             synthesized = synthesized || fragment.conformsToSynthesizedProtocol
         }
 
@@ -216,7 +220,8 @@ public enum TypeMerger {
                     readMemberNames: readMemberNames,
                     calledMemberNames: calledMemberNames,
                     initializerReadMemberNames: initializerReadMemberNames,
-                    initializerCalledMemberNames: initializerCalledMemberNames
+                    initializerCalledMemberNames: initializerCalledMemberNames,
+                    initializerCalledMemberArities: initializerCalledMemberArities
                 )
             )
         )
@@ -272,11 +277,20 @@ public enum TypeMerger {
             aggregates.referencedMembersByFile[file.path, default: []].formUnion(fileRefs)
             aggregates.referencedPropertiesByFile[file.path, default: []].formUnion(filePropRefs)
         }
-        aggregates.protocolMethodsByProtocol = buildProtocolMethods(from: types)
+        aggregates.protocolMethodsByProtocol = ProtocolMethodResolver.build(from: types)
         return aggregates
     }
 
-    private static func buildProtocolMethods(from types: [TypeFacts]) -> [ProtocolKey: Set<String>] {
+    private static func enclosingPrefix(of qualifiedName: String) -> String {
+        guard let dot = qualifiedName.lastIndex(of: ".") else {
+            return ""
+        }
+        return String(qualifiedName[..<dot])
+    }
+}
+
+private enum ProtocolMethodResolver {
+    static func build(from types: [TypeFacts]) -> [ProtocolKey: Set<String>] {
         var directMethods: [ProtocolKey: Set<String>] = [:]
         var inherits: [ProtocolKey: Set<String>] = [:]
         for type in types where type.kind == .protocolDecl {
@@ -286,7 +300,7 @@ public enum TypeMerger {
         }
         var resolved: [ProtocolKey: Set<String>] = [:]
         for key in directMethods.keys {
-            resolved[key] = collectInheritedProtocolMethods(
+            resolved[key] = collectInherited(
                 startingAt: key,
                 directMethods: directMethods,
                 inherits: inherits
@@ -295,7 +309,7 @@ public enum TypeMerger {
         return resolved
     }
 
-    private static func collectInheritedProtocolMethods(
+    private static func collectInherited(
         startingAt root: ProtocolKey,
         directMethods: [ProtocolKey: Set<String>],
         inherits: [ProtocolKey: Set<String>]
@@ -309,7 +323,7 @@ public enum TypeMerger {
                 methods.formUnion(names)
             }
             for parent in inherits[current] ?? [] {
-                if let resolvedParent = resolveProtocolKey(
+                if let resolvedParent = resolveKey(
                     parent,
                     fromScope: current.name,
                     module: current.module,
@@ -322,7 +336,7 @@ public enum TypeMerger {
         return methods
     }
 
-    private static func resolveProtocolKey(
+    private static func resolveKey(
         _ name: String,
         fromScope scopeName: String,
         module: String,

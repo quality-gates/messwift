@@ -106,6 +106,12 @@ private func makeNegTempDir() throws -> URL {
     )
     #expect(topLevelSingle.exitCode == CLIExitCode.success)
     #expect(topLevelSingle.stdout.isEmpty)
+
+    let topLevelOuterSingle = CommandLineTool.execute(
+        arguments: [xmlRoot.path, "text", "\(outerXML.path)/DevelopmentCodeFragment"]
+    )
+    #expect(topLevelOuterSingle.exitCode == CLIExitCode.success)
+    #expect(topLevelOuterSingle.stdout.isEmpty)
 }
 
 @Test func cliRejectsInvalidFlagsPrioritiesFormatsAndMissingPaths() throws {
@@ -181,7 +187,7 @@ private func makeNegTempDir() throws -> URL {
     ])
 }
 
-@Test func codexReviewEdgeCasesAllResolveCleanly() throws {
+@Test func nestedFunctionsInheritEnclosingMethodGuardAndClosureShadows() throws {
     let source = """
     struct Logger {
         func print(_ s: Int) { _ = s }
@@ -199,6 +205,19 @@ private func makeNegTempDir() throws -> URL {
         inner()
     }
 
+    func guardBoundShadowInNested(_ callback: ((Int) -> Void)?) {
+        guard let print = callback else { return }
+        func inner() { print(1) }
+        inner()
+    }
+
+    func closureShadowInNested(_ runner: (((Int) -> Void) -> Void) -> Void) {
+        runner { print in
+            func inner() { print(1) }
+            inner()
+        }
+    }
+
     func forwardNestedPrint() {
         print(1)
         func print(_ n: Int) { _ = n }
@@ -211,12 +230,35 @@ private func makeNegTempDir() throws -> URL {
         }
         inner()
     }
+    """
 
+    let loaded = try RulesetLoader.load(spec: "design,unusedcode")
+    let report = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/NestedShadows.swift", source: source)],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.map(\.rule) == ["UnusedFormalParameter"])
+    #expect(report.violations.map(\.description) == ["Avoid unused parameters such as 'x'."])
+}
+
+@Test func sameTypeTrackingRespectsClosureLoopAndNestedParameterShadowing() throws {
+    let source = """
     struct ShadowedSameType {
         private let dead = 0
-        private let used = 1
-        func closureShadows(_ other: ShadowedSameType, _ fn: (Int) -> Int, _ fn2: (ShadowedSameType) -> Int) -> Int {
+        private let deadLoop = 1
+        private let used = 2
+
+        func closureAndLoopShadow(
+            _ other: ShadowedSameType,
+            _ items: [Int],
+            _ fn: (Int) -> Int,
+            _ fn2: (ShadowedSameType) -> Int
+        ) -> Int {
             _ = other
+            for other in items {
+                _ = other.deadLoop
+            }
             let a = fn(0)
             let closure: (Int) -> Int = { other in other.dead }
             let typed: (ShadowedSameType) -> Int = { (peer: ShadowedSameType) in peer.used }
@@ -231,16 +273,60 @@ private func makeNegTempDir() throws -> URL {
             return f(self)
         }
     }
+    """
 
+    let loaded = try RulesetLoader.load(spec: "unusedcode")
+    let report = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/SameTypeShadows.swift", source: source)],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.map(\.description) == [
+        "Avoid unused private fields such as 'dead'.",
+        "Avoid unused private fields such as 'deadLoop'.",
+    ])
+}
+
+@Test func overloadArityTracksNestedCallsAndByteOffsetsIsolateSingleLineDeclarations() throws {
+    let source = """
     struct SingleLineCaller { fileprivate func ping() {} }; func invokeOnSameLine(_ s: SingleLineCaller) { s.ping() }
 
-    struct OverloadRec {
+    struct OverloadDead {
         func loop() -> Int { 1 }
         private func loop(_ n: Int) -> Int { n <= 0 ? 0 : loop(n - 1) }
         func entry() -> Int { loop() }
     }
 
+    struct OverloadCalledFromNested {
+        private func loop(_ n: Int) { _ = n }
+        func loop() {}
+        func run() {
+            loop()
+            func nested() { loop(1) }
+            nested()
+        }
+    }
+
+    func firstOneLine() { struct Local { private let x = 0 } }; func secondOneLine() { struct Local { let x = 0; func read() -> Int { x } } }
+    """
+
+    let loaded = try RulesetLoader.load(spec: "unusedcode")
+    let report = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/OverloadsAndOffsets.swift", source: source)],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.map(\.rule) == ["UnusedPrivateMethod", "UnusedPrivateField"])
+    #expect(report.violations.map(\.description) == [
+        "Avoid unused private methods such as 'loop'.",
+        "Avoid unused private fields such as 'x'.",
+    ])
+}
+
+@Test func switchFallthroughHandlesWhereClauseAndIfConfigBranches() throws {
+    let source = """
     enum SwitchTok { case a(Int), b(Int) }
+
     func fallthroughWhereOnly(_ t: SwitchTok) -> Int {
         switch t {
         case .a(let val):
@@ -252,13 +338,50 @@ private func makeNegTempDir() throws -> URL {
         }
     }
 
-    func firstOneLine() { struct Local { private let x = 0 } }; func secondOneLine() { struct Local { let x = 0; func read() -> Int { x } } }
+    func fallthroughAcrossIfConfig(_ t: SwitchTok) -> Int {
+        switch t {
+        case .a(let text):
+            fallthrough
+        #if DEBUG
+        case .b(let text):
+            return text
+        #else
+        case .b(let text):
+            return text + 1
+        #endif
+        }
+    }
+    """
 
+    let loaded = try RulesetLoader.load(spec: "unusedcode")
+    let report = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/FallthroughEdge.swift", source: source)],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.map(\.description) == [
+        "Avoid unused local variables such as 'val'.",
+    ])
+}
+
+@Test func backtickEscapedTypesExtensionsOptionalsAndParenthesizedLoopCountsWorkConsistently() throws {
+    let source = """
     indirect enum `enum` { case leaf(`enum`) }
 
     struct `struct` {
         private static let secret = 1
-        func read() -> Int { `struct`.secret }
+        static var flag = false
+        private let cb: `Optional`<() -> Void> = nil
+        func read() -> Int {
+            cb?()
+            return `struct`.secret
+        }
+    }
+
+    extension `struct` {
+        static func toggle() {
+            flag = true
+        }
     }
 
     func parenNestedCount(_ c: [Int]) -> Int {
@@ -270,28 +393,13 @@ private func makeNegTempDir() throws -> URL {
 
     let loaded = try RulesetLoader.load(spec: "design,unusedcode")
     let report = Analyzer.analyze(
-        sources: [(path: "Sources/Neg/EdgeCases.swift", source: source)],
+        sources: [(path: "Sources/Neg/BacktickAndParen.swift", source: source)],
         rules: loaded.rules
     )
     #expect(report.errors.isEmpty)
-
-    let byRule = Dictionary(grouping: report.violations, by: \.rule)
-    #expect(byRule["DevelopmentCodeFragment"] == nil)
-    #expect(byRule["ExitExpression"] == nil)
-    #expect(byRule["CouplingBetweenObjects"] == nil)
-
-    #expect((byRule["UnusedFormalParameter"] ?? []).map(\.description) == [
-        "Avoid unused parameters such as 'x'.",
+    #expect(report.violations.map(\.rule) == [
+        "GlobalVariable",
+        "CountInLoopExpression",
+        "CountInLoopExpression",
     ])
-    #expect((byRule["UnusedPrivateField"] ?? []).map(\.description) == [
-        "Avoid unused private fields such as 'dead'.",
-        "Avoid unused private fields such as 'x'.",
-    ])
-    #expect((byRule["UnusedPrivateMethod"] ?? []).map(\.description) == [
-        "Avoid unused private methods such as 'loop'.",
-    ])
-    #expect((byRule["UnusedLocalVariable"] ?? []).map(\.description) == [
-        "Avoid unused local variables such as 'val'.",
-    ])
-    #expect((byRule["CountInLoopExpression"] ?? []).count == 2)
 }

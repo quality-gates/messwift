@@ -294,19 +294,25 @@ public struct FunctionFacts: Sendable, Hashable {
 public struct TypeMemberReferences: Sendable, Hashable {
     public let readMemberNames: Set<String>
     public let calledMemberNames: Set<String>
+    public let calledMemberArities: [String: Set<Int>]
     public let initializerReadMemberNames: Set<String>
     public let initializerCalledMemberNames: Set<String>
+    public let initializerCalledMemberArities: [String: Set<Int>]
 
     public init(
         readMemberNames: Set<String> = [],
         calledMemberNames: Set<String> = [],
+        calledMemberArities: [String: Set<Int>] = [:],
         initializerReadMemberNames: Set<String> = [],
-        initializerCalledMemberNames: Set<String> = []
+        initializerCalledMemberNames: Set<String> = [],
+        initializerCalledMemberArities: [String: Set<Int>] = [:]
     ) {
         self.readMemberNames = readMemberNames
         self.calledMemberNames = calledMemberNames
+        self.calledMemberArities = calledMemberArities
         self.initializerReadMemberNames = initializerReadMemberNames
         self.initializerCalledMemberNames = initializerCalledMemberNames
+        self.initializerCalledMemberArities = initializerCalledMemberArities
     }
 }
 
@@ -323,6 +329,7 @@ public struct TypeMembers: Sendable, Hashable {
     public let calledMemberNames: Set<String>
     public let initializerReadMemberNames: Set<String>
     public let initializerCalledMemberNames: Set<String>
+    public let initializerCalledMemberArities: [String: Set<Int>]
 
     public init(
         fields: [FieldFacts] = [],
@@ -347,6 +354,7 @@ public struct TypeMembers: Sendable, Hashable {
         self.calledMemberNames = references.calledMemberNames
         self.initializerReadMemberNames = references.initializerReadMemberNames
         self.initializerCalledMemberNames = references.initializerCalledMemberNames
+        self.initializerCalledMemberArities = references.initializerCalledMemberArities
     }
 }
 
@@ -371,6 +379,7 @@ public struct TypeFragment: Sendable, Hashable {
     public var calledMemberNames: Set<String> { members.calledMemberNames }
     public var initializerReadMemberNames: Set<String> { members.initializerReadMemberNames }
     public var initializerCalledMemberNames: Set<String> { members.initializerCalledMemberNames }
+    public var initializerCalledMemberArities: [String: Set<Int>] { members.initializerCalledMemberArities }
 
     public init(
         key: TypeKey,
@@ -412,6 +421,7 @@ public struct TypeFacts: Sendable, Hashable {
     public var calledMemberNames: Set<String> { members.calledMemberNames }
     public var initializerReadMemberNames: Set<String> { members.initializerReadMemberNames }
     public var initializerCalledMemberNames: Set<String> { members.initializerCalledMemberNames }
+    public var initializerCalledMemberArities: [String: Set<Int>] { members.initializerCalledMemberArities }
 
     public init(
         key: TypeKey,

@@ -73,12 +73,13 @@ enum TypeAliasExtractor {
     }
 
     private static func optionalArgumentType(of type: TypeSyntax) -> TypeSyntax? {
-        if let ident = type.as(IdentifierTypeSyntax.self), ident.name.text == "Optional" {
+        if let ident = type.as(IdentifierTypeSyntax.self),
+           SyntaxHelpers.normalizedIdentifier(ident.name.text) == "Optional" {
             return singleGenericArgument(in: ident.genericArgumentClause)
         }
         if let member = type.as(MemberTypeSyntax.self),
-           member.name.text == "Optional",
-           member.baseType.trimmedDescription == "Swift" {
+           SyntaxHelpers.normalizedIdentifier(member.name.text) == "Optional",
+           namedType(from: member.baseType) == "Swift" {
             return singleGenericArgument(in: member.genericArgumentClause)
         }
         return nil

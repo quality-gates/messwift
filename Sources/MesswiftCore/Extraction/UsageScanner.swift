@@ -38,6 +38,7 @@ struct UsageScopeState {
     var selfMethodCalls: Set<String>
     var readMemberNames: Set<String>
     var calledMemberNames: Set<String>
+    var calledMemberArities: [String: Set<Int>]
     var captureOuterOnly = false
 
     init(
@@ -56,6 +57,7 @@ struct UsageScopeState {
         self.selfMethodCalls = []
         self.readMemberNames = []
         self.calledMemberNames = []
+        self.calledMemberArities = [:]
 
         for shadowed in outerShadows where shadowed != "_" {
             scopes[0][shadowed] = .shadowed
@@ -113,6 +115,7 @@ struct UsageScopeState {
             )
         )
         scopes[scopes.count - 1][name] = .bindings([index])
+        sameTypes.set(name, isSameType: false)
         return index
     }
 
@@ -178,6 +181,7 @@ struct UsageScopeState {
             )
         )
         calledMemberNames.insert(name)
+        calledMemberArities[name, default: []].insert(argumentCount)
     }
 
     mutating func markCall(
@@ -200,6 +204,7 @@ struct UsageScopeState {
             )
             selfMethodCalls.insert(name)
             calledMemberNames.insert(name)
+            calledMemberArities[name, default: []].insert(argumentCount)
             return
         }
         if isUnqualified, let entry = resolve(name) {
@@ -231,6 +236,7 @@ struct UsageScopeState {
         if isCandidateSelfMember(name) {
             selfMethodCalls.insert(name)
             calledMemberNames.insert(name)
+            calledMemberArities[name, default: []].insert(argumentCount)
         }
     }
 
@@ -322,7 +328,8 @@ private enum UsageResultBuilder {
             loopCountHits: loopCountHits,
             memberReferences: TypeMemberReferences(
                 readMemberNames: state.readMemberNames,
-                calledMemberNames: state.calledMemberNames
+                calledMemberNames: state.calledMemberNames,
+                calledMemberArities: state.calledMemberArities
             )
         )
         return UsageScanResult(
@@ -793,11 +800,15 @@ enum UsageBranchScanner {
 
     static func scanSwitchExpr(_ switchExpr: SwitchExprSyntax, state: inout UsageScopeState) {
         UsageExprScanner.scanRead(switchExpr.subject, state: &state)
-        scanSwitchCaseList(switchExpr.cases, state: &state)
+        var incomingFallthrough: [String: [Int]] = [:]
+        scanSwitchCaseList(switchExpr.cases, incomingFallthrough: &incomingFallthrough, state: &state)
     }
 
-    private static func scanSwitchCaseList(_ cases: SwitchCaseListSyntax, state: inout UsageScopeState) {
-        var incomingFallthrough: [String: [Int]] = [:]
+    private static func scanSwitchCaseList(
+        _ cases: SwitchCaseListSyntax,
+        incomingFallthrough: inout [String: [Int]],
+        state: inout UsageScopeState
+    ) {
         for element in cases {
             switch element {
             case .switchCase(let switchCase):
@@ -818,13 +829,48 @@ enum UsageBranchScanner {
                     ? caseBindings
                     : [:]
             case .ifConfigDecl(let ifConfig):
-                incomingFallthrough = [:]
-                for clause in ifConfig.clauses {
-                    if case .switchCases(let nested) = clause.elements {
-                        scanSwitchCaseList(nested, state: &state)
-                    }
-                }
+                incomingFallthrough = scanSwitchIfConfig(
+                    ifConfig,
+                    incomingFallthrough: incomingFallthrough,
+                    state: &state
+                )
             }
+        }
+    }
+
+    private static func scanSwitchIfConfig(
+        _ ifConfig: IfConfigDeclSyntax,
+        incomingFallthrough: [String: [Int]],
+        state: inout UsageScopeState
+    ) -> [String: [Int]] {
+        var merged: [String: [Int]] = [:]
+        var hasUnconditionalElse = false
+        for clause in ifConfig.clauses {
+            if clause.condition == nil {
+                hasUnconditionalElse = true
+            }
+            var branchIncoming = incomingFallthrough
+            if case .switchCases(let nested) = clause.elements {
+                scanSwitchCaseList(nested, incomingFallthrough: &branchIncoming, state: &state)
+            }
+            mergeFallthroughMap(branchIncoming, into: &merged)
+        }
+        if !hasUnconditionalElse {
+            mergeFallthroughMap(incomingFallthrough, into: &merged)
+        }
+        return merged
+    }
+
+    private static func mergeFallthroughMap(
+        _ incoming: [String: [Int]],
+        into target: inout [String: [Int]]
+    ) {
+        for (name, indices) in incoming {
+            var list = target[name] ?? []
+            for index in indices where !list.contains(index) {
+                list.append(index)
+            }
+            target[name] = list
         }
     }
 
@@ -1126,7 +1172,7 @@ enum UsageMemberScanner {
             )
             return
         }
-        let qualified = normalizedQualifiedName(member, memberName: name)
+        let qualified = SameTypeInstanceTracker.normalizedQualifiedName(of: ExprSyntax(member))
         if let base = member.base, isSelfTypeReference(base, ownerType: state.ownerType) {
             state.markTypeMemberCall(name: name, qualifiedName: qualified, line: line, argumentCount: argumentCount)
             return
@@ -1147,24 +1193,6 @@ enum UsageMemberScanner {
         if let base = member.base {
             UsageExprScanner.scanRead(base, state: &state)
         }
-    }
-
-    private static func normalizedQualifiedName(
-        _ member: MemberAccessExprSyntax,
-        memberName: String
-    ) -> String {
-        guard let base = member.base else {
-            return member.trimmedDescription
-        }
-        let unwrappedBase = ExprUnwrapper.unwrapParentheses(base)
-        if let ref = unwrappedBase.as(DeclReferenceExprSyntax.self) {
-            return "\(SyntaxHelpers.normalizedIdentifier(ref.baseName.text)).\(memberName)"
-        }
-        if let nested = unwrappedBase.as(MemberAccessExprSyntax.self) {
-            let nestedName = SyntaxHelpers.normalizedIdentifier(nested.declName.baseName.text)
-            return "\(normalizedQualifiedName(nested, memberName: nestedName)).\(memberName)"
-        }
-        return "\(unwrappedBase.trimmedDescription).\(memberName)"
     }
 
     private static func unwrapExpr(_ expr: ExprSyntax) -> ExprSyntax {

@@ -26,8 +26,9 @@ private struct ScopedWarning: Hashable {
 private struct RuleFilter: Hashable {
     let wantRule: String?
     let excludes: Set<String>
+    let inheritExcludes: Bool
 
-    static let all = RuleFilter(wantRule: nil, excludes: [])
+    static let all = RuleFilter(wantRule: nil, excludes: [], inheritExcludes: true)
 
     func allows(_ ruleName: String) -> Bool {
         if let wantRule, ruleName != wantRule {
@@ -48,13 +49,13 @@ private struct RuleFilter: Hashable {
             guard allows(targetRule), !refExcludes.contains(targetRule) else {
                 return nil
             }
-            return RuleFilter(wantRule: targetRule, excludes: [])
+            return RuleFilter(wantRule: targetRule, excludes: [], inheritExcludes: false)
         }
         let combinedExcludes = excludes.union(refExcludes)
         if let wantRule, combinedExcludes.contains(wantRule) {
             return nil
         }
-        return RuleFilter(wantRule: wantRule, excludes: combinedExcludes)
+        return RuleFilter(wantRule: wantRule, excludes: combinedExcludes, inheritExcludes: inheritExcludes)
     }
 }
 
@@ -78,6 +79,7 @@ private struct ExpandedRuleset {
 private struct ExpansionMemo {
     private struct MemoEntry {
         let wantRule: String?
+        let inheritExcludes: Bool
         let relevantExcludes: Set<String>
         let reachableRules: Set<String>
         let result: ExpandedRuleset
@@ -89,6 +91,7 @@ private struct ExpansionMemo {
         guard let entries = entriesBySource[sourceKey] else { return nil }
         for entry in entries {
             if entry.wantRule == filter.wantRule
+                && entry.inheritExcludes == filter.inheritExcludes
                 && filter.excludes.intersection(entry.reachableRules) == entry.relevantExcludes {
                 return entry.result
             }
@@ -99,6 +102,7 @@ private struct ExpansionMemo {
     mutating func store(_ result: ExpandedRuleset, for sourceKey: String, filter: RuleFilter) {
         let entry = MemoEntry(
             wantRule: filter.wantRule,
+            inheritExcludes: filter.inheritExcludes,
             relevantExcludes: filter.excludes.intersection(result.reachableRules),
             reachableRules: result.reachableRules,
             result: result
@@ -124,10 +128,7 @@ private struct RulesetExpander {
 
     mutating func loadTopLevel(_ token: String) throws {
         let target = try RulesetResolver.resolveTarget(token, fromDir: "")
-        let source = try resolver.loadSource(for: target)
-        excludePatterns.append(contentsOf: source.ruleset.excludePatterns)
-
-        let filter = RuleFilter(wantRule: target.ruleName, excludes: [])
+        let filter = RuleFilter(wantRule: target.ruleName, excludes: [], inheritExcludes: true)
         let expanded = try expandRuleset(for: target, filter: filter)
         if let wantRule = target.ruleName, !expanded.knownRuleNames.contains(wantRule) {
             throw RulesetError.unknownRule(token)
@@ -171,7 +172,7 @@ private struct RulesetExpander {
 
         let dir = RulesetResolver.sourceDirectory(for: source.key)
         var collected = ExpandedRuleset()
-        if filter.wantRule == nil {
+        if filter.inheritExcludes {
             collected.excludePatterns.append(contentsOf: source.ruleset.excludePatterns)
         }
         for rule in source.ruleset.rules {

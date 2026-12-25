@@ -311,6 +311,7 @@ struct TypeMemberAccumulator {
     var calledMemberNames: Set<String> = []
     var initializerReadMemberNames: Set<String> = []
     var initializerCalledMemberNames: Set<String> = []
+    var initializerCalledMemberArities: [String: Set<Int>] = [:]
 }
 
 enum TypeFragmentBuilder {
@@ -386,7 +387,8 @@ enum TypeFragmentBuilder {
                     readMemberNames: members.readMemberNames,
                     calledMemberNames: members.calledMemberNames,
                     initializerReadMemberNames: members.initializerReadMemberNames,
-                    initializerCalledMemberNames: members.initializerCalledMemberNames
+                    initializerCalledMemberNames: members.initializerCalledMemberNames,
+                    initializerCalledMemberArities: members.initializerCalledMemberArities
                 )
             )
         )
@@ -570,6 +572,9 @@ enum TypeFragmentBuilder {
             members.calledMemberNames.formUnion(state.calledMemberNames)
             members.initializerReadMemberNames.formUnion(state.readMemberNames)
             members.initializerCalledMemberNames.formUnion(state.calledMemberNames)
+            for (name, arities) in state.calledMemberArities {
+                members.initializerCalledMemberArities[name, default: []].formUnion(arities)
+            }
         }
         if let accessorBlock = binding.accessorBlock, CallableFinalizer.hasAccessorBody(accessorBlock) {
             let descriptor = CallableDescriptor(

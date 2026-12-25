@@ -62,9 +62,7 @@ enum NestedDeclarationExtractor {
             }
         }
         for item in statements {
-            if case .decl(let decl) = item.item, let variable = decl.as(VariableDeclSyntax.self) {
-                collectVariableShadows(variable, converter: context.converter, into: &shadows)
-            }
+            NestedShadowCollector.collectStatementShadows(item, converter: context.converter, into: &shadows)
             walk(
                 Syntax(item),
                 enclosingOwnerKey: enclosingOwnerKey,
@@ -123,25 +121,155 @@ enum NestedDeclarationExtractor {
             )
             return
         }
+        let nextShadows = enclosingShadows.union(
+            NestedShadowCollector.scopedShadows(for: node, converter: context.converter)
+        )
         for child in node.children(viewMode: .sourceAccurate) {
             walk(
                 child,
                 enclosingOwnerKey: enclosingOwnerKey,
-                enclosingShadows: enclosingShadows,
+                enclosingShadows: nextShadows,
                 context: context,
                 accumulator: &accumulator
             )
         }
     }
+}
 
-    private static func collectVariableShadows(
-        _ variable: VariableDeclSyntax,
+private enum NestedShadowCollector {
+    static func collectStatementShadows(
+        _ item: CodeBlockItemSyntax,
         converter: SourceLocationConverter,
         into shadows: inout Set<String>
     ) {
-        for binding in variable.bindings {
-            for (name, _) in PatternNameExtractor.names(from: binding.pattern, converter: converter) {
+        if case .decl(let decl) = item.item, let variable = decl.as(VariableDeclSyntax.self) {
+            for binding in variable.bindings {
+                for (name, _) in PatternNameExtractor.names(from: binding.pattern, converter: converter) {
+                    shadows.insert(name)
+                }
+            }
+            return
+        }
+        if case .stmt(let stmt) = item.item, let guardStmt = stmt.as(GuardStmtSyntax.self) {
+            collectConditionShadows(guardStmt.conditions, converter: converter, into: &shadows)
+        }
+    }
+
+    static func scopedShadows(
+        for node: Syntax,
+        converter: SourceLocationConverter
+    ) -> Set<String> {
+        var shadows: Set<String> = []
+        if let ifExpr = node.as(IfExprSyntax.self) {
+            collectConditionShadows(ifExpr.conditions, converter: converter, into: &shadows)
+        } else if let whileStmt = node.as(WhileStmtSyntax.self) {
+            collectConditionShadows(whileStmt.conditions, converter: converter, into: &shadows)
+        } else if let forStmt = node.as(ForStmtSyntax.self) {
+            for (name, _) in PatternNameExtractor.names(from: forStmt.pattern, converter: converter) {
                 shadows.insert(name)
+            }
+        } else if let switchCase = node.as(SwitchCaseSyntax.self) {
+            collectSwitchCaseShadows(switchCase, converter: converter, into: &shadows)
+        } else if let catchClause = node.as(CatchClauseSyntax.self) {
+            collectCatchShadows(catchClause, converter: converter, into: &shadows)
+        } else if let closure = node.as(ClosureExprSyntax.self) {
+            collectClosureShadows(closure, into: &shadows)
+        }
+        return shadows
+    }
+
+    private static func collectConditionShadows(
+        _ conditions: ConditionElementListSyntax,
+        converter: SourceLocationConverter,
+        into shadows: inout Set<String>
+    ) {
+        for element in conditions {
+            switch element.condition {
+            case .optionalBinding(let binding):
+                for (name, _) in PatternNameExtractor.names(from: binding.pattern, converter: converter) {
+                    shadows.insert(name)
+                }
+            case .matchingPattern(let matching):
+                for (name, _) in PatternNameExtractor.names(from: matching.pattern, converter: converter) {
+                    shadows.insert(name)
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    private static func collectSwitchCaseShadows(
+        _ switchCase: SwitchCaseSyntax,
+        converter: SourceLocationConverter,
+        into shadows: inout Set<String>
+    ) {
+        guard case .case(let label) = switchCase.label else { return }
+        for item in label.caseItems {
+            for (name, _) in PatternNameExtractor.names(from: item.pattern, converter: converter) {
+                shadows.insert(name)
+            }
+        }
+    }
+
+    private static func collectCatchShadows(
+        _ clause: CatchClauseSyntax,
+        converter: SourceLocationConverter,
+        into shadows: inout Set<String>
+    ) {
+        if clause.catchItems.isEmpty {
+            shadows.insert("error")
+            return
+        }
+        for item in clause.catchItems {
+            if let pattern = item.pattern {
+                for (name, _) in PatternNameExtractor.names(from: pattern, converter: converter) {
+                    shadows.insert(name)
+                }
+            } else {
+                shadows.insert("error")
+            }
+        }
+    }
+
+    private static func collectClosureShadows(
+        _ closure: ClosureExprSyntax,
+        into shadows: inout Set<String>
+    ) {
+        if let capture = closure.signature?.capture {
+            collectClosureCaptures(capture, into: &shadows)
+        }
+        if let clause = closure.signature?.parameterClause {
+            collectClosureParams(clause, into: &shadows)
+        }
+    }
+
+    private static func collectClosureCaptures(
+        _ capture: ClosureCaptureClauseSyntax,
+        into shadows: inout Set<String>
+    ) {
+        for item in capture.items {
+            if let alias = item.name?.text {
+                shadows.insert(SyntaxHelpers.normalizedIdentifier(alias))
+            } else if let ref = item.expression.as(DeclReferenceExprSyntax.self) {
+                shadows.insert(SyntaxHelpers.normalizedIdentifier(ref.baseName.text))
+            }
+        }
+    }
+
+    private static func collectClosureParams(
+        _ clause: ClosureSignatureSyntax.ParameterClause,
+        into shadows: inout Set<String>
+    ) {
+        switch clause {
+        case .simpleInput(let shorthand):
+            for param in shorthand {
+                shadows.insert(SyntaxHelpers.normalizedIdentifier(param.name.text))
+            }
+        case .parameterClause(let full):
+            for param in full.parameters {
+                let raw = (param.secondName ?? param.firstName).text
+                shadows.insert(SyntaxHelpers.normalizedIdentifier(raw))
             }
         }
     }

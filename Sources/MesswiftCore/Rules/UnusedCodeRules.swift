@@ -284,11 +284,14 @@ enum UnusedMethodEvaluator {
         on type: TypeFacts
     ) -> Bool {
         let name = method.name
-        if type.initializerCalledMemberNames.contains(name)
-            || type.initializerReadMemberNames.contains(name) {
+        let hasOverloads = type.methods.count(where: { $0.name == name }) > 1
+        if type.initializerReadMemberNames.contains(name) {
             return true
         }
-        let hasOverloads = type.methods.count(where: { $0.name == name }) > 1
+        if type.initializerCalledMemberNames.contains(name),
+           matchesArity(type.initializerCalledMemberArities[name], for: method, checkArity: hasOverloads) {
+            return true
+        }
         for (index, other) in type.methods.enumerated() where index != excludedIndex {
             if callableReferencesMethod(other.usage, method: method, checkArity: hasOverloads) {
                 return true
@@ -311,17 +314,21 @@ enum UnusedMethodEvaluator {
         guard refs.calledMemberNames.contains(method.name) else {
             return false
         }
-        guard checkArity else {
-            return true
-        }
-        let matchingCalls = usage.calls.filter { $0.name == method.name && !$0.isShadowed }
-        guard !matchingCalls.isEmpty else {
+        return matchesArity(refs.calledMemberArities[method.name], for: method, checkArity: checkArity)
+    }
+
+    private static func matchesArity(
+        _ observedArities: Set<Int>?,
+        for method: FunctionFacts,
+        checkArity: Bool
+    ) -> Bool {
+        guard checkArity, let observedArities, !observedArities.isEmpty else {
             return true
         }
         let minArgs = method.signature.parameters.count { !$0.hasDefaultValue && !$0.isVariadic }
         let hasVariadic = method.signature.parameters.contains(where: \.isVariadic)
         let maxArgs = hasVariadic ? Int.max : method.signature.parameters.count
-        return matchingCalls.contains { $0.argumentCount >= minArgs && $0.argumentCount <= maxArgs }
+        return observedArities.contains { $0 >= minArgs && $0 <= maxArgs }
     }
 
     private static func shortTypeName(of qualifiedName: String) -> String {

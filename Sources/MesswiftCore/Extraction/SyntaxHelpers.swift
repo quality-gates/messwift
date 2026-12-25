@@ -30,6 +30,7 @@ enum SyntaxHelpers {
     private static let nonWrapperAttributes: Set<String> = [
         "available", "backDeployed", "discardableResult", "dynamicCallable",
         "dynamicMemberLookup", "exclusivity", "frozen", "GKInspectable",
+        "globalActor",
         "IBAction", "IBDesignable", "IBInspectable", "IBOutlet", "IBSegueAction",
         "inlinable", "MainActor", "noDerivative", "nonisolated", "nonobjc",
         "NSApplicationMain", "NSCopying", "NSManaged", "objc", "objcMembers",
