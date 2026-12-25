@@ -86,12 +86,14 @@ public struct ParameterFacts: Sendable, Hashable {
     public let line: Int
     public let isWildcard: Bool
     public let isInOut: Bool
+    public let typeName: String?
 
-    public init(name: String, line: Int, isWildcard: Bool, isInOut: Bool) {
+    public init(name: String, line: Int, isWildcard: Bool, isInOut: Bool, typeName: String? = nil) {
         self.name = name
         self.line = line
         self.isWildcard = isWildcard
         self.isInOut = isInOut
+        self.typeName = typeName
     }
 }
 

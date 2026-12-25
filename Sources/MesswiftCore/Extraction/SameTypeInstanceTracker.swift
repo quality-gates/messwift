@@ -1,0 +1,134 @@
+import SwiftSyntax
+
+struct SameTypeScopeStack {
+    private var scopes: [[String: Bool]] = [[:]]
+
+    mutating func push() {
+        scopes.append([:])
+    }
+
+    mutating func pop() {
+        if scopes.count > 1 {
+            scopes.removeLast()
+        }
+    }
+
+    mutating func set(_ name: String, isSameType: Bool) {
+        guard name != "_" else { return }
+        scopes[scopes.count - 1][name] = isSameType
+    }
+
+    func contains(_ name: String) -> Bool {
+        for scope in scopes.reversed() {
+            if let flag = scope[name] {
+                return flag
+            }
+        }
+        return false
+    }
+}
+
+enum UsageDeclScanner {
+    static func scanVariable(_ variable: VariableDeclSyntax, state: inout UsageScopeState) {
+        for binding in variable.bindings {
+            let initExpr = binding.initializer?.value
+            let isSameType = SameTypeInstanceTracker.isSameTypeBinding(
+                typeSyntax: binding.typeAnnotation?.type,
+                initExpr: initExpr,
+                state: state
+            )
+            if let initExpr {
+                UsageExprScanner.scanRead(initExpr, state: &state)
+            }
+            UsageScanner.scanAccessorBlock(binding.accessorBlock, state: &state)
+            for (name, line) in PatternNameExtractor.names(from: binding.pattern, converter: state.converter) {
+                state.declareLocal(name: name, line: line, isLoopVariable: false)
+                state.sameTypes.set(name, isSameType: isSameType)
+            }
+        }
+    }
+}
+
+enum SameTypeInstanceTracker {
+    static func matchesOwnerType(_ typeName: String?, ownerType: String?) -> Bool {
+        guard let typeName, let ownerType, !ownerType.isEmpty else {
+            return false
+        }
+        if typeName == "Self" || typeName == ownerType {
+            return true
+        }
+        if let dot = ownerType.lastIndex(of: ".") {
+            let shortName = String(ownerType[ownerType.index(after: dot)...])
+            if typeName == shortName {
+                return true
+            }
+        }
+        return ownerType.hasSuffix(".\(typeName)")
+    }
+
+    static func matchesOwnerType(_ typeSyntax: TypeSyntax?, ownerType: String?) -> Bool {
+        guard let typeSyntax else { return false }
+        return matchesOwnerType(TypeAliasExtractor.namedType(from: typeSyntax), ownerType: ownerType)
+    }
+
+    static func isSameTypeBinding(
+        typeSyntax: TypeSyntax?,
+        initExpr: ExprSyntax?,
+        state: UsageScopeState
+    ) -> Bool {
+        if matchesOwnerType(typeSyntax, ownerType: state.ownerType) {
+            return true
+        }
+        guard let initExpr else { return false }
+        return isSameTypeExpr(initExpr, state: state)
+    }
+
+    static func isSameTypeExpr(_ expr: ExprSyntax, state: UsageScopeState) -> Bool {
+        guard let ownerType = state.ownerType else { return false }
+        let unwrapped = unwrapExpr(expr)
+        if let ref = unwrapped.as(DeclReferenceExprSyntax.self) {
+            let name = SyntaxHelpers.normalizedIdentifier(ref.baseName.text)
+            return name == "self" || state.sameTypes.contains(name)
+        }
+        if let call = unwrapped.as(FunctionCallExprSyntax.self) {
+            return isOwnerConstructorCall(call.calledExpression, ownerType: ownerType)
+        }
+        return false
+    }
+
+    private static func isOwnerConstructorCall(_ expr: ExprSyntax, ownerType: String) -> Bool {
+        let unwrapped = unwrapExpr(expr)
+        if let ref = unwrapped.as(DeclReferenceExprSyntax.self) {
+            return matchesOwnerType(SyntaxHelpers.normalizedIdentifier(ref.baseName.text), ownerType: ownerType)
+        }
+        if let member = unwrapped.as(MemberAccessExprSyntax.self) {
+            if member.declName.baseName.text == "init", let base = member.base {
+                return isOwnerConstructorCall(base, ownerType: ownerType)
+            }
+            return matchesOwnerType(member.trimmedDescription, ownerType: ownerType)
+        }
+        return false
+    }
+
+    private static func unwrapExpr(_ expr: ExprSyntax) -> ExprSyntax {
+        var current = expr
+        while let next = unwrapOnce(current) {
+            current = next
+        }
+        return current
+    }
+
+    private static func unwrapOnce(_ expr: ExprSyntax) -> ExprSyntax? {
+        if let opt = expr.as(OptionalChainingExprSyntax.self) { return opt.expression }
+        if let forced = expr.as(ForceUnwrapExprSyntax.self) { return forced.expression }
+        if let tryExpr = expr.as(TryExprSyntax.self) { return tryExpr.expression }
+        if let awaitExpr = expr.as(AwaitExprSyntax.self) { return awaitExpr.expression }
+        if let tuple = expr.as(TupleExprSyntax.self),
+           tuple.elements.count == 1,
+           let only = tuple.elements.first,
+           only.label == nil {
+            return only.expression
+        }
+        return nil
+    }
+}

@@ -1223,3 +1223,67 @@ private func analyzeUnusedMulti(
     ])
     #expect(violations.map(\.beginLine) == [2, 7, 12, 17, 23])
 }
+
+@Test func privateMembersAccessedOnOtherSameTypeInstancesAreUsedWithoutMaskingUnrelatedTypes() throws {
+    let source = """
+    struct Pair {
+        private let secret: Int
+        private var writeOnly: Int = 0
+        private let optSecret: Int = 1
+        private let deadField: Int = 2
+
+        init(secret: Int) { self.secret = secret }
+
+        private func helper() -> Int { 1 }
+        private func optHelper() -> Int { 2 }
+        private func copyChainHelper() -> Int { 3 }
+        private func deadMethod() -> Int { 4 }
+
+        static func equal(_ lhs: Pair, _ rhs: Pair) -> Bool {
+            lhs.secret == rhs.secret && lhs.helper() == rhs.helper()
+        }
+
+        static func mutateOnly(_ target: inout Pair) {
+            target.writeOnly = 9
+        }
+
+        func inspectOptional(_ other: Pair?) -> Int {
+            (other?.optSecret ?? 0) + (other?.optHelper() ?? 0)
+        }
+
+        func viaCopyChain() -> Int {
+            let first = self
+            let second = first
+            return second.copyChainHelper()
+        }
+    }
+
+    struct Stats {
+        private var count: Int = 0
+        private func first() -> Int { 0 }
+
+        func measure(_ items: [Int]) -> Int {
+            items.count + (items.first ?? 0)
+        }
+    }
+
+    struct Unrelated {
+        var deadField: Int = 10
+        func deadMethod() -> Int { 20 }
+        func run() -> Int { self.deadField + self.deadMethod() }
+    }
+    """
+
+    let fieldViolations = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateField")
+    #expect(fieldViolations.map(\.description) == [
+        "Avoid unused private fields such as 'writeOnly'.",
+        "Avoid unused private fields such as 'deadField'.",
+        "Avoid unused private fields such as 'count'.",
+    ])
+
+    let methodViolations = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateMethod")
+    #expect(methodViolations.map(\.description) == [
+        "Avoid unused private methods such as 'deadMethod'.",
+        "Avoid unused private methods such as 'first'.",
+    ])
+}

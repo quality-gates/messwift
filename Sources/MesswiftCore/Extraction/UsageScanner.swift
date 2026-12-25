@@ -33,6 +33,7 @@ struct UsageScopeState {
     let ownerType: String?
     let converter: SourceLocationConverter
     var scopes: [[String: ScopeEntry]]
+    var sameTypes: SameTypeScopeStack
     var bindings: [UsageBinding]
     var calls: [CallFact]
     var selfFieldAccesses: Set<String>
@@ -48,6 +49,7 @@ struct UsageScopeState {
         self.ownerType = ownerType
         self.converter = converter
         self.scopes = [[:]]
+        self.sameTypes = SameTypeScopeStack()
         self.bindings = []
         self.calls = []
         self.selfFieldAccesses = []
@@ -68,16 +70,21 @@ struct UsageScopeState {
                 )
             )
             scopes[0][param.name] = .bindings([index])
+            if SameTypeInstanceTracker.matchesOwnerType(param.typeName, ownerType: ownerType) {
+                sameTypes.set(param.name, isSameType: true)
+            }
         }
     }
 
     mutating func pushScope() {
         scopes.append([:])
+        sameTypes.push()
     }
 
     mutating func popScope() {
         if scopes.count > 1 {
             scopes.removeLast()
+            sameTypes.pop()
         }
     }
 
@@ -441,15 +448,7 @@ enum UsageScanner {
             return
         }
         if let variable = decl.as(VariableDeclSyntax.self) {
-            for binding in variable.bindings {
-                if let initExpr = binding.initializer?.value {
-                    UsageExprScanner.scanRead(initExpr, state: &state)
-                }
-                scanAccessorBlock(binding.accessorBlock, state: &state)
-                for (name, line) in PatternNameExtractor.names(from: binding.pattern, converter: state.converter) {
-                    state.declareLocal(name: name, line: line, isLoopVariable: false)
-                }
-            }
+            UsageDeclScanner.scanVariable(variable, state: &state)
             return
         }
         if let localFunc = decl.as(FunctionDeclSyntax.self), let body = localFunc.body {
@@ -525,8 +524,9 @@ enum UsageControlScanner {
             state.pushScope()
             UsageScanner.scanStatements(guardStmt.body.statements, state: &state)
             state.popScope()
-            for (name, index) in bound {
-                state.bindExisting(name: name, index: index)
+            for entry in bound {
+                state.bindExisting(name: entry.name, index: entry.index)
+                state.sameTypes.set(entry.name, isSameType: entry.isSameType)
             }
             return
         }
@@ -544,8 +544,9 @@ enum UsageControlScanner {
         state: inout UsageScopeState
     ) {
         for element in conditions {
-            for (name, line) in scanConditionElement(element, state: &state) {
-                state.declareLocal(name: name, line: line, isLoopVariable: false)
+            for binding in scanConditionElement(element, state: &state) {
+                state.declareLocal(name: binding.name, line: binding.line, isLoopVariable: false)
+                state.sameTypes.set(binding.name, isSameType: binding.isSameType)
             }
         }
     }
@@ -553,12 +554,13 @@ enum UsageControlScanner {
     private static func scanConditionsCollectingIndices(
         _ conditions: ConditionElementListSyntax,
         state: inout UsageScopeState
-    ) -> [(String, Int)] {
-        var collected: [(String, Int)] = []
+    ) -> [(name: String, index: Int, isSameType: Bool)] {
+        var collected: [(name: String, index: Int, isSameType: Bool)] = []
         for element in conditions {
-            for (name, line) in scanConditionElement(element, state: &state) {
-                if let index = state.declareLocalReturningIndex(name: name, line: line, isLoopVariable: false) {
-                    collected.append((name, index))
+            for binding in scanConditionElement(element, state: &state) {
+                if let index = state.declareLocalReturningIndex(name: binding.name, line: binding.line, isLoopVariable: false) {
+                    state.sameTypes.set(binding.name, isSameType: binding.isSameType)
+                    collected.append((binding.name, index, binding.isSameType))
                 }
             }
         }
@@ -568,24 +570,32 @@ enum UsageControlScanner {
     private static func scanConditionElement(
         _ element: ConditionElementSyntax,
         state: inout UsageScopeState
-    ) -> [(String, Int)] {
+    ) -> [(name: String, line: Int, isSameType: Bool)] {
         switch element.condition {
         case .expression(let expr):
             UsageExprScanner.scanRead(expr, state: &state)
             return []
         case .optionalBinding(let binding):
             let names = PatternNameExtractor.names(from: binding.pattern, converter: state.converter)
+            let isSameType: Bool
             if let initExpr = binding.initializer?.value {
+                isSameType = SameTypeInstanceTracker.isSameTypeBinding(
+                    typeSyntax: binding.typeAnnotation?.type,
+                    initExpr: initExpr,
+                    state: state
+                )
                 UsageExprScanner.scanRead(initExpr, state: &state)
             } else {
+                isSameType = names.count == 1 && state.sameTypes.contains(names[0].0)
                 for (name, _) in names {
                     state.markIdentifierRead(name)
                 }
             }
-            return names
+            return names.map { ($0.0, $0.1, isSameType) }
         case .matchingPattern(let matching):
             UsageExprScanner.scanRead(matching.initializer.value, state: &state)
             return PatternNameExtractor.names(from: matching.pattern, converter: state.converter)
+                .map { ($0.0, $0.1, false) }
         case .availability:
             return []
         }
@@ -929,6 +939,9 @@ enum UsageMemberScanner {
             state.markTypeMemberRead(name)
             return
         }
+        if SameTypeInstanceTracker.isSameTypeExpr(base, state: state) {
+            state.markTypeMemberRead(name)
+        }
         UsageExprScanner.scanRead(base, state: &state)
     }
 
@@ -980,6 +993,11 @@ enum UsageMemberScanner {
         }
         if let base = member.base, isSelfTypeReference(base, ownerType: state.ownerType) {
             state.markTypeMemberCall(name: name, qualifiedName: member.trimmedDescription, line: line)
+            return
+        }
+        if let base = member.base, SameTypeInstanceTracker.isSameTypeExpr(base, state: state) {
+            state.markTypeMemberCall(name: name, qualifiedName: member.trimmedDescription, line: line)
+            UsageExprScanner.scanRead(base, state: &state)
             return
         }
         state.markCall(

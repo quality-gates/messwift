@@ -117,7 +117,8 @@ enum SyntaxHelpers {
                 name: name,
                 line: line(of: token, converter: converter),
                 isWildcard: name == "_",
-                isInOut: isInOut(param.type)
+                isInOut: isInOut(param.type),
+                typeName: TypeAliasExtractor.namedType(from: param.type)
             )
         }
     }
