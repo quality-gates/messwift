@@ -748,3 +748,45 @@ private func analyzeDesignMulti(
     #expect(withCrossFileExt[0].typeName == "Outer.Inner")
     #expect(withCrossFileExt[0].description.contains("value of 1."))
 }
+
+@Test func couplingBetweenObjectsCountsEnumAssociatedValuesAndFiltersBuiltinsGenericsAndSelf() throws {
+    let source = """
+    indirect enum Payload<T> {
+        case single(Dep01)
+        case labeled(first: Dep02, second: [Dep03])
+        case generic(Result<Dep04, Dep05>)
+        case qualified(Alpha.Dep06, Beta.Dep07)
+        case tuple((Dep08, Dep09?))
+        case more(Dep10, Dep11, Dep12, Dep13, Dep14)
+        case duplicate(Dep01, Dep02)
+        case builtin(Int, String, Bool, Optional<Int>)
+        case genericParam(T)
+        case recursive(Payload<T>)
+    }
+
+    enum RawOnly: String {
+        case first = "a"
+        case second = "b"
+    }
+    """
+
+    let facts = try SourceParser.parse(source: source, path: "Sources/Demo/Payload.swift").get()
+    let payload = try #require(facts.typeFragments.first { $0.name == "Payload" })
+    #expect(payload.coupledTypes == [
+        "Dep01", "Dep02", "Dep03", "Dep04", "Dep05",
+        "Alpha.Dep06", "Beta.Dep07", "Dep08", "Dep09",
+        "Dep10", "Dep11", "Dep12", "Dep13", "Dep14",
+    ])
+
+    let violations = try analyzeDesignSingle(source, ruleName: "CouplingBetweenObjects")
+    #expect(violations.count == 1)
+    #expect(violations[0].typeName == "Payload")
+    #expect(violations[0].description == "The class Payload has a coupling between objects value of 14. Consider to reduce the number of dependencies under 13.")
+
+    let underThreshold = try analyzeDesignSingle(
+        source,
+        ruleName: "CouplingBetweenObjects",
+        overrides: ["maximum": "15"]
+    )
+    #expect(underThreshold.isEmpty)
+}

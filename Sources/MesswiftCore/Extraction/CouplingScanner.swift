@@ -247,6 +247,29 @@ public enum CouplingScanner {
                     into: &coupled
                 )
             }
+            return
+        }
+        if let enumCase = decl.as(EnumCaseDeclSyntax.self) {
+            scanEnumCase(enumCase, excluding: excluding, genericParams: genericParams, into: &coupled)
+        }
+    }
+
+    private static func scanEnumCase(
+        _ enumCase: EnumCaseDeclSyntax,
+        excluding: Set<String>,
+        genericParams: Set<String>,
+        into coupled: inout Set<String>
+    ) {
+        for element in enumCase.elements {
+            guard let params = element.parameterClause?.parameters else { continue }
+            for param in params {
+                CouplingTypeCollector.collectTypes(
+                    from: Syntax(param.type),
+                    excluding: excluding,
+                    genericParams: genericParams,
+                    into: &coupled
+                )
+            }
         }
     }
 }
