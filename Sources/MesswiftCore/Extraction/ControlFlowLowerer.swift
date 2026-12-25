@@ -474,11 +474,13 @@ enum ExprControlLowerer {
 
     private static func isDirectRecursion(_ called: ExprSyntax, functionName: String?) -> Bool {
         guard let functionName, !functionName.isEmpty else { return false }
-        if let ref = called.as(DeclReferenceExprSyntax.self) {
+        let unwrapped = ExprUnwrapper.unwrapParentheses(called)
+        if let ref = unwrapped.as(DeclReferenceExprSyntax.self) {
             return SyntaxHelpers.normalizedIdentifier(ref.baseName.text) == functionName
         }
-        if let member = called.as(MemberAccessExprSyntax.self),
-           let base = member.base?.as(DeclReferenceExprSyntax.self),
+        if let member = unwrapped.as(MemberAccessExprSyntax.self),
+           let rawBase = member.base,
+           let base = ExprUnwrapper.unwrapParentheses(rawBase).as(DeclReferenceExprSyntax.self),
            base.baseName.text == "self" {
             return SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text) == functionName
         }

@@ -991,18 +991,19 @@ enum UsageMemberScanner {
             state.markCall(name: name, qualifiedName: "self.\(name)", line: line, isSelfCall: true, isUnqualified: false)
             return
         }
+        let qualified = normalizedQualifiedName(member, memberName: name)
         if let base = member.base, isSelfTypeReference(base, ownerType: state.ownerType) {
-            state.markTypeMemberCall(name: name, qualifiedName: member.trimmedDescription, line: line)
+            state.markTypeMemberCall(name: name, qualifiedName: qualified, line: line)
             return
         }
         if let base = member.base, SameTypeInstanceTracker.isSameTypeExpr(base, state: state) {
-            state.markTypeMemberCall(name: name, qualifiedName: member.trimmedDescription, line: line)
+            state.markTypeMemberCall(name: name, qualifiedName: qualified, line: line)
             UsageExprScanner.scanRead(base, state: &state)
             return
         }
         state.markCall(
             name: name,
-            qualifiedName: member.trimmedDescription,
+            qualifiedName: qualified,
             line: line,
             isSelfCall: false,
             isUnqualified: false
@@ -1012,10 +1013,31 @@ enum UsageMemberScanner {
         }
     }
 
+    private static func normalizedQualifiedName(
+        _ member: MemberAccessExprSyntax,
+        memberName: String
+    ) -> String {
+        guard let base = member.base else {
+            return member.trimmedDescription
+        }
+        let unwrappedBase = ExprUnwrapper.unwrapParentheses(base)
+        if let ref = unwrappedBase.as(DeclReferenceExprSyntax.self) {
+            return "\(SyntaxHelpers.normalizedIdentifier(ref.baseName.text)).\(memberName)"
+        }
+        if let nested = unwrappedBase.as(MemberAccessExprSyntax.self) {
+            let nestedName = SyntaxHelpers.normalizedIdentifier(nested.declName.baseName.text)
+            return "\(normalizedQualifiedName(nested, memberName: nestedName)).\(memberName)"
+        }
+        return "\(unwrappedBase.trimmedDescription).\(memberName)"
+    }
+
     private static func unwrapExpr(_ expr: ExprSyntax) -> ExprSyntax {
         var current = expr
         while true {
-            if let opt = current.as(OptionalChainingExprSyntax.self) {
+            let deparen = ExprUnwrapper.unwrapParentheses(current)
+            if deparen.id != current.id {
+                current = deparen
+            } else if let opt = current.as(OptionalChainingExprSyntax.self) {
                 current = opt.expression
             } else if let forced = current.as(ForceUnwrapExprSyntax.self) {
                 current = forced.expression
@@ -1031,7 +1053,7 @@ enum UsageMemberScanner {
 
     private static func isSelfTypeReference(_ expr: ExprSyntax, ownerType: String?) -> Bool {
         guard let ownerType else { return false }
-        let trimmed = expr.trimmedDescription
+        let trimmed = ExprUnwrapper.unwrapParentheses(expr).trimmedDescription
         if trimmed == "Self" || trimmed == ownerType {
             return true
         }
@@ -1091,11 +1113,11 @@ enum AccessorDetector {
     }
 
     private static func assignedField(from expr: ExprSyntax, paramName: String) -> String? {
-        guard let seq = expr.as(SequenceExprSyntax.self) else { return nil }
+        guard let seq = ExprUnwrapper.unwrapParentheses(expr).as(SequenceExprSyntax.self) else { return nil }
         let elements = Array(seq.elements)
         guard elements.count == 3,
               elements[1].is(AssignmentExprSyntax.self),
-              let rhs = elements[2].as(DeclReferenceExprSyntax.self),
+              let rhs = ExprUnwrapper.unwrapParentheses(elements[2]).as(DeclReferenceExprSyntax.self),
               SyntaxHelpers.normalizedIdentifier(rhs.baseName.text) == paramName else {
             return nil
         }
@@ -1103,11 +1125,13 @@ enum AccessorDetector {
     }
 
     private static func fieldName(from expr: ExprSyntax, allowUnqualifiedMatching: String? = nil) -> String? {
-        if let member = expr.as(MemberAccessExprSyntax.self),
-           member.base?.as(DeclReferenceExprSyntax.self)?.baseName.text == "self" {
+        let unwrapped = ExprUnwrapper.unwrapParentheses(expr)
+        if let member = unwrapped.as(MemberAccessExprSyntax.self),
+           let base = member.base,
+           ExprUnwrapper.unwrapParentheses(base).as(DeclReferenceExprSyntax.self)?.baseName.text == "self" {
             return SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
         }
-        if let ref = expr.as(DeclReferenceExprSyntax.self) {
+        if let ref = unwrapped.as(DeclReferenceExprSyntax.self) {
             let name = SyntaxHelpers.normalizedIdentifier(ref.baseName.text)
             if name != "self", name != allowUnqualifiedMatching {
                 return name

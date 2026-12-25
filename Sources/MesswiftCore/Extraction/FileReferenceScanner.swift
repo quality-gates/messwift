@@ -155,8 +155,8 @@ private enum CallReferenceScanner {
             if let call = parent.as(FunctionCallExprSyntax.self) {
                 return call.calledExpression.id == current.id
             }
-            if parent.is(OptionalChainingExprSyntax.self) || parent.is(ForceUnwrapExprSyntax.self) {
-                current = parent
+            if let next = transparentCallWrapper(parent: parent) {
+                current = next
                 continue
             }
             return false
@@ -164,12 +164,26 @@ private enum CallReferenceScanner {
         return false
     }
 
+    private static func transparentCallWrapper(parent: Syntax) -> Syntax? {
+        if parent.is(OptionalChainingExprSyntax.self) || parent.is(ForceUnwrapExprSyntax.self) {
+            return parent
+        }
+        if let elem = parent.as(LabeledExprSyntax.self),
+           elem.label == nil,
+           let list = elem.parent?.as(LabeledExprListSyntax.self),
+           list.count == 1,
+           let tuple = list.parent?.as(TupleExprSyntax.self) {
+            return Syntax(tuple)
+        }
+        return nil
+    }
+
     static func recordTypeQualifiedCall(
         _ call: FunctionCallExprSyntax,
         converter: SourceLocationConverter,
         into summary: inout FileReferenceSummary
     ) {
-        guard let member = call.calledExpression.as(MemberAccessExprSyntax.self),
+        guard let member = ExprUnwrapper.unwrapParentheses(call.calledExpression).as(MemberAccessExprSyntax.self),
               let base = member.base,
               let typePrefix = qualifiedTypePrefix(of: base) else {
             return
@@ -182,12 +196,13 @@ private enum CallReferenceScanner {
     }
 
     private static func qualifiedTypePrefix(of expr: ExprSyntax) -> String? {
-        if let ref = expr.as(DeclReferenceExprSyntax.self) {
+        let unwrapped = ExprUnwrapper.unwrapParentheses(expr)
+        if let ref = unwrapped.as(DeclReferenceExprSyntax.self) {
             let name = SyntaxHelpers.normalizedIdentifier(ref.baseName.text)
             guard let first = name.first, first.isUppercase else { return nil }
             return name
         }
-        if let member = expr.as(MemberAccessExprSyntax.self),
+        if let member = unwrapped.as(MemberAccessExprSyntax.self),
            let base = member.base,
            let parent = qualifiedTypePrefix(of: base) {
             let leaf = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
@@ -270,7 +285,8 @@ enum FileMutationScanner {
         into summary: inout FileReferenceSummary
     ) {
         let memberName = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
-        guard let base = member.base else { return }
+        guard let rawBase = member.base else { return }
+        let base = ExprUnwrapper.unwrapParentheses(rawBase)
         if let baseRef = base.as(DeclReferenceExprSyntax.self) {
             recordDirectBaseMutation(
                 baseName: SyntaxHelpers.normalizedIdentifier(baseRef.baseName.text),

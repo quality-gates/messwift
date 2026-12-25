@@ -28,6 +28,26 @@ struct SameTypeScopeStack {
     }
 }
 
+enum ExprUnwrapper {
+    static func unwrapParentheses(_ expr: ExprSyntax) -> ExprSyntax {
+        var current = expr
+        while let next = singleUnlabeledElement(of: current) {
+            current = next
+        }
+        return current
+    }
+
+    private static func singleUnlabeledElement(of expr: ExprSyntax) -> ExprSyntax? {
+        guard let tuple = expr.as(TupleExprSyntax.self),
+              tuple.elements.count == 1,
+              let only = tuple.elements.first,
+              only.label == nil else {
+            return nil
+        }
+        return only.expression
+    }
+}
+
 enum UsageDeclScanner {
     static func scanVariable(_ variable: VariableDeclSyntax, state: inout UsageScopeState) {
         for binding in variable.bindings {

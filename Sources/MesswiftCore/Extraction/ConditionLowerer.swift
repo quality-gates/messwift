@@ -146,10 +146,11 @@ enum ConditionLowerer {
     }
 
     private static func countCallName(_ called: ExprSyntax) -> String? {
-        if let ref = called.as(DeclReferenceExprSyntax.self), ref.baseName.text == "count" {
+        let unwrapped = ExprUnwrapper.unwrapParentheses(called)
+        if let ref = unwrapped.as(DeclReferenceExprSyntax.self), ref.baseName.text == "count" {
             return "count"
         }
-        if let member = called.as(MemberAccessExprSyntax.self), member.declName.baseName.text == "count" {
+        if let member = unwrapped.as(MemberAccessExprSyntax.self), member.declName.baseName.text == "count" {
             return member.trimmedDescription
         }
         return nil
