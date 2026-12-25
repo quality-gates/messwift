@@ -287,11 +287,101 @@ private func makeNegTempDir() throws -> URL {
     ])
 }
 
-@Test func overloadArityTracksNestedCallsAndByteOffsetsIsolateSingleLineDeclarations() throws {
+@Test func guardAndIfElseBranchesDoNotLeakConditionalShadowsIntoNestedFunctions() throws {
     let source = """
-    struct SingleLineCaller { fileprivate func ping() {} }; func invokeOnSameLine(_ s: SingleLineCaller) { s.ping() }
+    func guardElsePrints(_ callback: ((Int) -> Void)?) {
+        guard let print = callback else {
+            func nested() { print(1) }
+            nested()
+            return
+        }
+        print(2)
+    }
 
+    func ifElsePrints(_ callback: ((Int) -> Void)?) {
+        if let print = callback {
+            func insideThen() { print(1) }
+            insideThen()
+        } else {
+            func insideElse() { print(2) }
+            insideElse()
+        }
+    }
+
+    private struct PrivateLogger {
+        func print(_ n: Int) { _ = n }
+    }
+
+    extension PrivateLogger {
+        var setterHook: Int {
+            get { 0 }
+            set(print) {
+                func inSetter() { print(1) }
+                inSetter()
+            }
+        }
+
+        func fromExtension() {
+            func inExt() { print(2) }
+            inExt()
+        }
+    }
+    """
+
+    let loaded = try RulesetLoader.load(spec: "design")
+    let report = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/BranchShadows.swift", source: source)],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.map(\.rule) == ["DevelopmentCodeFragment", "DevelopmentCodeFragment"])
+    #expect(report.violations.map(\.beginLine) == [3, 15])
+}
+
+@Test func sameTypeTrackingPreservesClosureCapturesIfConfigAndRejectsEscapedSelf() throws {
+    let source = """
+    struct CapturedPeer {
+        private let hidden = 1
+        private let ifConfigField = 2
+        private let dead = 3
+
+        func captureExplicit(_ other: CapturedPeer) -> () -> Int {
+            return { [other] in other.hidden }
+        }
+
+        func conditionalPeer(_ other: CapturedPeer) -> Int {
+            #if DEBUG
+            let copy = other
+            #else
+            let copy = self
+            #endif
+            return copy.ifConfigField
+        }
+
+        func escapedSelf(_ `self`: Int) -> Int {
+            `self`.dead
+        }
+    }
+    """
+
+    let loaded = try RulesetLoader.load(spec: "unusedcode")
+    let report = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/CaptureAndEscapedSelf.swift", source: source)],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.map(\.description) == [
+        "Avoid unused private fields such as 'dead'.",
+    ])
+}
+
+@Test func overloadArityChecksTypeQualifiedCallsNestedCallsAndFileprivateCallers() throws {
+    let source = """
     struct OverloadDead {
+        static let value = OverloadDead.make()
+        static func make() -> Int { 1 }
+        private static func make(_ n: Int) -> Int { n }
+
         func loop() -> Int { 1 }
         private func loop(_ n: Int) -> Int { n <= 0 ? 0 : loop(n - 1) }
         func entry() -> Int { loop() }
@@ -307,20 +397,43 @@ private func makeNegTempDir() throws -> URL {
         }
     }
 
+    struct FilePrivateOverload {
+        func ping() {}
+        fileprivate func ping(_ n: Int) { _ = n }
+    }
+    func callZeroArg(_ s: FilePrivateOverload) { s.ping() }
+    """
+
+    let loaded = try RulesetLoader.load(spec: "unusedcode")
+    let report = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/OverloadArities.swift", source: source)],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.map { "\($0.typeName).\($0.methodName)@\($0.beginLine)" } == [
+        "OverloadDead.make@4",
+        "OverloadDead.loop@7",
+        "FilePrivateOverload.ping@23",
+    ])
+}
+
+@Test func byteOffsetsIsolateSingleLineExternalCallsAndLocalTypes() throws {
+    let source = """
+    struct SingleLineCaller { fileprivate func ping() {} }; func invokeOnSameLine(_ s: SingleLineCaller) { s.ping() }
     func firstOneLine() { struct Local { private let x = 0 } }; func secondOneLine() { struct Local { let x = 0; func read() -> Int { x } } }
     """
 
     let loaded = try RulesetLoader.load(spec: "unusedcode")
     let report = Analyzer.analyze(
-        sources: [(path: "Sources/Neg/OverloadsAndOffsets.swift", source: source)],
+        sources: [(path: "Sources/Neg/SingleLineOffsets.swift", source: source)],
         rules: loaded.rules
     )
     #expect(report.errors.isEmpty)
-    #expect(report.violations.map(\.rule) == ["UnusedPrivateMethod", "UnusedPrivateField"])
-    #expect(report.violations.map(\.description) == [
-        "Avoid unused private methods such as 'loop'.",
-        "Avoid unused private fields such as 'x'.",
-    ])
+    #expect(report.violations.count == 1)
+    #expect(report.violations[0].rule == "UnusedPrivateField")
+    #expect(report.violations[0].typeName == "Local")
+    #expect(report.violations[0].beginLine == 2)
+    #expect(report.violations[0].description == "Avoid unused private fields such as 'x'.")
 }
 
 @Test func switchFallthroughHandlesWhereClauseAndIfConfigBranches() throws {

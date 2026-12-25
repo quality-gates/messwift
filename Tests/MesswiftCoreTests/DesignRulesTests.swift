@@ -783,12 +783,35 @@ private func analyzeDesignMulti(
     #expect(violations[0].typeName == "Payload")
     #expect(violations[0].description == "The class Payload has a coupling between objects value of 14. Consider to reduce the number of dependencies under 13.")
 
+    let atThirteen = try analyzeDesignSingle(
+        source,
+        ruleName: "CouplingBetweenObjects",
+        overrides: ["maximum": "14"]
+    )
+    #expect(atThirteen.count == 1)
+    #expect(atThirteen[0].typeName == "Payload")
+
     let underThreshold = try analyzeDesignSingle(
         source,
         ruleName: "CouplingBetweenObjects",
         overrides: ["maximum": "15"]
     )
     #expect(underThreshold.isEmpty)
+
+    let twelveDeps = """
+    enum TwelvePayload {
+        case a(D01, D02, D03, D04, D05, D06)
+        case b(D07, D08, D09, D10, D11, D12)
+    }
+    enum ThirteenPayload {
+        case a(D01, D02, D03, D04, D05, D06)
+        case b(D07, D08, D09, D10, D11, D12, D13)
+    }
+    """
+    let boundaryViolations = try analyzeDesignSingle(twelveDeps, ruleName: "CouplingBetweenObjects")
+    #expect(boundaryViolations.count == 1)
+    #expect(boundaryViolations[0].typeName == "ThirteenPayload")
+    #expect(boundaryViolations[0].description.contains("value of 13."))
 }
 
 @Test func developmentCodeFragmentAndExitExpressionRespectShadowingAndSameTypeMethods() throws {

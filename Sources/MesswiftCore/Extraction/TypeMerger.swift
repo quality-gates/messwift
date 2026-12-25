@@ -8,7 +8,11 @@ public enum TypeMerger {
             resolvedKeys: resolvedKeys,
             aliasTables: aliasTables
         )
-        let allFunctions = collectAllFunctions(files: files, types: types)
+        let allFunctions = collectAllFunctions(
+            files: files,
+            types: types,
+            fragmentKeys: zip(allFragments, resolvedKeys)
+        )
         let aggregates = buildAggregates(files: files, types: types)
 
         return ProjectFacts(
@@ -246,17 +250,53 @@ public enum TypeMerger {
 
     private static func collectAllFunctions(
         files: [FileFacts],
-        types: [TypeFacts]
+        types: [TypeFacts],
+        fragmentKeys: Zip2Sequence<[TypeFragment], [TypeKey]>
     ) -> [FunctionFacts] {
+        var resolvedExtensionOwner: [FileNameLookupKey: TypeKey] = [:]
+        for (fragment, key) in fragmentKeys where fragment.isExtension && key.privateFile != nil {
+            let lookup = FileNameLookupKey(
+                file: fragment.span.file,
+                module: key.module,
+                qualifiedName: key.qualifiedName
+            )
+            resolvedExtensionOwner[lookup] = key
+        }
         var result: [FunctionFacts] = []
         for file in files {
-            result.append(contentsOf: file.freeFunctions)
+            for fn in file.freeFunctions {
+                if let ownerKey = fn.ownerKey,
+                   ownerKey.privateFile == nil,
+                   let resolved = resolvedExtensionOwner[FileNameLookupKey(
+                       file: file.path,
+                       module: ownerKey.module,
+                       qualifiedName: ownerKey.qualifiedName
+                   )] {
+                    result.append(rekeyFunction(fn, to: resolved))
+                } else {
+                    result.append(fn)
+                }
+            }
         }
         for type in types {
             result.append(contentsOf: type.methods)
             result.append(contentsOf: type.propertyAccessors)
         }
         return result
+    }
+
+    private static func rekeyFunction(_ fn: FunctionFacts, to key: TypeKey) -> FunctionFacts {
+        FunctionFacts(
+            name: fn.name,
+            ownerType: fn.ownerType,
+            ownerKey: key,
+            kind: fn.kind,
+            span: fn.span,
+            signature: fn.signature,
+            controlFlow: fn.controlFlow,
+            usage: fn.usage,
+            byteOffsetRange: fn.byteOffsetRange
+        )
     }
 
     private static func buildAggregates(
@@ -280,13 +320,13 @@ public enum TypeMerger {
         aggregates.protocolMethodsByProtocol = ProtocolMethodResolver.build(from: types)
         return aggregates
     }
+}
 
-    private static func enclosingPrefix(of qualifiedName: String) -> String {
-        guard let dot = qualifiedName.lastIndex(of: ".") else {
-            return ""
-        }
-        return String(qualifiedName[..<dot])
+private func enclosingPrefix(of qualifiedName: String) -> String {
+    guard let dot = qualifiedName.lastIndex(of: ".") else {
+        return ""
     }
+    return String(qualifiedName[..<dot])
 }
 
 private enum ProtocolMethodResolver {
@@ -362,13 +402,6 @@ private enum ProtocolMethodResolver {
             }
         }
         return nil
-    }
-
-    private static func enclosingPrefix(of qualifiedName: String) -> String {
-        guard let dot = qualifiedName.lastIndex(of: ".") else {
-            return ""
-        }
-        return String(qualifiedName[..<dot])
     }
 }
 
@@ -532,12 +565,5 @@ private enum CallableAliasResolver {
             }
         }
         return nil
-    }
-
-    private static func enclosingPrefix(of qualifiedName: String) -> String {
-        guard let dot = qualifiedName.lastIndex(of: ".") else {
-            return ""
-        }
-        return String(qualifiedName[..<dot])
     }
 }

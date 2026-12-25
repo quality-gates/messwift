@@ -118,11 +118,12 @@ enum SyntaxHelpers {
     ) -> [ParameterFacts] {
         clause.parameters.map { param in
             let token = param.secondName ?? param.firstName
-            let name = normalizedIdentifier(token.text)
+            let raw = token.text
+            let name = normalizedIdentifier(raw)
             return ParameterFacts(
                 name: name,
                 line: line(of: token, converter: converter),
-                isWildcard: name == "_",
+                isWildcard: raw == "_",
                 isInOut: isInOut(param.type),
                 typeName: TypeAliasExtractor.namedType(from: param.type),
                 hasDefaultValue: param.defaultValue != nil,
@@ -170,8 +171,9 @@ enum PatternNameExtractor {
         into result: inout [(String, Int)]
     ) {
         if let ident = pattern.as(IdentifierPatternSyntax.self) {
-            let name = SyntaxHelpers.normalizedIdentifier(ident.identifier.text)
-            if name != "_" {
+            let raw = ident.identifier.text
+            if raw != "_" {
+                let name = SyntaxHelpers.normalizedIdentifier(raw)
                 result.append((name, SyntaxHelpers.line(of: ident.identifier, converter: converter)))
             }
             return

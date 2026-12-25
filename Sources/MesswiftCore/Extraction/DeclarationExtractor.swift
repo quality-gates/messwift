@@ -195,8 +195,8 @@ enum DeclarationExtractor {
                 referencedMemberNames: refs.referencedMemberNames,
                 referencedPropertyNames: refs.referencedPropertyNames,
                 typeQualifiedCalls: refs.typeQualifiedCalls,
-                referencedMemberOffsets: refs.referencedMemberOffsets,
-                typeQualifiedCallOffsets: refs.typeQualifiedCallOffsets
+                referencedMemberSites: refs.referencedMemberSites,
+                typeQualifiedCallSites: refs.typeQualifiedCallSites
             ),
             typeAliasTargets: accumulator.typeAliasTargets,
             privateTypeAliasTargets: accumulator.privateTypeAliasTargets

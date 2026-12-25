@@ -456,14 +456,24 @@ public struct GlobalVarFacts: Sendable, Hashable {
     }
 }
 
+public struct CallSiteFact: Sendable, Hashable {
+    public let offset: Int
+    public let argumentCount: Int?
+
+    public init(offset: Int, argumentCount: Int?) {
+        self.offset = offset
+        self.argumentCount = argumentCount
+    }
+}
+
 public struct FileReferenceFacts: Sendable, Hashable {
     public let mutatedIdentifiers: Set<String>
     public let mutatedQualifiedMembers: Set<String>
     public let referencedMemberNames: Set<String>
     public let referencedPropertyNames: Set<String>
     public let typeQualifiedCalls: Set<String>
-    public let referencedMemberOffsets: [String: Set<Int>]
-    public let typeQualifiedCallOffsets: [String: Set<Int>]
+    public let referencedMemberSites: [String: Set<CallSiteFact>]
+    public let typeQualifiedCallSites: [String: Set<CallSiteFact>]
 
     public init(
         mutatedIdentifiers: Set<String> = [],
@@ -471,16 +481,16 @@ public struct FileReferenceFacts: Sendable, Hashable {
         referencedMemberNames: Set<String> = [],
         referencedPropertyNames: Set<String> = [],
         typeQualifiedCalls: Set<String> = [],
-        referencedMemberOffsets: [String: Set<Int>] = [:],
-        typeQualifiedCallOffsets: [String: Set<Int>] = [:]
+        referencedMemberSites: [String: Set<CallSiteFact>] = [:],
+        typeQualifiedCallSites: [String: Set<CallSiteFact>] = [:]
     ) {
         self.mutatedIdentifiers = mutatedIdentifiers
         self.mutatedQualifiedMembers = mutatedQualifiedMembers
         self.referencedMemberNames = referencedMemberNames
         self.referencedPropertyNames = referencedPropertyNames
         self.typeQualifiedCalls = typeQualifiedCalls
-        self.referencedMemberOffsets = referencedMemberOffsets
-        self.typeQualifiedCallOffsets = typeQualifiedCallOffsets
+        self.referencedMemberSites = referencedMemberSites
+        self.typeQualifiedCallSites = typeQualifiedCallSites
     }
 }
 
@@ -495,8 +505,8 @@ public struct FileFacts: Sendable, Hashable {
     public let referencedMemberNames: Set<String>
     public let referencedPropertyNames: Set<String>
     public let typeQualifiedCalls: Set<String>
-    public let referencedMemberOffsets: [String: Set<Int>]
-    public let typeQualifiedCallOffsets: [String: Set<Int>]
+    public let referencedMemberSites: [String: Set<CallSiteFact>]
+    public let typeQualifiedCallSites: [String: Set<CallSiteFact>]
     public let typeAliasTargets: [String: String]
     public let privateTypeAliasTargets: [String: String]
 
@@ -520,8 +530,8 @@ public struct FileFacts: Sendable, Hashable {
         self.referencedMemberNames = references.referencedMemberNames
         self.referencedPropertyNames = references.referencedPropertyNames
         self.typeQualifiedCalls = references.typeQualifiedCalls
-        self.referencedMemberOffsets = references.referencedMemberOffsets
-        self.typeQualifiedCallOffsets = references.typeQualifiedCallOffsets
+        self.referencedMemberSites = references.referencedMemberSites
+        self.typeQualifiedCallSites = references.typeQualifiedCallSites
         self.typeAliasTargets = typeAliasTargets
         self.privateTypeAliasTargets = privateTypeAliasTargets
     }

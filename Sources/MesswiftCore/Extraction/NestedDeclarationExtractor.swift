@@ -37,10 +37,13 @@ enum NestedDeclarationExtractor {
             )
         case .accessors(let list):
             for accessor in list {
+                let accessorShadows = enclosingShadows.union(
+                    NestedShadowCollector.accessorParameterShadows(for: accessor)
+                )
                 extract(
                     from: accessor.body?.statements,
                     enclosingOwnerKey: enclosingOwnerKey,
-                    enclosingShadows: enclosingShadows,
+                    enclosingShadows: accessorShadows,
                     context: context,
                     accumulator: &accumulator
                 )
@@ -62,7 +65,9 @@ enum NestedDeclarationExtractor {
             }
         }
         for item in statements {
-            NestedShadowCollector.collectStatementShadows(item, converter: context.converter, into: &shadows)
+            if case .decl(let decl) = item.item, let variable = decl.as(VariableDeclSyntax.self) {
+                NestedShadowCollector.collectVariableShadows(variable, converter: context.converter, into: &shadows)
+            }
             walk(
                 Syntax(item),
                 enclosingOwnerKey: enclosingOwnerKey,
@@ -70,6 +75,9 @@ enum NestedDeclarationExtractor {
                 context: context,
                 accumulator: &accumulator
             )
+            if case .stmt(let stmt) = item.item, let guardStmt = stmt.as(GuardStmtSyntax.self) {
+                NestedShadowCollector.collectGuardShadows(guardStmt, converter: context.converter, into: &shadows)
+            }
         }
     }
 
@@ -121,6 +129,16 @@ enum NestedDeclarationExtractor {
             )
             return
         }
+        if let ifExpr = node.as(IfExprSyntax.self) {
+            walkIfExpr(
+                ifExpr,
+                enclosingOwnerKey: enclosingOwnerKey,
+                enclosingShadows: enclosingShadows,
+                context: context,
+                accumulator: &accumulator
+            )
+            return
+        }
         let nextShadows = enclosingShadows.union(
             NestedShadowCollector.scopedShadows(for: node, converter: context.converter)
         )
@@ -134,24 +152,84 @@ enum NestedDeclarationExtractor {
             )
         }
     }
+
+    private static func walkIfExpr(
+        _ ifExpr: IfExprSyntax,
+        enclosingOwnerKey: TypeKey?,
+        enclosingShadows: Set<String>,
+        context: ExtractionContext,
+        accumulator: inout DeclarationAccumulator
+    ) {
+        walk(
+            Syntax(ifExpr.conditions),
+            enclosingOwnerKey: enclosingOwnerKey,
+            enclosingShadows: enclosingShadows,
+            context: context,
+            accumulator: &accumulator
+        )
+        var bodyShadows = enclosingShadows
+        NestedShadowCollector.collectConditionShadows(ifExpr.conditions, converter: context.converter, into: &bodyShadows)
+        walkBlock(
+            ifExpr.body.statements,
+            enclosingOwnerKey: enclosingOwnerKey,
+            enclosingShadows: bodyShadows,
+            context: context,
+            accumulator: &accumulator
+        )
+        guard let elseBody = ifExpr.elseBody else { return }
+        switch elseBody {
+        case .codeBlock(let block):
+            walkBlock(
+                block.statements,
+                enclosingOwnerKey: enclosingOwnerKey,
+                enclosingShadows: enclosingShadows,
+                context: context,
+                accumulator: &accumulator
+            )
+        case .ifExpr(let elseIf):
+            walkIfExpr(
+                elseIf,
+                enclosingOwnerKey: enclosingOwnerKey,
+                enclosingShadows: enclosingShadows,
+                context: context,
+                accumulator: &accumulator
+            )
+        }
+    }
 }
 
 private enum NestedShadowCollector {
-    static func collectStatementShadows(
-        _ item: CodeBlockItemSyntax,
+    static func collectVariableShadows(
+        _ variable: VariableDeclSyntax,
         converter: SourceLocationConverter,
         into shadows: inout Set<String>
     ) {
-        if case .decl(let decl) = item.item, let variable = decl.as(VariableDeclSyntax.self) {
-            for binding in variable.bindings {
-                for (name, _) in PatternNameExtractor.names(from: binding.pattern, converter: converter) {
-                    shadows.insert(name)
-                }
+        for binding in variable.bindings {
+            for (name, _) in PatternNameExtractor.names(from: binding.pattern, converter: converter) {
+                shadows.insert(name)
             }
-            return
         }
-        if case .stmt(let stmt) = item.item, let guardStmt = stmt.as(GuardStmtSyntax.self) {
-            collectConditionShadows(guardStmt.conditions, converter: converter, into: &shadows)
+    }
+
+    static func collectGuardShadows(
+        _ guardStmt: GuardStmtSyntax,
+        converter: SourceLocationConverter,
+        into shadows: inout Set<String>
+    ) {
+        collectConditionShadows(guardStmt.conditions, converter: converter, into: &shadows)
+    }
+
+    static func accessorParameterShadows(for accessor: AccessorDeclSyntax) -> Set<String> {
+        if let param = accessor.parameters?.name.text {
+            return [SyntaxHelpers.normalizedIdentifier(param)]
+        }
+        switch accessor.accessorSpecifier.tokenKind {
+        case .keyword(.set), .keyword(.willSet):
+            return ["newValue"]
+        case .keyword(.didSet):
+            return ["oldValue"]
+        default:
+            return []
         }
     }
 
@@ -160,9 +238,7 @@ private enum NestedShadowCollector {
         converter: SourceLocationConverter
     ) -> Set<String> {
         var shadows: Set<String> = []
-        if let ifExpr = node.as(IfExprSyntax.self) {
-            collectConditionShadows(ifExpr.conditions, converter: converter, into: &shadows)
-        } else if let whileStmt = node.as(WhileStmtSyntax.self) {
+        if let whileStmt = node.as(WhileStmtSyntax.self) {
             collectConditionShadows(whileStmt.conditions, converter: converter, into: &shadows)
         } else if let forStmt = node.as(ForStmtSyntax.self) {
             for (name, _) in PatternNameExtractor.names(from: forStmt.pattern, converter: converter) {
@@ -178,7 +254,7 @@ private enum NestedShadowCollector {
         return shadows
     }
 
-    private static func collectConditionShadows(
+    static func collectConditionShadows(
         _ conditions: ConditionElementListSyntax,
         converter: SourceLocationConverter,
         into shadows: inout Set<String>

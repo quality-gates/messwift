@@ -13,8 +13,15 @@ struct SameTypeScopeStack {
         }
     }
 
+    func topScope() -> [String: Bool] {
+        scopes[scopes.count - 1]
+    }
+
+    mutating func restoreTopScope(_ scope: [String: Bool]) {
+        scopes[scopes.count - 1] = scope
+    }
+
     mutating func set(_ name: String, isSameType: Bool) {
-        guard name != "_" else { return }
         scopes[scopes.count - 1][name] = isSameType
     }
 
@@ -107,8 +114,11 @@ enum SameTypeInstanceTracker {
         guard let ownerType = state.ownerType else { return false }
         let unwrapped = unwrapExpr(expr)
         if let ref = unwrapped.as(DeclReferenceExprSyntax.self) {
+            if ref.baseName.text == "self" {
+                return true
+            }
             let name = SyntaxHelpers.normalizedIdentifier(ref.baseName.text)
-            return name == "self" || state.sameTypes.contains(name)
+            return state.sameTypes.contains(name)
         }
         if let call = unwrapped.as(FunctionCallExprSyntax.self) {
             return isOwnerConstructorCall(call.calledExpression, ownerType: ownerType)

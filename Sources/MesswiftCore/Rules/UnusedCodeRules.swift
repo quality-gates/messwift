@@ -141,36 +141,57 @@ enum UnusedFieldEvaluator {
 }
 
 private struct PrivateMethodCallLookup {
-    let typeCallOffsetsByFile: [String: [String: Set<Int>]]
-    let memberOffsetsByFile: [String: [String: Set<Int>]]
+    let typeCallSitesByFile: [String: [String: Set<CallSiteFact>]]
+    let memberSitesByFile: [String: [String: Set<CallSiteFact>]]
 
     init(files: [FileFacts]) {
-        var typeCalls: [String: [String: Set<Int>]] = [:]
-        var memberOffsets: [String: [String: Set<Int>]] = [:]
+        var typeCalls: [String: [String: Set<CallSiteFact>]] = [:]
+        var memberSites: [String: [String: Set<CallSiteFact>]] = [:]
         for file in files {
-            for (key, offsets) in file.typeQualifiedCallOffsets {
-                typeCalls[file.path, default: [:]][key, default: []].formUnion(offsets)
+            for (key, sites) in file.typeQualifiedCallSites {
+                typeCalls[file.path, default: [:]][key, default: []].formUnion(sites)
             }
-            for (key, offsets) in file.referencedMemberOffsets {
-                memberOffsets[file.path, default: [:]][key, default: []].formUnion(offsets)
+            for (key, sites) in file.referencedMemberSites {
+                memberSites[file.path, default: [:]][key, default: []].formUnion(sites)
             }
         }
-        self.typeCallOffsetsByFile = typeCalls
-        self.memberOffsetsByFile = memberOffsets
+        self.typeCallSitesByFile = typeCalls
+        self.memberSitesByFile = memberSites
     }
 
-    func hasExternalTypeCall(_ qualified: String, inFile file: String, excluding method: FunctionFacts) -> Bool {
-        hasOffsetOutside(typeCallOffsetsByFile[file]?[qualified], range: method.byteOffsetRange)
+    func hasExternalTypeCall(
+        _ qualified: String,
+        inFile file: String,
+        excluding method: FunctionFacts,
+        checkArity: Bool
+    ) -> Bool {
+        hasMatchingSite(typeCallSitesByFile[file]?[qualified], excluding: method, checkArity: checkArity)
     }
 
-    func hasExternalMemberRef(_ name: String, inFile file: String, excluding method: FunctionFacts) -> Bool {
-        hasOffsetOutside(memberOffsetsByFile[file]?[name], range: method.byteOffsetRange)
+    func hasExternalMemberRef(
+        _ name: String,
+        inFile file: String,
+        excluding method: FunctionFacts,
+        checkArity: Bool
+    ) -> Bool {
+        hasMatchingSite(memberSitesByFile[file]?[name], excluding: method, checkArity: checkArity)
     }
 
-    private func hasOffsetOutside(_ offsets: Set<Int>?, range: Range<Int>?) -> Bool {
-        guard let offsets, !offsets.isEmpty else { return false }
-        guard let range else { return true }
-        return offsets.contains { !range.contains($0) }
+    private func hasMatchingSite(
+        _ sites: Set<CallSiteFact>?,
+        excluding method: FunctionFacts,
+        checkArity: Bool
+    ) -> Bool {
+        guard let sites, !sites.isEmpty else { return false }
+        return sites.contains { site in
+            if let range = method.byteOffsetRange, range.contains(site.offset) {
+                return false
+            }
+            guard checkArity, let argCount = site.argumentCount else {
+                return true
+            }
+            return UnusedMethodEvaluator.argumentCountMatches(argCount, for: method)
+        }
     }
 }
 
@@ -263,16 +284,31 @@ enum UnusedMethodEvaluator {
         protocolMethods: Set<String>,
         lookup: PrivateMethodCallLookup
     ) -> Bool {
+        let hasOverloads = type.methods.count(where: { $0.name == method.name }) > 1
         if protocolMethods.contains(method.name)
-            || isReferencedExternallyInType(method, excludingMethodAt: methodIndex, on: type) {
+            || isReferencedExternallyInType(method, excludingMethodAt: methodIndex, hasOverloads: hasOverloads, on: type) {
             return true
         }
-        if lookup.hasExternalTypeCall("\(type.name).\(method.name)", inFile: method.span.file, excluding: method)
-            || lookup.hasExternalTypeCall("\(shortTypeName).\(method.name)", inFile: method.span.file, excluding: method) {
+        if lookup.hasExternalTypeCall(
+            "\(type.name).\(method.name)",
+            inFile: method.span.file,
+            excluding: method,
+            checkArity: hasOverloads
+        ) || lookup.hasExternalTypeCall(
+            "\(shortTypeName).\(method.name)",
+            inFile: method.span.file,
+            excluding: method,
+            checkArity: hasOverloads
+        ) {
             return true
         }
         if method.signature.access == .fileprivate,
-           lookup.hasExternalMemberRef(method.name, inFile: method.span.file, excluding: method) {
+           lookup.hasExternalMemberRef(
+               method.name,
+               inFile: method.span.file,
+               excluding: method,
+               checkArity: hasOverloads
+           ) {
             return true
         }
         return false
@@ -281,10 +317,10 @@ enum UnusedMethodEvaluator {
     private static func isReferencedExternallyInType(
         _ method: FunctionFacts,
         excludingMethodAt excludedIndex: Int,
+        hasOverloads: Bool,
         on type: TypeFacts
     ) -> Bool {
         let name = method.name
-        let hasOverloads = type.methods.count(where: { $0.name == name }) > 1
         if type.initializerReadMemberNames.contains(name) {
             return true
         }
@@ -325,10 +361,14 @@ enum UnusedMethodEvaluator {
         guard checkArity, let observedArities, !observedArities.isEmpty else {
             return true
         }
+        return observedArities.contains { argumentCountMatches($0, for: method) }
+    }
+
+    static func argumentCountMatches(_ argumentCount: Int, for method: FunctionFacts) -> Bool {
         let minArgs = method.signature.parameters.count { !$0.hasDefaultValue && !$0.isVariadic }
         let hasVariadic = method.signature.parameters.contains(where: \.isVariadic)
         let maxArgs = hasVariadic ? Int.max : method.signature.parameters.count
-        return observedArities.contains { $0 >= minArgs && $0 <= maxArgs }
+        return argumentCount >= minArgs && argumentCount <= maxArgs
     }
 
     private static func shortTypeName(of qualifiedName: String) -> String {

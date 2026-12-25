@@ -569,7 +569,9 @@ enum UsageScanner {
     ) {
         let topIndex = state.scopes.count - 1
         let baseScope = state.scopes[topIndex]
+        let baseSameTypes = state.sameTypes.topScope()
         var branchScopes: [[String: ScopeEntry]] = []
+        var mergedSameTypes = baseSameTypes
         var hasUnconditionalElse = false
         for clause in ifConfig.clauses {
             if clause.condition == nil {
@@ -577,8 +579,12 @@ enum UsageScanner {
             }
             if case .statements(let stmts) = clause.elements {
                 state.scopes[topIndex] = baseScope
+                state.sameTypes.restoreTopScope(baseSameTypes)
                 scanStatements(stmts, state: &state)
                 branchScopes.append(state.scopes[topIndex])
+                for (name, flag) in state.sameTypes.topScope() where flag {
+                    mergedSameTypes[name] = true
+                }
             } else {
                 branchScopes.append(baseScope)
             }
@@ -592,6 +598,7 @@ enum UsageScanner {
             onto: baseScope,
             resolveOuter: { state.resolve($0) }
         )
+        state.sameTypes.restoreTopScope(mergedSameTypes)
     }
 
     private static func scanStmt(_ stmt: StmtSyntax, state: inout UsageScopeState) {
@@ -875,20 +882,22 @@ enum UsageBranchScanner {
     }
 
     static func scanClosure(_ closure: ClosureExprSyntax, state: inout UsageScopeState) {
-        var captureNames: [String] = []
+        var captures: [(name: String, isSameType: Bool)] = []
         if let capture = closure.signature?.capture {
             for item in capture.items {
+                let isSameType = SameTypeInstanceTracker.isSameTypeExpr(item.expression, state: state)
                 UsageExprScanner.scanRead(item.expression, state: &state)
                 if let alias = item.name?.text {
-                    captureNames.append(SyntaxHelpers.normalizedIdentifier(alias))
+                    captures.append((SyntaxHelpers.normalizedIdentifier(alias), isSameType))
                 } else if let ref = item.expression.as(DeclReferenceExprSyntax.self) {
-                    captureNames.append(SyntaxHelpers.normalizedIdentifier(ref.baseName.text))
+                    captures.append((SyntaxHelpers.normalizedIdentifier(ref.baseName.text), isSameType))
                 }
             }
         }
         state.pushScope()
-        for name in captureNames {
-            state.declareShadow(name: name)
+        for entry in captures {
+            state.declareShadow(name: entry.name)
+            state.sameTypes.set(entry.name, isSameType: entry.isSameType)
         }
         bindClosureParameters(closure.signature?.parameterClause, state: &state)
         UsageScanner.scanStatements(closure.statements, state: &state)

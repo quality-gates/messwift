@@ -6,8 +6,8 @@ struct FileReferenceSummary {
     var referencedMemberNames: Set<String> = []
     var referencedPropertyNames: Set<String> = []
     var typeQualifiedCalls: Set<String> = []
-    var referencedMemberOffsets: [String: Set<Int>] = [:]
-    var typeQualifiedCallOffsets: [String: Set<Int>] = [:]
+    var referencedMemberSites: [String: Set<CallSiteFact>] = [:]
+    var typeQualifiedCallSites: [String: Set<CallSiteFact>] = [:]
 }
 
 enum FileReferenceScanner {
@@ -96,9 +96,12 @@ enum FileReferenceScanner {
         if let member = node.as(MemberAccessExprSyntax.self) {
             let name = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
             let offset = member.declName.positionAfterSkippingLeadingTrivia.utf8Offset
+            let directCallArgCount = CallReferenceScanner.directCallArgumentCount(for: member)
             summary.referencedMemberNames.insert(name)
-            summary.referencedMemberOffsets[name, default: []].insert(offset)
-            if !CallReferenceScanner.isDirectCallTarget(member) {
+            summary.referencedMemberSites[name, default: []].insert(
+                CallSiteFact(offset: offset, argumentCount: directCallArgCount)
+            )
+            if directCallArgCount == nil {
                 summary.referencedPropertyNames.insert(name)
             }
             return
@@ -110,7 +113,9 @@ enum FileReferenceScanner {
                     let name = SyntaxHelpers.normalizedIdentifier(prop.declName.baseName.text)
                     summary.referencedMemberNames.insert(name)
                     summary.referencedPropertyNames.insert(name)
-                    summary.referencedMemberOffsets[name, default: []].insert(offset)
+                    summary.referencedMemberSites[name, default: []].insert(
+                        CallSiteFact(offset: offset, argumentCount: nil)
+                    )
                 }
             }
             return
@@ -144,19 +149,26 @@ enum FileReferenceScanner {
 }
 
 private enum CallReferenceScanner {
-    static func isDirectCallTarget(_ member: MemberAccessExprSyntax) -> Bool {
+    static func directCallArgumentCount(for member: MemberAccessExprSyntax) -> Int? {
         var current = Syntax(member)
         while let parent = current.parent {
             if let call = parent.as(FunctionCallExprSyntax.self) {
-                return call.calledExpression.id == current.id
+                guard call.calledExpression.id == current.id else { return nil }
+                return callArgumentCount(call)
             }
             if let next = transparentCallWrapper(parent: parent) {
                 current = next
                 continue
             }
-            return false
+            return nil
         }
-        return false
+        return nil
+    }
+
+    private static func callArgumentCount(_ call: FunctionCallExprSyntax) -> Int {
+        call.arguments.count
+            + (call.trailingClosure == nil ? 0 : 1)
+            + call.additionalTrailingClosures.count
     }
 
     private static func transparentCallWrapper(parent: Syntax) -> Syntax? {
@@ -186,7 +198,9 @@ private enum CallReferenceScanner {
         let qualified = "\(typePrefix).\(memberName)"
         let offset = member.declName.positionAfterSkippingLeadingTrivia.utf8Offset
         summary.typeQualifiedCalls.insert(qualified)
-        summary.typeQualifiedCallOffsets[qualified, default: []].insert(offset)
+        summary.typeQualifiedCallSites[qualified, default: []].insert(
+            CallSiteFact(offset: offset, argumentCount: callArgumentCount(call))
+        )
     }
 
     private static func qualifiedTypePrefix(of expr: ExprSyntax) -> String? {
