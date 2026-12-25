@@ -873,3 +873,26 @@ private func analyzeDesignMulti(
     let exitViolations = try analyzeDesignSingle(source, ruleName: "ExitExpression")
     #expect(exitViolations.map(\.beginLine) == [10, 32])
 }
+
+@Test func callbackReferencesConnectOnlyInstanceMethods() throws {
+    func count(_ callback: String) throws -> Int {
+        let source = """
+        func rec(_ n: Int, h: (Int) -> Void) { h(n) }
+        final class Loader {
+            var failures = 0
+            var attempts = 0
+            func load() {
+                attempts += 1
+                \(callback)
+            }
+            func onError(_ code: Int) { failures += code }
+        }
+        """
+        return try analyzeDesignSingle(source, ruleName: "LackOfCohesionOfMethods").count
+    }
+    for ref in ["onError", "self.onError", "onError(_:)", "self.onError(_:)", "{ self.onError($0) }"] {
+        #expect(try count("rec(attempts, h: \(ref))") == 0)
+    }
+    #expect(try count("let onError: (Int) -> Void = { _ in }; rec(attempts, h: onError)") == 1)
+    #expect(try count("rec(attempts, h: Loader().onError)") == 1)
+}

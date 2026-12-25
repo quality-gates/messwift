@@ -12,7 +12,7 @@ public enum CohesionMetrics {
         }
         guard !candidates.isEmpty else { return 1 }
 
-        let index = buildMethodIndex(candidates: candidates, storedFields: storedFields)
+        let index = buildMethodIndex(candidates: candidates, storedFields: storedFields, fields: type.fields)
         var graph = CohesionGraph(count: candidates.count)
 
         for (methodIndex, method) in candidates.enumerated() {
@@ -31,13 +31,15 @@ public enum CohesionMetrics {
     }
 
     private struct MethodIndex {
+        let fieldNames: Set<String>
         let accessorFieldByName: [String: String]
         let nonAccessorIndicesByName: [String: [Int]]
     }
 
     private static func buildMethodIndex(
         candidates: [FunctionFacts],
-        storedFields: Set<String>
+        storedFields: Set<String>,
+        fields: [FieldFacts]
     ) -> MethodIndex {
         var accessorFieldByName: [String: String] = [:]
         var nonAccessorIndicesByName: [String: [Int]] = [:]
@@ -50,6 +52,7 @@ public enum CohesionMetrics {
             }
         }
         return MethodIndex(
+            fieldNames: Set(fields.map(\.name)),
             accessorFieldByName: accessorFieldByName,
             nonAccessorIndicesByName: nonAccessorIndicesByName
         )
@@ -73,7 +76,9 @@ public enum CohesionMetrics {
         for field in method.usage.selfFieldAccesses where storedFields.contains(field) {
             graph.addFieldUse(method: methodIndex, field: field)
         }
-        for callee in method.usage.selfMethodCalls {
+        // Unlabeled method references have the same syntax as field reads.
+        let references = method.usage.selfFieldAccesses.subtracting(index.fieldNames)
+        for callee in method.usage.selfMethodCalls.union(references) {
             if let wrappedField = index.accessorFieldByName[callee] {
                 graph.addFieldUse(method: methodIndex, field: wrappedField)
             } else if let targets = index.nonAccessorIndicesByName[callee] {

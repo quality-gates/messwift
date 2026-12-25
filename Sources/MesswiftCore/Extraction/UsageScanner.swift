@@ -1243,6 +1243,7 @@ enum UsageExprScanner {
                 let name = SyntaxHelpers.normalizedIdentifier(raw)
                 if let explicitLabels = CallArgumentExtractor.explicitDeclLabels(from: ref.argumentNames),
                    state.resolve(name) == nil {
+                    state.selfMethodCalls.insert(name)
                     state.markLabeledMethodRef(
                         name,
                         signature: CallSignature(
@@ -1397,6 +1398,7 @@ enum UsageMemberScanner {
         let explicitLabels = CallArgumentExtractor.explicitDeclLabels(from: member.declName.argumentNames)
         if isSelfReference(base, state: state) {
             if let explicitLabels {
+                state.selfMethodCalls.insert(name)
                 state.markLabeledMethodRef(
                     name,
                     signature: CallSignature(
