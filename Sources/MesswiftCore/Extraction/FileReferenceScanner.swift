@@ -183,34 +183,10 @@ private enum FileScopeWalker {
             walkBlock(whileStmt.body.statements, scope: condScope, into: &summary)
             return true
         }
-        if let forStmt = node.as(ForStmtSyntax.self) {
-            walkForStmt(forStmt, scope: scope, into: &summary)
-            return true
-        }
-        if let closure = node.as(ClosureExprSyntax.self) {
-            walkClosure(closure, scope: scope, into: &summary)
-            return true
-        }
-        return false
+        return FileClauseScopeWalker.walkClauseOrLoopNode(node, scope: scope, into: &summary)
     }
 
-    private static func walkForStmt(
-        _ forStmt: ForStmtSyntax,
-        scope: FileWalkScope,
-        into summary: inout FileReferenceSummary
-    ) {
-        FileReferenceScanner.walk(Syntax(forStmt.sequence), scope: scope, into: &summary)
-        var loopScope = scope
-        if SelfShadowScanner.patternBindsEscapedSelf(forStmt.pattern) {
-            loopScope.selfShadowed = true
-        }
-        if let whereClause = forStmt.whereClause {
-            FileReferenceScanner.walk(Syntax(whereClause), scope: loopScope, into: &summary)
-        }
-        walkBlock(forStmt.body.statements, scope: loopScope, into: &summary)
-    }
-
-    private static func walkBlock(
+    static func walkBlock(
         _ statements: CodeBlockItemListSyntax,
         scope: FileWalkScope,
         into summary: inout FileReferenceSummary
@@ -296,7 +272,7 @@ private enum FileScopeWalker {
         }
     }
 
-    private static func walkClosure(
+    static func walkClosure(
         _ closure: ClosureExprSyntax,
         scope: FileWalkScope,
         into summary: inout FileReferenceSummary
@@ -314,22 +290,113 @@ private enum FileScopeWalker {
     }
 }
 
+private enum FileClauseScopeWalker {
+    static func walkClauseOrLoopNode(
+        _ node: Syntax,
+        scope: FileWalkScope,
+        into summary: inout FileReferenceSummary
+    ) -> Bool {
+        if let forStmt = node.as(ForStmtSyntax.self) {
+            walkForStmt(forStmt, scope: scope, into: &summary)
+            return true
+        }
+        if let switchCase = node.as(SwitchCaseSyntax.self) {
+            walkSwitchCase(switchCase, scope: scope, into: &summary)
+            return true
+        }
+        if let catchClause = node.as(CatchClauseSyntax.self) {
+            walkCatchClause(catchClause, scope: scope, into: &summary)
+            return true
+        }
+        if let closure = node.as(ClosureExprSyntax.self) {
+            FileScopeWalker.walkClosure(closure, scope: scope, into: &summary)
+            return true
+        }
+        return false
+    }
+
+    private static func walkForStmt(
+        _ forStmt: ForStmtSyntax,
+        scope: FileWalkScope,
+        into summary: inout FileReferenceSummary
+    ) {
+        FileReferenceScanner.walk(Syntax(forStmt.pattern), scope: scope, into: &summary)
+        FileReferenceScanner.walk(Syntax(forStmt.sequence), scope: scope, into: &summary)
+        var loopScope = scope
+        if SelfShadowScanner.patternBindsEscapedSelf(forStmt.pattern) {
+            loopScope.selfShadowed = true
+        }
+        if let whereClause = forStmt.whereClause {
+            FileReferenceScanner.walk(Syntax(whereClause), scope: loopScope, into: &summary)
+        }
+        FileScopeWalker.walkBlock(forStmt.body.statements, scope: loopScope, into: &summary)
+    }
+
+    static func walkSwitchCase(
+        _ switchCase: SwitchCaseSyntax,
+        scope: FileWalkScope,
+        into summary: inout FileReferenceSummary
+    ) {
+        var caseScope = scope
+        if case .case(let label) = switchCase.label {
+            for item in label.caseItems {
+                FileReferenceScanner.walk(Syntax(item.pattern), scope: scope, into: &summary)
+                var itemScope = scope
+                if SelfShadowScanner.patternBindsEscapedSelf(item.pattern) {
+                    itemScope.selfShadowed = true
+                    caseScope.selfShadowed = true
+                }
+                if let whereClause = item.whereClause {
+                    FileReferenceScanner.walk(Syntax(whereClause), scope: itemScope, into: &summary)
+                }
+            }
+        }
+        FileScopeWalker.walkBlock(switchCase.statements, scope: caseScope, into: &summary)
+    }
+
+    static func walkCatchClause(
+        _ catchClause: CatchClauseSyntax,
+        scope: FileWalkScope,
+        into summary: inout FileReferenceSummary
+    ) {
+        var catchScope = scope
+        for item in catchClause.catchItems {
+            var itemScope = scope
+            if let pattern = item.pattern {
+                FileReferenceScanner.walk(Syntax(pattern), scope: scope, into: &summary)
+                if SelfShadowScanner.patternBindsEscapedSelf(pattern) {
+                    itemScope.selfShadowed = true
+                    catchScope.selfShadowed = true
+                }
+            }
+            if let whereClause = item.whereClause {
+                FileReferenceScanner.walk(Syntax(whereClause), scope: itemScope, into: &summary)
+            }
+        }
+        FileScopeWalker.walkBlock(catchClause.body.statements, scope: catchScope, into: &summary)
+    }
+}
+
 private enum CallReferenceScanner {
     static func directCallSite(for member: MemberAccessExprSyntax, offset: Int) -> CallSiteFact {
+        let isTypeQualified = member.base.flatMap(qualifiedTypePrefix(of:)) != nil
         guard let innerCall = enclosingDirectCall(of: Syntax(member)) else {
-            return CallSiteFact(offset: offset, argumentCount: nil)
+            return CallSiteFact(
+                offset: offset,
+                argumentCount: nil,
+                curriedArgumentCount: nil,
+                isLiteralCurriedReceiver: false,
+                isTypeQualified: isTypeQualified
+            )
         }
         let argCount = callArgumentCount(innerCall)
-        let curriedCount: Int?
-        if let base = member.base, qualifiedTypePrefix(of: base) != nil {
-            curriedCount = enclosingCurriedCallArgumentCount(for: innerCall)
-        } else {
-            curriedCount = nil
-        }
+        let curried = isTypeQualified ? enclosingCurriedCallInfo(for: innerCall) : nil
         return CallSiteFact(
             offset: offset,
             argumentCount: argCount,
-            curriedArgumentCount: curriedCount
+            curriedArgumentCount: curried?.argumentCount,
+            isLiteralCurriedReceiver: curried?.isLiteralReceiver ?? false,
+            isTypeQualified: isTypeQualified
         )
     }
 
@@ -348,13 +415,17 @@ private enum CallReferenceScanner {
         return nil
     }
 
-    private static func enclosingCurriedCallArgumentCount(for innerCall: FunctionCallExprSyntax) -> Int? {
+    private static func enclosingCurriedCallInfo(
+        for innerCall: FunctionCallExprSyntax
+    ) -> (argumentCount: Int, isLiteralReceiver: Bool)? {
         guard let receiver = singleUnlabeledArgument(of: innerCall),
-              ExprUnwrapper.canBeCurriedReceiver(receiver),
               let outerCall = enclosingDirectCall(of: Syntax(innerCall)) else {
             return nil
         }
-        return callArgumentCount(outerCall)
+        return (
+            argumentCount: callArgumentCount(outerCall),
+            isLiteralReceiver: !ExprUnwrapper.canBeCurriedReceiver(receiver)
+        )
     }
 
     private static func singleUnlabeledArgument(of call: FunctionCallExprSyntax) -> ExprSyntax? {
@@ -400,13 +471,15 @@ private enum CallReferenceScanner {
         let memberName = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
         let qualified = "\(typePrefix).\(memberName)"
         let offset = member.declName.positionAfterSkippingLeadingTrivia.utf8Offset
-        let curriedCount = enclosingCurriedCallArgumentCount(for: call)
+        let curried = enclosingCurriedCallInfo(for: call)
         summary.typeQualifiedCalls.insert(qualified)
         summary.typeQualifiedCallSites[qualified, default: []].insert(
             CallSiteFact(
                 offset: offset,
                 argumentCount: callArgumentCount(call),
-                curriedArgumentCount: curriedCount
+                curriedArgumentCount: curried?.argumentCount,
+                isLiteralCurriedReceiver: curried?.isLiteralReceiver ?? false,
+                isTypeQualified: true
             )
         )
     }
@@ -442,14 +515,6 @@ private enum SelfShadowScanner {
         }
         if let accessor = node.as(AccessorDeclSyntax.self) {
             return accessor.parameters?.name.text == "`self`"
-        }
-        if let switchCase = node.as(SwitchCaseSyntax.self) {
-            return switchCaseBindsEscapedSelf(switchCase)
-        }
-        if let catchClause = node.as(CatchClauseSyntax.self) {
-            return catchClause.catchItems.contains { item in
-                item.pattern.map(patternBindsEscapedSelf) == true
-            }
         }
         return false
     }
@@ -508,11 +573,6 @@ private enum SelfShadowScanner {
             return patternBindsEscapedSelf(patternExpr.pattern)
         }
         return node.children(viewMode: .sourceAccurate).contains(where: exprContainsEscapedSelfPattern)
-    }
-
-    private static func switchCaseBindsEscapedSelf(_ switchCase: SwitchCaseSyntax) -> Bool {
-        guard case .case(let label) = switchCase.label else { return false }
-        return label.caseItems.contains { patternBindsEscapedSelf($0.pattern) }
     }
 
     private static func parametersBindEscapedSelf(_ clause: FunctionParameterClauseSyntax) -> Bool {

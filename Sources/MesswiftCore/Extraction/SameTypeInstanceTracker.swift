@@ -126,6 +126,54 @@ enum UsageDeclScanner {
             }
         }
     }
+
+    static func scanPatternExpressions(_ pattern: PatternSyntax, state: inout UsageScopeState) {
+        if let exprPattern = pattern.as(ExpressionPatternSyntax.self) {
+            scanPatternExprNode(Syntax(exprPattern.expression), state: &state)
+            return
+        }
+        if let tuple = pattern.as(TuplePatternSyntax.self) {
+            for element in tuple.elements {
+                scanPatternExpressions(element.pattern, state: &state)
+            }
+            return
+        }
+        if let valueBinding = pattern.as(ValueBindingPatternSyntax.self) {
+            scanPatternExpressions(valueBinding.pattern, state: &state)
+        }
+    }
+
+    private static func scanPatternExprNode(_ node: Syntax, state: inout UsageScopeState) {
+        if node.is(PatternExprSyntax.self) {
+            return
+        }
+        if let expr = node.as(ExprSyntax.self) {
+            if containsPatternExpr(node) {
+                if let call = expr.as(FunctionCallExprSyntax.self) {
+                    for arg in call.arguments {
+                        scanPatternExprNode(Syntax(arg.expression), state: &state)
+                    }
+                    return
+                }
+                for child in node.children(viewMode: .sourceAccurate) {
+                    scanPatternExprNode(child, state: &state)
+                }
+                return
+            }
+            UsageExprScanner.scanRead(expr, state: &state)
+            return
+        }
+        for child in node.children(viewMode: .sourceAccurate) {
+            scanPatternExprNode(child, state: &state)
+        }
+    }
+
+    private static func containsPatternExpr(_ node: Syntax) -> Bool {
+        if node.is(PatternExprSyntax.self) {
+            return true
+        }
+        return node.children(viewMode: .sourceAccurate).contains(where: containsPatternExpr)
+    }
 }
 
 enum SameTypeInstanceTracker {

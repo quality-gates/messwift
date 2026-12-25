@@ -40,6 +40,7 @@ struct UsageScopeState {
     var calledMemberNames: Set<String>
     var calledMemberArities: [String: Set<Int>]
     var curriedMemberArities: [String: Set<Int>]
+    var literalCurriedMemberArities: [String: Set<Int>]
     var curriedStaticMemberArities: [String: Set<Int>]
     var captureOuterOnly = false
 
@@ -61,6 +62,7 @@ struct UsageScopeState {
         self.calledMemberNames = []
         self.calledMemberArities = [:]
         self.curriedMemberArities = [:]
+        self.literalCurriedMemberArities = [:]
         self.curriedStaticMemberArities = [:]
 
         for shadowed in outerShadows {
@@ -208,7 +210,8 @@ struct UsageScopeState {
         name: String,
         qualifiedName: String,
         line: Int,
-        argumentCount: Int
+        argumentCount: Int,
+        isLiteralReceiver: Bool
     ) {
         appendCall(
             CallFact(
@@ -220,7 +223,11 @@ struct UsageScopeState {
             )
         )
         calledMemberNames.insert(name)
-        curriedMemberArities[name, default: []].insert(argumentCount)
+        if isLiteralReceiver {
+            literalCurriedMemberArities[name, default: []].insert(argumentCount)
+        } else {
+            curriedMemberArities[name, default: []].insert(argumentCount)
+        }
         curriedStaticMemberArities[name, default: []].insert(1)
     }
 
@@ -293,6 +300,7 @@ struct UsageScopeState {
             calledMemberNames: calledMemberNames,
             calledMemberArities: calledMemberArities,
             curriedMemberArities: curriedMemberArities,
+            literalCurriedMemberArities: literalCurriedMemberArities,
             curriedStaticMemberArities: curriedStaticMemberArities
         )
     }
@@ -781,6 +789,7 @@ enum UsageControlScanner {
 
     private static func scanLoopOrDoStmt(_ stmt: StmtSyntax, state: inout UsageScopeState) {
         if let forStmt = stmt.as(ForStmtSyntax.self) {
+            UsageDeclScanner.scanPatternExpressions(forStmt.pattern, state: &state)
             UsageExprScanner.scanRead(forStmt.sequence, state: &state)
             state.pushScope()
             for (name, line) in PatternNameExtractor.names(from: forStmt.pattern, converter: state.converter) {
@@ -976,6 +985,7 @@ enum UsageBranchScanner {
     ) -> [String: [Int]] {
         var ownBindings: [String: Int] = [:]
         for item in items {
+            UsageDeclScanner.scanPatternExpressions(item.pattern, state: &state)
             for (name, line) in PatternNameExtractor.names(from: item.pattern, converter: state.converter) {
                 guard ownBindings[name] == nil else { continue }
                 if let index = state.declareLocalReturningIndex(name: name, line: line, isLoopVariable: false) {
@@ -1255,7 +1265,6 @@ enum UsageMemberScanner {
     ) -> Bool {
         guard let innerCall = target.as(FunctionCallExprSyntax.self),
               let receiverArg = singleUnlabeledArgument(of: innerCall),
-              ExprUnwrapper.canBeCurriedReceiver(receiverArg, state: state),
               let member = unwrapExpr(innerCall.calledExpression).as(MemberAccessExprSyntax.self),
               let base = member.base,
               isSelfTypeReference(base, ownerType: state.ownerType) else {
@@ -1267,7 +1276,8 @@ enum UsageMemberScanner {
             name: name,
             qualifiedName: qualified,
             line: line,
-            argumentCount: argumentCount
+            argumentCount: argumentCount,
+            isLiteralReceiver: !ExprUnwrapper.canBeCurriedReceiver(receiverArg, state: state)
         )
         UsageExprScanner.scanRead(receiverArg, state: &state)
         return true

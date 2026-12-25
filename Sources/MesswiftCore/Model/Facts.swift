@@ -306,6 +306,7 @@ public struct TypeMemberReferences: Sendable, Hashable {
     public let calledMemberNames: Set<String>
     public let calledMemberArities: [String: Set<Int>]
     public let curriedMemberArities: [String: Set<Int>]
+    public let literalCurriedMemberArities: [String: Set<Int>]
     public let curriedStaticMemberArities: [String: Set<Int>]
 
     public init(
@@ -313,12 +314,14 @@ public struct TypeMemberReferences: Sendable, Hashable {
         calledMemberNames: Set<String> = [],
         calledMemberArities: [String: Set<Int>] = [:],
         curriedMemberArities: [String: Set<Int>] = [:],
+        literalCurriedMemberArities: [String: Set<Int>] = [:],
         curriedStaticMemberArities: [String: Set<Int>] = [:]
     ) {
         self.readMemberNames = readMemberNames
         self.calledMemberNames = calledMemberNames
         self.calledMemberArities = calledMemberArities
         self.curriedMemberArities = curriedMemberArities
+        self.literalCurriedMemberArities = literalCurriedMemberArities
         self.curriedStaticMemberArities = curriedStaticMemberArities
     }
 
@@ -328,7 +331,14 @@ public struct TypeMemberReferences: Sendable, Hashable {
             calledMemberNames: calledMemberNames.union(other.calledMemberNames),
             calledMemberArities: Self.mergeArities(calledMemberArities, other.calledMemberArities),
             curriedMemberArities: Self.mergeArities(curriedMemberArities, other.curriedMemberArities),
-            curriedStaticMemberArities: Self.mergeArities(curriedStaticMemberArities, other.curriedStaticMemberArities)
+            literalCurriedMemberArities: Self.mergeArities(
+                literalCurriedMemberArities,
+                other.literalCurriedMemberArities
+            ),
+            curriedStaticMemberArities: Self.mergeArities(
+                curriedStaticMemberArities,
+                other.curriedStaticMemberArities
+            )
         )
     }
 
@@ -344,12 +354,12 @@ public struct TypeMemberReferences: Sendable, Hashable {
     }
 }
 
-public struct TypeReferenceSummary: Sendable, Hashable {
-    public let readMemberNames: Set<String>
-    public let calledMemberNames: Set<String>
-    public let initializerReferences: TypeMemberReferences
+struct TypeReferenceSummary: Sendable, Hashable {
+    let readMemberNames: Set<String>
+    let calledMemberNames: Set<String>
+    let initializerReferences: TypeMemberReferences
 
-    public init(
+    init(
         readMemberNames: Set<String> = [],
         calledMemberNames: Set<String> = [],
         initializerReferences: TypeMemberReferences = TypeMemberReferences()
@@ -400,7 +410,7 @@ public struct TypeMembers: Sendable, Hashable {
         )
     }
 
-    public init(
+    init(
         fields: [FieldFacts] = [],
         methods: [FunctionFacts] = [],
         propertyAccessors: [FunctionFacts] = [],
@@ -529,11 +539,29 @@ public struct CallSiteFact: Sendable, Hashable {
     public let offset: Int
     public let argumentCount: Int?
     public let curriedArgumentCount: Int?
+    let isLiteralCurriedReceiver: Bool
+    let isTypeQualified: Bool
 
     public init(offset: Int, argumentCount: Int?, curriedArgumentCount: Int? = nil) {
         self.offset = offset
         self.argumentCount = argumentCount
         self.curriedArgumentCount = curriedArgumentCount
+        self.isLiteralCurriedReceiver = false
+        self.isTypeQualified = false
+    }
+
+    init(
+        offset: Int,
+        argumentCount: Int?,
+        curriedArgumentCount: Int?,
+        isLiteralCurriedReceiver: Bool,
+        isTypeQualified: Bool
+    ) {
+        self.offset = offset
+        self.argumentCount = argumentCount
+        self.curriedArgumentCount = curriedArgumentCount
+        self.isLiteralCurriedReceiver = isLiteralCurriedReceiver
+        self.isTypeQualified = isTypeQualified
     }
 }
 
