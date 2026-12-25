@@ -6,6 +6,7 @@ struct UsageBinding {
     let isParameter: Bool
     let isLoopVariable: Bool
     let isInOut: Bool
+    let originalParameter: ParameterFacts?
     var isRead: Bool
 }
 
@@ -27,8 +28,16 @@ enum ScopeEntry: Equatable {
     }
 }
 
+struct MemberSignatureBuffer {
+    var called: [String: Set<CallSignature>] = [:]
+    var curried: [String: Set<CallSignature>] = [:]
+    var literalCurried: [String: Set<LiteralCurriedArity>] = [:]
+    var curriedStatic: [String: Set<CallSignature>] = [:]
+}
+
 struct UsageScopeState {
     let ownerType: String?
+    let sameTypeMemberNames: Set<String>
     let converter: SourceLocationConverter
     var scopes: [[String: ScopeEntry]]
     var sameTypes: SameTypeScopeStack
@@ -38,19 +47,18 @@ struct UsageScopeState {
     var selfMethodCalls: Set<String>
     var readMemberNames: Set<String>
     var calledMemberNames: Set<String>
-    var calledMemberArities: [String: Set<Int>]
-    var curriedMemberArities: [String: Set<Int>]
-    var literalCurriedMemberArities: [String: Set<LiteralCurriedArity>]
-    var curriedStaticMemberArities: [String: Set<Int>]
+    var memberSignatures = MemberSignatureBuffer()
     var captureOuterOnly = false
 
     init(
         ownerType: String?,
         parameters: [ParameterFacts],
         converter: SourceLocationConverter,
-        outerShadows: Set<String> = []
+        outerShadows: Set<String> = [],
+        sameTypeMemberNames: Set<String> = []
     ) {
         self.ownerType = ownerType
+        self.sameTypeMemberNames = sameTypeMemberNames
         self.converter = converter
         self.scopes = [[:]]
         self.sameTypes = SameTypeScopeStack()
@@ -60,10 +68,6 @@ struct UsageScopeState {
         self.selfMethodCalls = []
         self.readMemberNames = []
         self.calledMemberNames = []
-        self.calledMemberArities = [:]
-        self.curriedMemberArities = [:]
-        self.literalCurriedMemberArities = [:]
-        self.curriedStaticMemberArities = [:]
 
         for shadowed in outerShadows {
             scopes[0][shadowed] = .shadowed
@@ -77,6 +81,7 @@ struct UsageScopeState {
                     isParameter: true,
                     isLoopVariable: false,
                     isInOut: param.isInOut,
+                    originalParameter: param,
                     isRead: false
                 )
             )
@@ -134,6 +139,7 @@ struct UsageScopeState {
                 isParameter: false,
                 isLoopVariable: isLoopVariable,
                 isInOut: false,
+                originalParameter: nil,
                 isRead: false
             )
         )
@@ -191,7 +197,7 @@ struct UsageScopeState {
         name: String,
         qualifiedName: String,
         line: Int,
-        argumentCount: Int = 0
+        signature: CallSignature
     ) {
         appendCall(
             CallFact(
@@ -199,18 +205,18 @@ struct UsageScopeState {
                 qualifiedName: qualifiedName,
                 line: line,
                 isSelfCall: false,
-                argumentCount: argumentCount
+                argumentCount: signature.argumentCount
             )
         )
         calledMemberNames.insert(name)
-        calledMemberArities[name, default: []].insert(argumentCount)
+        memberSignatures.called[name, default: []].insert(signature)
     }
 
     mutating func markCurriedTypeMemberCall(
         name: String,
         qualifiedName: String,
         line: Int,
-        argumentCount: Int,
+        signature: CallSignature,
         literalKind: CurriedLiteralKind?
     ) {
         appendCall(
@@ -219,18 +225,20 @@ struct UsageScopeState {
                 qualifiedName: qualifiedName,
                 line: line,
                 isSelfCall: false,
-                argumentCount: argumentCount
+                argumentCount: signature.argumentCount
             )
         )
         calledMemberNames.insert(name)
         if let literalKind {
-            literalCurriedMemberArities[name, default: []].insert(
-                LiteralCurriedArity(argumentCount: argumentCount, literalKind: literalKind)
+            memberSignatures.literalCurried[name, default: []].insert(
+                LiteralCurriedArity(signature: signature, literalKind: literalKind)
             )
         } else {
-            curriedMemberArities[name, default: []].insert(argumentCount)
+            memberSignatures.curried[name, default: []].insert(signature)
         }
-        curriedStaticMemberArities[name, default: []].insert(1)
+        memberSignatures.curriedStatic[name, default: []].insert(
+            CallSignature(argumentCount: 1, labels: [.unlabeled])
+        )
     }
 
     mutating func markCall(
@@ -239,7 +247,7 @@ struct UsageScopeState {
         line: Int,
         isSelfCall: Bool,
         isUnqualified: Bool,
-        argumentCount: Int = 0,
+        signature: CallSignature,
         isEscaped: Bool = false
     ) {
         if isSelfCall {
@@ -249,12 +257,12 @@ struct UsageScopeState {
                     qualifiedName: qualifiedName,
                     line: line,
                     isSelfCall: true,
-                    argumentCount: argumentCount
+                    argumentCount: signature.argumentCount
                 )
             )
             selfMethodCalls.insert(name)
             calledMemberNames.insert(name)
-            calledMemberArities[name, default: []].insert(argumentCount)
+            memberSignatures.called[name, default: []].insert(signature)
             return
         }
         if isUnqualified, let entry = resolve(name) {
@@ -267,7 +275,7 @@ struct UsageScopeState {
                         line: line,
                         isSelfCall: false,
                         isShadowed: true,
-                        argumentCount: argumentCount
+                        argumentCount: signature.argumentCount
                     )
                 )
                 return
@@ -279,14 +287,14 @@ struct UsageScopeState {
                 qualifiedName: qualifiedName,
                 line: line,
                 isSelfCall: false,
-                argumentCount: argumentCount
+                argumentCount: signature.argumentCount
             )
         )
         guard isUnqualified else { return }
         if isCandidateSelfMember(name, isEscaped: isEscaped) {
             selfMethodCalls.insert(name)
             calledMemberNames.insert(name)
-            calledMemberArities[name, default: []].insert(argumentCount)
+            memberSignatures.called[name, default: []].insert(signature)
         }
     }
 
@@ -300,10 +308,10 @@ struct UsageScopeState {
         TypeMemberReferences(
             readMemberNames: readMemberNames,
             calledMemberNames: calledMemberNames,
-            calledMemberArities: calledMemberArities,
-            curriedMemberArities: curriedMemberArities,
-            literalCurriedMemberArities: literalCurriedMemberArities,
-            curriedStaticMemberArities: curriedStaticMemberArities
+            calledMemberSignatures: memberSignatures.called,
+            curriedMemberSignatures: memberSignatures.curried,
+            literalCurriedMemberSignatures: memberSignatures.literalCurried,
+            curriedStaticMemberSignatures: memberSignatures.curriedStatic
         )
     }
 
@@ -368,9 +376,7 @@ private enum UsageResultBuilder {
     ) -> UsageScanResult {
         let unreadParams = state.bindings
             .filter { $0.isParameter && !$0.isRead }
-            .map {
-                ParameterFacts(name: $0.name, line: $0.line, isWildcard: false, isInOut: $0.isInOut)
-            }
+            .compactMap(\.originalParameter)
         let locals = state.bindings
             .filter { !$0.isParameter }
             .map {
@@ -480,13 +486,15 @@ enum UsageScanner {
         isStatic: Bool,
         controlFlow: ControlFlowResult,
         converter: SourceLocationConverter,
-        outerShadows: Set<String> = []
+        outerShadows: Set<String> = [],
+        sameTypeMemberNames: Set<String> = []
     ) -> UsageScanResult {
         var state = UsageScopeState(
             ownerType: ownerType,
             parameters: parameters,
             converter: converter,
-            outerShadows: outerShadows
+            outerShadows: outerShadows,
+            sameTypeMemberNames: sameTypeMemberNames
         )
         state.pushScope()
         scanStatements(statements, state: &state)
@@ -510,12 +518,14 @@ enum UsageScanner {
         parameters: [ParameterFacts],
         ownerType: String?,
         controlFlow: ControlFlowResult,
-        converter: SourceLocationConverter
+        converter: SourceLocationConverter,
+        sameTypeMemberNames: Set<String> = []
     ) -> UsageScanResult {
         var state = UsageScopeState(
             ownerType: ownerType,
             parameters: parameters,
-            converter: converter
+            converter: converter,
+            sameTypeMemberNames: sameTypeMemberNames
         )
         scanAccessor(accessor, state: &state)
         return state.buildResult(
@@ -790,23 +800,9 @@ enum UsageControlScanner {
             UsageExprScanner.scanRead(expr, state: &state)
             return []
         case .optionalBinding(let binding):
-            let items = PatternNameExtractor.bindings(from: binding.pattern, converter: state.converter)
-            let isSameType: Bool
-            if let initExpr = binding.initializer?.value {
-                isSameType = SameTypeInstanceTracker.isSameTypeBinding(
-                    typeSyntax: binding.typeAnnotation?.type,
-                    initExpr: initExpr,
-                    state: state
-                )
-                UsageExprScanner.scanRead(initExpr, state: &state)
-            } else {
-                isSameType = items.count == 1 && (items[0].isSelfKeyword || state.sameTypes.contains(items[0].name))
-                for item in items where !item.isSelfKeyword {
-                    state.markIdentifierRead(item.name, isEscaped: item.isEscaped)
-                }
-            }
-            return items.map { ($0.name, $0.line, isSameType, $0.isSelfKeyword) }
+            return scanOptionalBindingCondition(binding, state: &state)
         case .matchingPattern(let matching):
+            UsageDeclScanner.scanPatternExpressions(matching.pattern, state: &state)
             UsageExprScanner.scanRead(matching.initializer.value, state: &state)
             return PatternNameExtractor.bindings(from: matching.pattern, converter: state.converter)
                 .map { ($0.name, $0.line, false, $0.isSelfKeyword) }
@@ -815,13 +811,56 @@ enum UsageControlScanner {
         }
     }
 
+    private static func scanOptionalBindingCondition(
+        _ binding: OptionalBindingConditionSyntax,
+        state: inout UsageScopeState
+    ) -> [(name: String, line: Int, isSameType: Bool, isSelfKeyword: Bool)] {
+        let items = PatternNameExtractor.bindings(from: binding.pattern, converter: state.converter)
+        let isSameType: Bool
+        if let initExpr = binding.initializer?.value {
+            isSameType = SameTypeInstanceTracker.isSameTypeBinding(
+                typeSyntax: binding.typeAnnotation?.type,
+                initExpr: initExpr,
+                state: state
+            )
+            UsageExprScanner.scanRead(initExpr, state: &state)
+        } else {
+            isSameType = isShorthandSameType(items, state: state)
+            for item in items where !item.isSelfKeyword {
+                state.markIdentifierRead(item.name, isEscaped: item.isEscaped)
+            }
+        }
+        return items.map { ($0.name, $0.line, isSameType, $0.isSelfKeyword) }
+    }
+
+    private static func isShorthandSameType(
+        _ items: [PatternBindingName],
+        state: UsageScopeState
+    ) -> Bool {
+        guard items.count == 1 else { return false }
+        let only = items[0]
+        if only.isSelfKeyword { return true }
+        if state.resolve(only.name) != nil {
+            return state.sameTypes.contains(only.name)
+        }
+        return state.sameTypeMemberNames.contains(only.name)
+    }
+
     private static func scanLoopOrDoStmt(_ stmt: StmtSyntax, state: inout UsageScopeState) {
         if let forStmt = stmt.as(ForStmtSyntax.self) {
             UsageDeclScanner.scanPatternExpressions(forStmt.pattern, state: &state)
             UsageExprScanner.scanRead(forStmt.sequence, state: &state)
             state.pushScope()
+            let isSameType = SameTypeInstanceTracker.matchesOwnerType(
+                forStmt.typeAnnotation?.type,
+                ownerType: state.ownerType,
+                sameTypes: state.sameTypes
+            )
             for (name, line) in PatternNameExtractor.names(from: forStmt.pattern, converter: state.converter) {
                 state.declareLocal(name: name, line: line, isLoopVariable: true)
+                if isSameType {
+                    state.sameTypes.set(name, isSameType: true)
+                }
             }
             if let whereExpr = forStmt.whereClause?.condition {
                 UsageExprScanner.scanRead(whereExpr, state: &state)
@@ -1207,10 +1246,8 @@ enum UsageExprScanner {
     }
 
     private static func scanCall(_ call: FunctionCallExprSyntax, state: inout UsageScopeState) {
-        let argCount = call.arguments.count
-            + (call.trailingClosure == nil ? 0 : 1)
-            + call.additionalTrailingClosures.count
-        UsageMemberScanner.scanCallTarget(call.calledExpression, argumentCount: argCount, state: &state)
+        let signature = CallArgumentExtractor.signature(of: call)
+        UsageMemberScanner.scanCallTarget(call.calledExpression, signature: signature, state: &state)
         for arg in call.arguments {
             scanRead(arg.expression, state: &state)
         }
@@ -1264,7 +1301,7 @@ enum UsageMemberScanner {
 
     static func scanCallTarget(
         _ target: ExprSyntax,
-        argumentCount: Int,
+        signature: CallSignature,
         state: inout UsageScopeState
     ) {
         let unwrapped = unwrapExpr(target)
@@ -1278,16 +1315,16 @@ enum UsageMemberScanner {
                 line: line,
                 isSelfCall: false,
                 isUnqualified: true,
-                argumentCount: argumentCount,
+                signature: signature,
                 isEscaped: raw.hasPrefix("`")
             )
             return
         }
         if let member = unwrapped.as(MemberAccessExprSyntax.self) {
-            scanMemberCallTarget(member, line: line, argumentCount: argumentCount, state: &state)
+            scanMemberCallTarget(member, line: line, signature: signature, state: &state)
             return
         }
-        if scanCurriedSelfTypeCall(unwrapped, line: line, argumentCount: argumentCount, state: &state) {
+        if scanCurriedSelfTypeCall(unwrapped, line: line, signature: signature, state: &state) {
             return
         }
         UsageExprScanner.scanRead(target, state: &state)
@@ -1296,11 +1333,11 @@ enum UsageMemberScanner {
     private static func scanCurriedSelfTypeCall(
         _ target: ExprSyntax,
         line: Int,
-        argumentCount: Int,
+        signature: CallSignature,
         state: inout UsageScopeState
     ) -> Bool {
         guard let innerCall = target.as(FunctionCallExprSyntax.self),
-              let receiverArg = singleUnlabeledArgument(of: innerCall),
+              let receiverArg = CallArgumentExtractor.singleUnlabeledArgument(of: innerCall),
               let member = unwrapExpr(innerCall.calledExpression).as(MemberAccessExprSyntax.self),
               let base = member.base,
               isSelfTypeReference(base, state: state) else {
@@ -1312,28 +1349,17 @@ enum UsageMemberScanner {
             name: name,
             qualifiedName: qualified,
             line: line,
-            argumentCount: argumentCount,
+            signature: signature,
             literalKind: ExprUnwrapper.curriedLiteralKind(for: receiverArg, state: state)
         )
         UsageExprScanner.scanRead(receiverArg, state: &state)
         return true
     }
 
-    private static func singleUnlabeledArgument(of call: FunctionCallExprSyntax) -> ExprSyntax? {
-        guard call.arguments.count == 1,
-              let only = call.arguments.first,
-              only.label == nil,
-              call.trailingClosure == nil,
-              call.additionalTrailingClosures.isEmpty else {
-            return nil
-        }
-        return only.expression
-    }
-
     private static func scanMemberCallTarget(
         _ member: MemberAccessExprSyntax,
         line: Int,
-        argumentCount: Int,
+        signature: CallSignature,
         state: inout UsageScopeState
     ) {
         let name = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
@@ -1344,17 +1370,17 @@ enum UsageMemberScanner {
                 line: line,
                 isSelfCall: true,
                 isUnqualified: false,
-                argumentCount: argumentCount
+                signature: signature
             )
             return
         }
         let qualified = SameTypeInstanceTracker.normalizedQualifiedName(of: ExprSyntax(member))
         if let base = member.base, isSelfTypeReference(base, state: state) {
-            state.markTypeMemberCall(name: name, qualifiedName: qualified, line: line, argumentCount: argumentCount)
+            state.markTypeMemberCall(name: name, qualifiedName: qualified, line: line, signature: signature)
             return
         }
         if let base = member.base, SameTypeInstanceTracker.isSameTypeExpr(base, state: state) {
-            state.markTypeMemberCall(name: name, qualifiedName: qualified, line: line, argumentCount: argumentCount)
+            state.markTypeMemberCall(name: name, qualifiedName: qualified, line: line, signature: signature)
             UsageExprScanner.scanRead(base, state: &state)
             return
         }
@@ -1364,7 +1390,7 @@ enum UsageMemberScanner {
             line: line,
             isSelfCall: false,
             isUnqualified: false,
-            argumentCount: argumentCount
+            signature: signature
         )
         if let base = member.base {
             UsageExprScanner.scanRead(base, state: &state)

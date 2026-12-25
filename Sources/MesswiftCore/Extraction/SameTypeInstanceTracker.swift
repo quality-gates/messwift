@@ -281,11 +281,10 @@ enum SameTypeInstanceTracker {
         guard let ownerType = state.ownerType else { return false }
         let unwrapped = unwrapExpr(expr)
         if let ref = unwrapped.as(DeclReferenceExprSyntax.self) {
-            if ref.baseName.text == "self", state.resolve("self") == nil {
-                return true
-            }
-            let name = SyntaxHelpers.normalizedIdentifier(ref.baseName.text)
-            return state.sameTypes.contains(name)
+            return isSameTypeIdentifier(ref, state: state)
+        }
+        if let member = unwrapped.as(MemberAccessExprSyntax.self) {
+            return isSameTypeSelfMember(member, state: state)
         }
         if let call = unwrapped.as(FunctionCallExprSyntax.self) {
             return isOwnerConstructorCall(
@@ -295,6 +294,37 @@ enum SameTypeInstanceTracker {
             )
         }
         return false
+    }
+
+    private static func isSameTypeIdentifier(_ ref: DeclReferenceExprSyntax, state: UsageScopeState) -> Bool {
+        if ref.baseName.text == "self", state.resolve("self") == nil {
+            return true
+        }
+        let name = SyntaxHelpers.normalizedIdentifier(ref.baseName.text)
+        if state.resolve(name) != nil {
+            return state.sameTypes.contains(name)
+        }
+        return state.sameTypeMemberNames.contains(name)
+    }
+
+    private static func isSameTypeSelfMember(_ member: MemberAccessExprSyntax, state: UsageScopeState) -> Bool {
+        guard let base = member.base,
+              unwrapExpr(base).as(DeclReferenceExprSyntax.self)?.baseName.text == "self",
+              state.resolve("self") == nil else {
+            return false
+        }
+        let memberName = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
+        return state.sameTypeMemberNames.contains(memberName)
+    }
+
+    static func isSameTypeInitializer(_ expr: ExprSyntax, ownerType: String) -> Bool {
+        let unwrapped = unwrapExpr(expr)
+        guard let call = unwrapped.as(FunctionCallExprSyntax.self) else { return false }
+        return isOwnerConstructorCall(
+            call.calledExpression,
+            ownerType: ownerType,
+            sameTypes: SameTypeScopeStack()
+        )
     }
 
     private static func isOwnerConstructorCall(

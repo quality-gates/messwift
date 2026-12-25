@@ -27,47 +27,6 @@ enum SyntaxHelpers {
         }
     }
 
-    private static let nonWrapperAttributes: Set<String> = [
-        "available", "backDeployed", "discardableResult", "dynamicCallable",
-        "dynamicMemberLookup", "exclusivity", "frozen", "GKInspectable",
-        "globalActor",
-        "IBAction", "IBDesignable", "IBInspectable", "IBOutlet", "IBSegueAction",
-        "inlinable", "MainActor", "noDerivative", "nonisolated", "nonobjc",
-        "NSApplicationMain", "NSCopying", "NSManaged", "objc", "objcMembers",
-        "preconcurrency", "propertyWrapper", "resultBuilder", "Sendable",
-        "testable", "UIApplicationMain", "unchecked", "unknown", "usableFromInline",
-        "warn_unqualified_access",
-        "_alwaysEmitIntoClient", "_backDeploy", "_cdecl", "_disfavoredOverload",
-        "_dynamicReplacement", "_effects", "_exported", "_expose", "_extern",
-        "_hasInitialValue", "_hasStorage", "_implements", "_inline", "_lifetime",
-        "_marker", "_noMetadata", "_nonSendable", "_objcRuntimeName", "_optimize",
-        "_originallyDefinedIn", "_preInverseGenerics", "_projectedValueProperty",
-        "_resultDependsOnSelf", "_section", "_semantics", "_silgen_name",
-        "_specialize", "_spi", "_transparent", "_typeEraser", "_unavailableFromAsync",
-        "_unchecked", "_used",
-    ]
-
-    static func hasPropertyWrapperAttribute(_ attributes: AttributeListSyntax) -> Bool {
-        for element in attributes {
-            guard case .attribute(let attr) = element else { continue }
-            let leaf = attributeLeafName(attr.attributeName)
-            if !leaf.isEmpty, !nonWrapperAttributes.contains(leaf) {
-                return true
-            }
-        }
-        return false
-    }
-
-    private static func attributeLeafName(_ type: TypeSyntax) -> String {
-        if let ident = type.as(IdentifierTypeSyntax.self) {
-            return normalizedIdentifier(ident.name.text)
-        }
-        if let member = type.as(MemberTypeSyntax.self) {
-            return normalizedIdentifier(member.name.text)
-        }
-        return ""
-    }
-
     static func isOverride(_ modifiers: DeclModifierListSyntax) -> Bool {
         modifiers.contains { $0.name.tokenKind == .keyword(.override) }
     }
@@ -120,6 +79,8 @@ enum SyntaxHelpers {
             let token = param.secondName ?? param.firstName
             let raw = token.text
             let name = normalizedIdentifier(raw)
+            let firstRaw = param.firstName.text
+            let externalLabel = firstRaw == "_" ? nil : normalizedIdentifier(firstRaw)
             return ParameterFacts(
                 name: name,
                 line: line(of: token, converter: converter),
@@ -127,7 +88,8 @@ enum SyntaxHelpers {
                 isInOut: isInOut(param.type),
                 typeName: TypeAliasExtractor.namedType(from: param.type),
                 hasDefaultValue: param.defaultValue != nil,
-                isVariadic: param.ellipsis != nil
+                isVariadic: param.ellipsis != nil,
+                externalLabel: externalLabel
             )
         }
     }
@@ -152,6 +114,96 @@ enum SyntaxHelpers {
         case .keyword(.private): .private
         default: nil
         }
+    }
+}
+
+enum PropertyWrapperAttributeScanner {
+    private static let nonWrapperAttributes: Set<String> = [
+        "available", "backDeployed", "discardableResult", "dynamicCallable",
+        "dynamicMemberLookup", "exclusivity", "frozen", "GKInspectable",
+        "globalActor",
+        "IBAction", "IBDesignable", "IBInspectable", "IBOutlet", "IBSegueAction",
+        "inlinable", "MainActor", "noDerivative", "nonisolated", "nonobjc",
+        "NSApplicationMain", "NSCopying", "NSManaged", "objc", "objcMembers",
+        "preconcurrency", "propertyWrapper", "resultBuilder", "Sendable",
+        "testable", "UIApplicationMain", "unchecked", "unknown", "usableFromInline",
+        "warn_unqualified_access",
+        "_alwaysEmitIntoClient", "_backDeploy", "_cdecl", "_disfavoredOverload",
+        "_dynamicReplacement", "_effects", "_exported", "_expose", "_extern",
+        "_hasInitialValue", "_hasStorage", "_implements", "_inline", "_lifetime",
+        "_marker", "_noMetadata", "_nonSendable", "_objcRuntimeName", "_optimize",
+        "_originallyDefinedIn", "_preInverseGenerics", "_projectedValueProperty",
+        "_resultDependsOnSelf", "_section", "_semantics", "_silgen_name",
+        "_specialize", "_spi", "_transparent", "_typeEraser", "_unavailableFromAsync",
+        "_unchecked", "_used",
+    ]
+
+    static func hasPropertyWrapperAttribute(_ attributes: AttributeListSyntax) -> Bool {
+        for element in attributes {
+            switch element {
+            case .attribute(let attr):
+                let leaf = attributeLeafName(attr.attributeName)
+                if !leaf.isEmpty, !nonWrapperAttributes.contains(leaf) {
+                    return true
+                }
+            case .ifConfigDecl(let ifConfig):
+                if ifConfigHasPropertyWrapperAttribute(ifConfig) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func ifConfigHasPropertyWrapperAttribute(_ ifConfig: IfConfigDeclSyntax) -> Bool {
+        for clause in ifConfig.clauses {
+            if case .attributes(let nested) = clause.elements,
+               hasPropertyWrapperAttribute(nested) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func attributeLeafName(_ type: TypeSyntax) -> String {
+        if let ident = type.as(IdentifierTypeSyntax.self) {
+            return SyntaxHelpers.normalizedIdentifier(ident.name.text)
+        }
+        if let member = type.as(MemberTypeSyntax.self) {
+            return SyntaxHelpers.normalizedIdentifier(member.name.text)
+        }
+        return ""
+    }
+}
+
+enum CallArgumentExtractor {
+    static func signature(of call: FunctionCallExprSyntax) -> CallSignature {
+        var labels: [CallArgumentLabel] = []
+        for arg in call.arguments {
+            if let label = arg.label?.text {
+                labels.append(.named(SyntaxHelpers.normalizedIdentifier(label)))
+            } else {
+                labels.append(.unlabeled)
+            }
+        }
+        if call.trailingClosure != nil {
+            labels.append(.trailingClosure)
+        }
+        for extra in call.additionalTrailingClosures {
+            labels.append(.named(SyntaxHelpers.normalizedIdentifier(extra.label.text)))
+        }
+        return CallSignature(argumentCount: labels.count, labels: labels)
+    }
+
+    static func singleUnlabeledArgument(of call: FunctionCallExprSyntax) -> ExprSyntax? {
+        guard call.arguments.count == 1,
+              let only = call.arguments.first,
+              only.label == nil,
+              call.trailingClosure == nil,
+              call.additionalTrailingClosures.isEmpty else {
+            return nil
+        }
+        return only.expression
     }
 }
 

@@ -181,10 +181,11 @@ private struct SiteMatchContext {
     }
 
     static func hasStaticOneArgOverload(for method: FunctionFacts, on type: TypeFacts) -> Bool {
-        type.methods.contains {
+        let unlabeledOneArg = CallSignature(argumentCount: 1, labels: [.unlabeled])
+        return type.methods.contains {
             $0.name == method.name
                 && $0.signature.isStatic
-                && UnusedMethodEvaluator.argumentCountMatches(1, for: $0)
+                && CallSignatureMatcher.matches(unlabeledOneArg, for: $0)
         }
     }
 
@@ -200,11 +201,63 @@ private struct SiteMatchContext {
     }
 }
 
+private struct TypeOwnershipResolver {
+    let knownTypeNames: Set<String>
+    let typeAliasesByFile: [String: [String: String]]
+    let moduleTypeAliases: [String: [String: String]]
+
+    init(project: ProjectFacts) {
+        var aliasesByFile: [String: [String: String]] = [:]
+        var aliasesByModule: [String: [String: String]] = [:]
+        for file in project.files {
+            var fileAliases = file.typeAliasTargets
+            for (alias, target) in file.typeAliasTargets {
+                aliasesByModule[file.module, default: [:]][alias] = target
+            }
+            for (alias, target) in file.privateTypeAliasTargets {
+                fileAliases[alias] = target
+            }
+            aliasesByFile[file.path] = fileAliases
+        }
+        self.knownTypeNames = Set(project.types.map(\.name))
+        self.typeAliasesByFile = aliasesByFile
+        self.moduleTypeAliases = aliasesByModule
+    }
+
+    func isMismatchedExplicitReceiver(
+        _ site: CallSiteFact,
+        file: String,
+        owner: TypeFacts
+    ) -> Bool {
+        guard let explicitType = site.typeQualification ?? site.receiverTypeName else {
+            return false
+        }
+        let resolved = typeAliasesByFile[file]?[explicitType]
+            ?? moduleTypeAliases[owner.key.module]?[explicitType]
+            ?? explicitType
+        if matchesOwnerType(resolved, owner: owner) {
+            return false
+        }
+        if owner.localTypeScope != nil {
+            return true
+        }
+        return knownTypeNames.contains(resolved) || resolved.contains(".")
+    }
+
+    private func matchesOwnerType(_ explicitType: String, owner: TypeFacts) -> Bool {
+        explicitType == "Self"
+            || explicitType == owner.name
+            || owner.name.hasSuffix(".\(explicitType)")
+            || explicitType == "\(owner.key.module).\(owner.name)"
+    }
+}
+
 private struct PrivateMethodCallLookup {
     let typeCallSitesByFile: [String: [String: Set<CallSiteFact>]]
     let memberSitesByFile: [String: [String: Set<CallSiteFact>]]
     let fallbackTypeCallsByFile: [String: Set<String>]
     let fallbackMembersByFile: [String: Set<String>]
+    let ownership: TypeOwnershipResolver
 
     init(project: ProjectFacts) {
         var typeCalls: [String: [String: Set<CallSiteFact>]] = [:]
@@ -232,6 +285,7 @@ private struct PrivateMethodCallLookup {
         self.memberSitesByFile = memberSites
         self.fallbackTypeCallsByFile = fallbackTypeCalls
         self.fallbackMembersByFile = fallbackMembers
+        self.ownership = TypeOwnershipResolver(project: project)
     }
 
     func hasExternalTypeCall(
@@ -267,7 +321,7 @@ private struct PrivateMethodCallLookup {
     private func siteMatches(_ site: CallSiteFact, context: SiteMatchContext) -> Bool {
         guard siteInScope(site, context: context) else { return false }
         guard context.checkArity else { return true }
-        if let curriedCount = site.curriedArgumentCount, !context.method.signature.isStatic {
+        if let curried = site.curriedSignature, !context.method.signature.isStatic {
             guard SiteMatchContext.allowsCurried(
                 literalKind: site.literalCurriedKind,
                 hasStaticOneArgOverload: context.hasStaticOneArgOverload,
@@ -275,10 +329,10 @@ private struct PrivateMethodCallLookup {
             ) else {
                 return false
             }
-            return UnusedMethodEvaluator.argumentCountMatches(curriedCount, for: context.method)
+            return CallSignatureMatcher.matches(curried, for: context.method)
         }
-        guard let argCount = site.argumentCount else { return true }
-        return UnusedMethodEvaluator.argumentCountMatches(argCount, for: context.method)
+        guard let callSignature = site.callSignature else { return true }
+        return CallSignatureMatcher.matches(callSignature, for: context.method)
     }
 
     private func siteInScope(_ site: CallSiteFact, context: SiteMatchContext) -> Bool {
@@ -286,6 +340,9 @@ private struct PrivateMethodCallLookup {
             return false
         }
         if context.excludedRanges.contains(where: { $0.contains(site.offset) }) {
+            return false
+        }
+        if ownership.isMismatchedExplicitReceiver(site, file: context.method.span.file, owner: context.ownerType) {
             return false
         }
         if isExcludedByShadowedRange(site, shadowedRanges: context.shadowedRanges) {
@@ -306,9 +363,9 @@ private struct PrivateMethodCallLookup {
                 if rootTypeName(of: qualified) == shadowed.typeName {
                     return true
                 }
-            } else if let receiverRoot = site.receiverTypeRoot,
+            } else if let receiverName = site.receiverTypeName,
                       let origin = site.receiverOriginOffset,
-                      receiverRoot == shadowed.typeName,
+                      rootTypeName(of: receiverName) == shadowed.typeName,
                       shadowed.range.contains(origin) {
                 return true
             }
@@ -510,32 +567,25 @@ enum UnusedMethodEvaluator {
         guard refs.calledMemberNames.contains(method.name) else {
             return false
         }
-        guard checkArity, refs.hasAnyRecordedArities(for: method.name) else {
+        guard checkArity, refs.hasAnyRecordedSignatures(for: method.name) else {
             return true
         }
-        var combined = refs.calledMemberArities[method.name] ?? []
+        var combined = refs.calledMemberSignatures[method.name] ?? []
         if method.signature.isStatic {
-            combined.formUnion(refs.curriedStaticMemberArities[method.name] ?? [])
+            combined.formUnion(refs.curriedStaticMemberSignatures[method.name] ?? [])
         } else {
-            combined.formUnion(refs.curriedMemberArities[method.name] ?? [])
-            for item in refs.literalCurriedMemberArities[method.name] ?? [] {
+            combined.formUnion(refs.curriedMemberSignatures[method.name] ?? [])
+            for item in refs.literalCurriedMemberSignatures[method.name] ?? [] {
                 if SiteMatchContext.allowsCurried(
                     literalKind: item.literalKind,
                     hasStaticOneArgOverload: hasStaticOneArg,
                     on: type
                 ) {
-                    combined.insert(item.argumentCount)
+                    combined.insert(item.signature)
                 }
             }
         }
-        return combined.contains { argumentCountMatches($0, for: method) }
-    }
-
-    static func argumentCountMatches(_ argumentCount: Int, for method: FunctionFacts) -> Bool {
-        let minArgs = method.signature.parameters.count { !$0.hasDefaultValue && !$0.isVariadic }
-        let hasVariadic = method.signature.parameters.contains(where: \.isVariadic)
-        let maxArgs = hasVariadic ? Int.max : method.signature.parameters.count
-        return argumentCount >= minArgs && argumentCount <= maxArgs
+        return combined.contains { CallSignatureMatcher.matches($0, for: method) }
     }
 
     private static func shortTypeName(of qualifiedName: String) -> String {
@@ -543,6 +593,82 @@ enum UnusedMethodEvaluator {
             return qualifiedName
         }
         return String(qualifiedName[qualifiedName.index(after: dot)...])
+    }
+}
+
+private enum CallSignatureMatcher {
+    static func matches(_ signature: CallSignature, for method: FunctionFacts) -> Bool {
+        guard let labels = signature.labels else {
+            return arityMatches(signature.argumentCount, for: method)
+        }
+        return matchLabels(
+            labels,
+            argIndex: 0,
+            params: method.signature.parameters,
+            paramIndex: 0
+        )
+    }
+
+    private static func arityMatches(_ argumentCount: Int, for method: FunctionFacts) -> Bool {
+        let minArgs = method.signature.parameters.count { !$0.hasDefaultValue && !$0.isVariadic }
+        let hasVariadic = method.signature.parameters.contains(where: \.isVariadic)
+        let maxArgs = hasVariadic ? Int.max : method.signature.parameters.count
+        return argumentCount >= minArgs && argumentCount <= maxArgs
+    }
+
+    private static func matchLabels(
+        _ labels: [CallArgumentLabel],
+        argIndex: Int,
+        params: [ParameterFacts],
+        paramIndex: Int
+    ) -> Bool {
+        if argIndex == labels.count {
+            return params[paramIndex...].allSatisfy { $0.hasDefaultValue || $0.isVariadic }
+        }
+        guard paramIndex < params.count else { return false }
+        let param = params[paramIndex]
+        if isSkippable(param),
+           matchLabels(labels, argIndex: argIndex, params: params, paramIndex: paramIndex + 1) {
+            return true
+        }
+        guard labelMatches(labels[argIndex], param: param) else { return false }
+        if matchLabels(labels, argIndex: argIndex + 1, params: params, paramIndex: paramIndex + 1) {
+            return true
+        }
+        return param.isVariadic
+            && matchVariadicTail(labels, afterArg: argIndex, params: params, paramIndex: paramIndex)
+    }
+
+    private static func isSkippable(_ param: ParameterFacts) -> Bool {
+        param.hasDefaultValue || param.isVariadic
+    }
+
+    private static func matchVariadicTail(
+        _ labels: [CallArgumentLabel],
+        afterArg argIndex: Int,
+        params: [ParameterFacts],
+        paramIndex: Int
+    ) -> Bool {
+        let totalLabels = labels.count
+        var nextArg = argIndex + 1
+        while nextArg < totalLabels, labels[nextArg] == .unlabeled {
+            nextArg += 1
+            if matchLabels(labels, argIndex: nextArg, params: params, paramIndex: paramIndex + 1) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func labelMatches(_ label: CallArgumentLabel, param: ParameterFacts) -> Bool {
+        switch label {
+        case .trailingClosure:
+            return true
+        case .unlabeled:
+            return param.externalLabel == nil
+        case .named(let name):
+            return param.externalLabel == name
+        }
     }
 }
 

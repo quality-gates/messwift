@@ -11,7 +11,7 @@ struct FileReferenceSummary {
 }
 
 struct ReceiverTypeBinding: Sendable, Hashable {
-    let typeRoot: String
+    let typeName: String
     let originOffset: Int
 }
 
@@ -113,7 +113,7 @@ enum FileReferenceScanner {
             let site = CallReferenceScanner.directCallSite(for: member, offset: offset, scope: scope)
             summary.referencedMemberNames.insert(name)
             summary.referencedMemberSites[name, default: []].insert(site)
-            if site.argumentCount == nil {
+            if site.callSignature == nil {
                 summary.referencedPropertyNames.insert(name)
             }
             return
@@ -126,7 +126,7 @@ enum FileReferenceScanner {
                     summary.referencedMemberNames.insert(name)
                     summary.referencedPropertyNames.insert(name)
                     summary.referencedMemberSites[name, default: []].insert(
-                        CallSiteFact(offset: offset, argumentCount: nil)
+                        CallSiteFact(offset: offset, callSignature: nil)
                     )
                 }
             }
@@ -355,7 +355,12 @@ private enum FileClauseScopeWalker {
         if SelfShadowScanner.patternBindsEscapedSelf(forStmt.pattern) {
             loopScope.selfShadowed = true
         }
-        PatternBindingTracker.clearPatternBindings(from: forStmt.pattern, into: &loopScope.localTypeBindings)
+        ReceiverOriginResolver.recordBinding(
+            from: forStmt.pattern,
+            typeAnnotation: forStmt.typeAnnotation?.type,
+            initializer: nil,
+            into: &loopScope
+        )
         if let whereClause = forStmt.whereClause {
             FileReferenceScanner.walk(Syntax(whereClause), scope: loopScope, into: &summary)
         }
@@ -418,48 +423,43 @@ private enum FileClauseScopeWalker {
 }
 
 private enum ReceiverTypeExtractor {
-    static func rootTypeName(of qualified: String) -> String {
-        guard let dot = qualified.firstIndex(of: ".") else { return qualified }
-        return String(qualified[..<dot])
-    }
-
-    static func typeRoot(from type: TypeSyntax) -> String? {
+    static func typeName(from type: TypeSyntax) -> String? {
         if let opt = type.as(OptionalTypeSyntax.self) {
-            return typeRoot(from: opt.wrappedType)
+            return typeName(from: opt.wrappedType)
         }
         if let iuo = type.as(ImplicitlyUnwrappedOptionalTypeSyntax.self) {
-            return typeRoot(from: iuo.wrappedType)
+            return typeName(from: iuo.wrappedType)
         }
         if let attr = type.as(AttributedTypeSyntax.self) {
-            return typeRoot(from: attr.baseType)
+            return typeName(from: attr.baseType)
         }
         if let tuple = type.as(TupleTypeSyntax.self),
            tuple.elements.count == 1,
            let only = tuple.elements.first,
            only.firstName == nil {
-            return typeRoot(from: only.type)
+            return typeName(from: only.type)
         }
-        return namedTypeRoot(from: type)
+        return namedTypeName(from: type)
     }
 
-    private static func namedTypeRoot(from type: TypeSyntax) -> String? {
+    private static func namedTypeName(from type: TypeSyntax) -> String? {
         if let ident = type.as(IdentifierTypeSyntax.self) {
             let name = SyntaxHelpers.normalizedIdentifier(ident.name.text)
             if name == "Optional",
                let arg = singleGenericTypeArgument(of: ident.genericArgumentClause) {
-                return typeRoot(from: arg)
+                return typeName(from: arg)
             }
             return name
         }
         if let member = type.as(MemberTypeSyntax.self) {
-            let baseRoot = namedTypeRoot(from: member.baseType)
+            guard let baseName = namedTypeName(from: member.baseType) else { return nil }
             let leaf = SyntaxHelpers.normalizedIdentifier(member.name.text)
-            if baseRoot == "Swift",
+            if baseName == "Swift",
                leaf == "Optional",
                let arg = singleGenericTypeArgument(of: member.genericArgumentClause) {
-                return typeRoot(from: arg)
+                return typeName(from: arg)
             }
-            return baseRoot
+            return "\(baseName).\(leaf)"
         }
         return nil
     }
@@ -485,10 +485,10 @@ private enum ReceiverTypeExtractor {
         }
         if let call = unwrapped.as(FunctionCallExprSyntax.self),
            let prefix = constructedTypePrefix(of: call.calledExpression) {
-            return ReceiverTypeBinding(typeRoot: rootTypeName(of: prefix), originOffset: offset)
+            return ReceiverTypeBinding(typeName: prefix, originOffset: offset)
         }
-        if let castRoot = castTargetTypeRoot(of: unwrapped) {
-            return ReceiverTypeBinding(typeRoot: castRoot, originOffset: offset)
+        if let castName = castTargetTypeName(of: unwrapped) {
+            return ReceiverTypeBinding(typeName: castName, originOffset: offset)
         }
         return nil
     }
@@ -506,16 +506,16 @@ private enum ReceiverTypeExtractor {
         return nil
     }
 
-    private static func castTargetTypeRoot(of expr: ExprSyntax) -> String? {
+    private static func castTargetTypeName(of expr: ExprSyntax) -> String? {
         if let asExpr = expr.as(AsExprSyntax.self) {
-            return typeRoot(from: asExpr.type)
+            return typeName(from: asExpr.type)
         }
         if let seq = expr.as(SequenceExprSyntax.self) {
             let elements = Array(seq.elements)
             if elements.count >= 2,
                elements[elements.count - 2].is(UnresolvedAsExprSyntax.self),
                let typeExpr = elements.last?.as(TypeExprSyntax.self) {
-                return typeRoot(from: typeExpr.type)
+                return typeName(from: typeExpr.type)
             }
         }
         return nil
@@ -540,9 +540,9 @@ private enum PatternBindingTracker {
         let raw = token.text
         guard raw != "_" else { return }
         let name = SyntaxHelpers.normalizedIdentifier(raw)
-        if let type, let root = ReceiverTypeExtractor.typeRoot(from: type) {
+        if let type, let resolvedName = ReceiverTypeExtractor.typeName(from: type) {
             let offset = token.positionAfterSkippingLeadingTrivia.utf8Offset
-            bindings[name] = ReceiverTypeBinding(typeRoot: root, originOffset: offset)
+            bindings[name] = ReceiverTypeBinding(typeName: resolvedName, originOffset: offset)
         } else {
             bindings.removeValue(forKey: name)
         }
@@ -660,8 +660,8 @@ private enum ReceiverOriginResolver {
     ) {
         let offset = pattern.positionAfterSkippingLeadingTrivia.utf8Offset
         let resolved: ReceiverTypeBinding?
-        if let typeAnnotation, let root = ReceiverTypeExtractor.typeRoot(from: typeAnnotation) {
-            resolved = ReceiverTypeBinding(typeRoot: root, originOffset: offset)
+        if let typeAnnotation, let resolvedName = ReceiverTypeExtractor.typeName(from: typeAnnotation) {
+            resolved = ReceiverTypeBinding(typeName: resolvedName, originOffset: offset)
         } else if let initializer {
             resolved = ReceiverTypeExtractor.bindingFromExpression(initializer, offset: offset, scope: scope)
         } else {
@@ -774,23 +774,23 @@ private enum CallReferenceScanner {
         guard let innerCall = enclosingDirectCall(of: Syntax(member)) else {
             return CallSiteFact(
                 offset: offset,
-                argumentCount: nil,
-                curriedArgumentCount: nil,
+                callSignature: nil,
+                curriedSignature: nil,
                 literalCurriedKind: nil,
                 typeQualification: typeQualification,
-                receiverTypeRoot: receiverBinding?.typeRoot,
+                receiverTypeName: receiverBinding?.typeName,
                 receiverOriginOffset: receiverBinding?.originOffset
             )
         }
-        let argCount = callArgumentCount(innerCall)
+        let signature = CallArgumentExtractor.signature(of: innerCall)
         let curried = typeQualification != nil ? enclosingCurriedCallInfo(for: innerCall) : nil
         return CallSiteFact(
             offset: offset,
-            argumentCount: argCount,
-            curriedArgumentCount: curried?.argumentCount,
+            callSignature: signature,
+            curriedSignature: curried?.signature,
             literalCurriedKind: curried?.literalKind,
             typeQualification: typeQualification,
-            receiverTypeRoot: receiverBinding?.typeRoot,
+            receiverTypeName: receiverBinding?.typeName,
             receiverOriginOffset: receiverBinding?.originOffset
         )
     }
@@ -812,32 +812,15 @@ private enum CallReferenceScanner {
 
     private static func enclosingCurriedCallInfo(
         for innerCall: FunctionCallExprSyntax
-    ) -> (argumentCount: Int, literalKind: CurriedLiteralKind?)? {
-        guard let receiver = singleUnlabeledArgument(of: innerCall),
+    ) -> (signature: CallSignature, literalKind: CurriedLiteralKind?)? {
+        guard let receiver = CallArgumentExtractor.singleUnlabeledArgument(of: innerCall),
               let outerCall = enclosingDirectCall(of: Syntax(innerCall)) else {
             return nil
         }
         return (
-            argumentCount: callArgumentCount(outerCall),
+            signature: CallArgumentExtractor.signature(of: outerCall),
             literalKind: ExprUnwrapper.curriedLiteralKind(for: receiver)
         )
-    }
-
-    private static func singleUnlabeledArgument(of call: FunctionCallExprSyntax) -> ExprSyntax? {
-        guard call.arguments.count == 1,
-              let only = call.arguments.first,
-              only.label == nil,
-              call.trailingClosure == nil,
-              call.additionalTrailingClosures.isEmpty else {
-            return nil
-        }
-        return only.expression
-    }
-
-    private static func callArgumentCount(_ call: FunctionCallExprSyntax) -> Int {
-        call.arguments.count
-            + (call.trailingClosure == nil ? 0 : 1)
-            + call.additionalTrailingClosures.count
     }
 
     private static func transparentCallWrapper(parent: Syntax) -> Syntax? {
@@ -871,8 +854,8 @@ private enum CallReferenceScanner {
         summary.typeQualifiedCallSites[qualified, default: []].insert(
             CallSiteFact(
                 offset: offset,
-                argumentCount: callArgumentCount(call),
-                curriedArgumentCount: curried?.argumentCount,
+                callSignature: CallArgumentExtractor.signature(of: call),
+                curriedSignature: curried?.signature,
                 literalCurriedKind: curried?.literalKind,
                 typeQualification: typePrefix
             )
@@ -1062,7 +1045,8 @@ enum FileMutationScanner {
             return
         }
         if let nested = base.as(MemberAccessExprSyntax.self) {
-            summary.mutatedQualifiedMembers.insert("\(nested.trimmedDescription).\(memberName)")
+            let normalizedNested = SameTypeInstanceTracker.normalizedQualifiedName(of: ExprSyntax(nested))
+            summary.mutatedQualifiedMembers.insert("\(normalizedNested).\(memberName)")
             recordMemberMutation(nested, scope: scope, into: &summary)
         }
     }

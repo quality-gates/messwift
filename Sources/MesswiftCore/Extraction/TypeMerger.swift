@@ -226,18 +226,7 @@ public enum TypeMerger {
 
     private static func rekeyMethods(_ methods: [FunctionFacts], to key: TypeKey) -> [FunctionFacts] {
         methods.map { method in
-            guard method.ownerKey != key else { return method }
-            return FunctionFacts(
-                name: method.name,
-                ownerType: method.ownerType,
-                ownerKey: key,
-                kind: method.kind,
-                span: method.span,
-                signature: method.signature,
-                controlFlow: method.controlFlow,
-                usage: method.usage,
-                byteOffsetRange: method.byteOffsetRange
-            )
+            method.ownerKey == key ? method : rekeyFunction(method, to: key)
         }
     }
 

@@ -4,6 +4,7 @@ private struct LocalBlockRanges {
     let enclosing: Range<Int>
     let shadow: Range<Int>
     let excludedSiblings: [Range<Int>]
+    let exhaustiveShadowedTypes: Set<String>
 
     static func resolve(
         for statements: CodeBlockItemListSyntax,
@@ -16,10 +17,32 @@ private struct LocalBlockRanges {
             return LocalBlockRanges(
                 enclosing: inherited.enclosing,
                 shadow: ownRange,
-                excludedSiblings: inherited.excludedSiblings + siblingClauseRanges(of: clause)
+                excludedSiblings: inherited.excludedSiblings + siblingClauseRanges(of: clause),
+                exhaustiveShadowedTypes: inherited.exhaustiveShadowedTypes.union(exhaustiveTypeNames(for: clause))
             )
         }
-        return LocalBlockRanges(enclosing: ownRange, shadow: ownRange, excludedSiblings: [])
+        return LocalBlockRanges(
+            enclosing: ownRange,
+            shadow: ownRange,
+            excludedSiblings: [],
+            exhaustiveShadowedTypes: []
+        )
+    }
+
+    static func forNode(_ node: Syntax) -> LocalBlockRanges {
+        let start = node.positionAfterSkippingLeadingTrivia.utf8Offset
+        let end = node.endPositionBeforeTrailingTrivia.utf8Offset
+        let range = start..<max(start, end)
+        return LocalBlockRanges(
+            enclosing: range,
+            shadow: range,
+            excludedSiblings: [],
+            exhaustiveShadowedTypes: []
+        )
+    }
+
+    func shadowRange(for typeName: String) -> Range<Int> {
+        exhaustiveShadowedTypes.contains(typeName) ? enclosing : shadow
     }
 
     private static func siblingClauseRanges(of clause: IfConfigClauseSyntax) -> [Range<Int>] {
@@ -30,6 +53,43 @@ private struct LocalBlockRanges {
             let end = sibling.endPositionBeforeTrailingTrivia.utf8Offset
             return start..<max(start, end)
         }
+    }
+
+    private static func exhaustiveTypeNames(for clause: IfConfigClauseSyntax) -> Set<String> {
+        guard let clauses = clause.parent?.as(IfConfigClauseListSyntax.self),
+              clauses.contains(where: { $0.poundKeyword.tokenKind == .poundElse }) else {
+            return []
+        }
+        var intersection: Set<String>?
+        for branch in clauses {
+            let names = directNominalTypeNames(in: branch)
+            if let existing = intersection {
+                intersection = existing.intersection(names)
+            } else {
+                intersection = names
+            }
+        }
+        return intersection ?? []
+    }
+
+    private static func directNominalTypeNames(in clause: IfConfigClauseSyntax) -> Set<String> {
+        guard case .statements(let statements) = clause.elements else { return [] }
+        var names: Set<String> = []
+        for item in statements {
+            guard case .decl(let decl) = item.item else { continue }
+            if let name = nominalDeclName(of: decl) {
+                names.insert(name)
+            }
+        }
+        return names
+    }
+
+    private static func nominalDeclName(of decl: DeclSyntax) -> String? {
+        if let cls = decl.as(ClassDeclSyntax.self) { return SyntaxHelpers.normalizedIdentifier(cls.name.text) }
+        if let str = decl.as(StructDeclSyntax.self) { return SyntaxHelpers.normalizedIdentifier(str.name.text) }
+        if let enm = decl.as(EnumDeclSyntax.self) { return SyntaxHelpers.normalizedIdentifier(enm.name.text) }
+        if let act = decl.as(ActorDeclSyntax.self) { return SyntaxHelpers.normalizedIdentifier(act.name.text) }
+        return nil
     }
 }
 
@@ -42,9 +102,26 @@ enum NestedDeclarationExtractor {
         accumulator: inout DeclarationAccumulator
     ) {
         guard let statements else { return }
-        walkBlock(
+        _ = walkBlock(
             statements,
             enclosingOwnerKey: enclosingOwnerKey,
+            enclosingShadows: enclosingShadows,
+            context: context,
+            accumulator: &accumulator
+        )
+    }
+
+    static func extract(
+        from node: Syntax,
+        enclosingOwnerKey: TypeKey? = nil,
+        enclosingShadows: Set<String> = [],
+        context: ExtractionContext,
+        accumulator: inout DeclarationAccumulator
+    ) {
+        walk(
+            node,
+            enclosingOwnerKey: enclosingOwnerKey,
+            blockRanges: LocalBlockRanges.forNode(node),
             enclosingShadows: enclosingShadows,
             context: context,
             accumulator: &accumulator
@@ -84,6 +161,7 @@ enum NestedDeclarationExtractor {
         }
     }
 
+    @discardableResult
     private static func walkBlock(
         _ statements: CodeBlockItemListSyntax,
         enclosingOwnerKey: TypeKey?,
@@ -91,20 +169,33 @@ enum NestedDeclarationExtractor {
         enclosingShadows: Set<String>,
         context: ExtractionContext,
         accumulator: inout DeclarationAccumulator
-    ) {
+    ) -> Set<String> {
         let blockRanges = LocalBlockRanges.resolve(for: statements, inherited: inheritedBlockRanges)
         var shadows = enclosingShadows.union(hoistedFunctionShadows(in: statements))
         for item in statements {
-            if case .decl(let decl) = item.item, let variable = decl.as(VariableDeclSyntax.self) {
-                walkVariableDecl(
-                    variable,
-                    enclosingOwnerKey: enclosingOwnerKey,
-                    blockRanges: blockRanges,
-                    shadows: &shadows,
-                    context: context,
-                    accumulator: &accumulator
-                )
-                continue
+            if case .decl(let decl) = item.item {
+                if let variable = decl.as(VariableDeclSyntax.self) {
+                    walkVariableDecl(
+                        variable,
+                        enclosingOwnerKey: enclosingOwnerKey,
+                        blockRanges: blockRanges,
+                        shadows: &shadows,
+                        context: context,
+                        accumulator: &accumulator
+                    )
+                    continue
+                }
+                if let ifConfig = decl.as(IfConfigDeclSyntax.self) {
+                    walkIfConfig(
+                        ifConfig,
+                        enclosingOwnerKey: enclosingOwnerKey,
+                        blockRanges: blockRanges,
+                        shadows: &shadows,
+                        context: context,
+                        accumulator: &accumulator
+                    )
+                    continue
+                }
             }
             walk(
                 Syntax(item),
@@ -118,6 +209,30 @@ enum NestedDeclarationExtractor {
                 NestedShadowCollector.collectGuardShadows(guardStmt, converter: context.converter, into: &shadows)
             }
         }
+        return shadows
+    }
+
+    private static func walkIfConfig(
+        _ ifConfig: IfConfigDeclSyntax,
+        enclosingOwnerKey: TypeKey?,
+        blockRanges: LocalBlockRanges,
+        shadows: inout Set<String>,
+        context: ExtractionContext,
+        accumulator: inout DeclarationAccumulator
+    ) {
+        let isExhaustive = ifConfig.clauses.contains { $0.poundKeyword.tokenKind == .poundElse }
+        let branchShadows = ifConfig.clauses.map { clause -> Set<String> in
+            guard case .statements(let clauseStatements) = clause.elements else { return shadows }
+            return walkBlock(
+                clauseStatements,
+                enclosingOwnerKey: enclosingOwnerKey,
+                inheritedBlockRanges: blockRanges,
+                enclosingShadows: shadows,
+                context: context,
+                accumulator: &accumulator
+            )
+        }
+        NestedShadowCollector.mergeExhaustiveShadows(branchShadows, isExhaustive: isExhaustive, into: &shadows)
     }
 
     private static func hoistedFunctionShadows(in statements: CodeBlockItemListSyntax) -> Set<String> {
@@ -208,7 +323,7 @@ enum NestedDeclarationExtractor {
             let localScope = LocalTypeScope(
                 declarationRange: start..<max(start, end),
                 enclosingBlockRange: blockRanges.enclosing,
-                shadowRange: blockRanges.shadow,
+                shadowRange: blockRanges.shadowRange(for: header.qualifiedName),
                 excludedSiblingRanges: blockRanges.excludedSiblings
             )
             TypeFragmentBuilder.build(
@@ -439,6 +554,19 @@ enum NestedDeclarationExtractor {
 }
 
 private enum NestedShadowCollector {
+    static func mergeExhaustiveShadows(
+        _ branchShadows: [Set<String>],
+        isExhaustive: Bool,
+        into shadows: inout Set<String>
+    ) {
+        guard isExhaustive, let first = branchShadows.first else { return }
+        var intersection = first
+        for branch in branchShadows.dropFirst() {
+            intersection.formIntersection(branch)
+        }
+        shadows.formUnion(intersection)
+    }
+
     static func collectGuardShadows(
         _ guardStmt: GuardStmtSyntax,
         converter: SourceLocationConverter,

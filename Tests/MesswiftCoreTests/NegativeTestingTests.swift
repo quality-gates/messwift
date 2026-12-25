@@ -1283,3 +1283,231 @@ private func makeNegTempDir() throws -> URL {
         "Sources/Neg/CrossLocalB.swift:CrossLocal.shadowedInB@3",
     ])
 }
+
+@Test func unreadParametersPreserveFullMetadataAndEscapedNestedMutationsFireGlobalVariable() throws {
+    let source = """
+    func metaCheck(_ x: Int = 1, _ ys: String...) {}
+
+    struct Outer {
+        struct `Inner` {
+            static var flag = 0
+        }
+    }
+
+    func update() {
+        Outer.`Inner`.flag = 1
+    }
+    """
+
+    let fileFacts = try SourceParser.parse(source: source, path: "Sources/Neg/MetaAndEscaped.swift").get()
+    let fn = try #require(fileFacts.freeFunctions.first(where: { $0.name == "metaCheck" }))
+    #expect(fn.usage.unreadParameters == fn.signature.parameters)
+    #expect(fn.usage.unreadParameters.map(\.typeName) == ["Int", "String"])
+    #expect(fn.usage.unreadParameters.map(\.hasDefaultValue) == [true, false])
+    #expect(fn.usage.unreadParameters.map(\.isVariadic) == [false, true])
+
+    let loaded = try RulesetLoader.load(spec: "design")
+    let report = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/MetaAndEscaped.swift", source: source)],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.map { "\($0.rule)@\($0.beginLine)" } == [
+        "GlobalVariable@5",
+    ])
+    #expect(report.violations.first?.description.contains("flag") == true)
+}
+
+@Test func explicitlyTypedForInAndExplicitOuterQualificationIsolateInnerAndOuterTypes() throws {
+    let source = """
+    struct ForLocal {
+        fileprivate func ping() {}
+    }
+
+    func runTypedLoop() {
+        struct ForLocal {
+            fileprivate func ping() {}
+        }
+        for item: ForLocal in [ForLocal()] {
+            item.ping()
+        }
+    }
+
+    final class LoopItem {
+        private let secret = 1
+        private func helper() -> Int { 1 }
+
+        func scan(_ items: [LoopItem]) -> Int {
+            var total = 0
+            for item: LoopItem in items {
+                total += item.secret + item.helper()
+            }
+            return total
+        }
+    }
+
+    struct QualContainer {
+        struct Inner {
+            fileprivate static func ping() {}
+            fileprivate func inst() {}
+        }
+    }
+
+    func runQualifiedIsolation() {
+        struct Inner {
+            fileprivate static func ping() {}
+            fileprivate func inst() {}
+        }
+        QualContainer.Inner.ping()
+        QualContainer.Inner().inst()
+    }
+    """
+
+    let loaded = try RulesetLoader.load(spec: "unusedcode")
+    let report = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/TypedLoopAndQual.swift", source: source)],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.map { "\($0.typeName).\($0.methodName)@\($0.beginLine)" } == [
+        "ForLocal.ping@2",
+        "Inner.ping@36",
+        "Inner.inst@37",
+    ])
+}
+
+@Test func exhaustiveIfConfigDeclarationsAndNestedLocalTypesPropagateShadowsAndExclusions() throws {
+    let source = """
+    struct Box {
+        fileprivate static func ping() {}
+    }
+
+    func runExhaustiveType() {
+        #if TEST
+        struct Box {
+            fileprivate static func ping() {}
+        }
+        #else
+        struct Box {
+            fileprivate static func ping() {}
+        }
+        #endif
+        Box.ping()
+    }
+
+    func runNestedConditional() {
+        #if TEST
+        struct Outer {
+            struct Inner {
+                fileprivate static func ping() {}
+            }
+        }
+        #else
+        struct Outer {
+            struct Inner {
+                fileprivate static func ping() {}
+            }
+        }
+        Outer.Inner.ping()
+        #endif
+    }
+
+    func runExhaustivePrintShadow() {
+        #if DEBUG
+        let print: (Int) -> Void = { _ in }
+        #else
+        let print: (Int) -> Void = { _ in }
+        #endif
+        func inner() {
+            print(1)
+        }
+        inner()
+    }
+    """
+
+    let loaded = try RulesetLoader.load(spec: "design,unusedcode")
+    let report = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/ExhaustiveIfConfig.swift", source: source)],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.map { "\($0.rule):\($0.typeName).\($0.methodName)@\($0.beginLine)" } == [
+        "UnusedPrivateMethod:Box.ping@2",
+        "UnusedPrivateMethod:Outer.Inner.ping@22",
+    ])
+}
+
+@Test func storedPropertyShorthandMatchingPatternsConditionalWrappersLabelsAndInitializerNesting() throws {
+    let source = """
+    @propertyWrapper struct CondBox<T> {
+        var wrappedValue: T
+        var projectedValue: T { wrappedValue }
+    }
+
+    final class Item {
+        private let secret = 1
+        private func helper() -> Int { 1 }
+        var other: Item?
+
+        func show() -> Int {
+            guard let other else { return 0 }
+            return other.secret + other.helper()
+        }
+    }
+
+    enum PatToken { case a(Int), b(Int) }
+
+    func extractPatternRead(_ token: PatToken) -> Bool {
+        switch token {
+        case .a(let text):
+            fallthrough
+        case .b(let text):
+            if case text = 1 { return true }
+            return false
+        }
+    }
+
+    struct WrappedHost {
+        #if DEBUG
+        @CondBox
+        #else
+        @CondBox
+        #endif
+        private var count = 1
+
+        func read() -> Int { $count }
+    }
+
+    struct LabeledDead {
+        private func loop(x: Int) {
+            if x > 0 { loop(x: x - 1) }
+        }
+
+        func loop(y: Int) { _ = y }
+        func enter() { loop(y: 2) }
+    }
+
+    func outerWithLocalInit() {
+        struct Local {
+            let value = {
+                func inner(_ unused: Int) { print(1) }
+                inner(2)
+                return 1
+            }()
+        }
+        _ = Local()
+    }
+    """
+
+    let loaded = try RulesetLoader.load(spec: "design,unusedcode")
+    let report = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/SpecP2EdgeCases.swift", source: source)],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.map { "\($0.rule):\($0.typeName).\($0.methodName)\($0.functionName)@\($0.beginLine)" } == [
+        "UnusedPrivateMethod:LabeledDead.loop@41",
+        "DevelopmentCodeFragment:.inner@52",
+        "UnusedFormalParameter:.inner@52",
+    ])
+}

@@ -291,11 +291,27 @@ enum DeclarationExtractor {
         context: ExtractionContext,
         accumulator: inout DeclarationAccumulator
     ) {
-        guard variable.bindingSpecifier.tokenKind == .keyword(.var) else { return }
-        for binding in variable.bindings where isStoredBinding(binding) {
-            for (name, line) in PatternNameExtractor.names(from: binding.pattern, converter: context.converter) {
-                accumulator.globals.append(
-                    GlobalVarFacts(name: name, ownerType: nil, line: line, isStatic: false)
+        let isMutable = variable.bindingSpecifier.tokenKind == .keyword(.var)
+        for binding in variable.bindings {
+            if isMutable && isStoredBinding(binding) {
+                for (name, line) in PatternNameExtractor.names(from: binding.pattern, converter: context.converter) {
+                    accumulator.globals.append(
+                        GlobalVarFacts(name: name, ownerType: nil, line: line, isStatic: false)
+                    )
+                }
+            }
+            if let initializer = binding.initializer?.value {
+                NestedDeclarationExtractor.extract(
+                    from: Syntax(initializer),
+                    context: context,
+                    accumulator: &accumulator
+                )
+            }
+            if let accessorBlock = binding.accessorBlock {
+                NestedDeclarationExtractor.extract(
+                    from: accessorBlock,
+                    context: context,
+                    accumulator: &accumulator
                 )
             }
         }
@@ -312,11 +328,64 @@ struct TypeMemberAccumulator {
     var initializerReferences = TypeMemberReferences()
 }
 
+private enum SameTypeMemberCollector {
+    static func collect(
+        from members: MemberBlockItemListSyntax,
+        ownerType: String,
+        converter: SourceLocationConverter
+    ) -> Set<String> {
+        var result: Set<String> = []
+        collectMembers(members, ownerType: ownerType, converter: converter, into: &result)
+        return result
+    }
+
+    private static func collectMembers(
+        _ members: MemberBlockItemListSyntax,
+        ownerType: String,
+        converter: SourceLocationConverter,
+        into result: inout Set<String>
+    ) {
+        for item in members {
+            if let variable = item.decl.as(VariableDeclSyntax.self) {
+                collectVariable(variable, ownerType: ownerType, converter: converter, into: &result)
+            } else if let ifConfig = item.decl.as(IfConfigDeclSyntax.self) {
+                for clause in ifConfig.clauses {
+                    if case .decls(let nested) = clause.elements {
+                        collectMembers(nested, ownerType: ownerType, converter: converter, into: &result)
+                    }
+                }
+            }
+        }
+    }
+
+    private static func collectVariable(
+        _ variable: VariableDeclSyntax,
+        ownerType: String,
+        converter: SourceLocationConverter,
+        into result: inout Set<String>
+    ) {
+        for binding in variable.bindings {
+            let matchesType = SameTypeInstanceTracker.matchesOwnerType(
+                binding.typeAnnotation?.type,
+                ownerType: ownerType
+            )
+            let matchesInit = binding.initializer.map {
+                SameTypeInstanceTracker.isSameTypeInitializer($0.value, ownerType: ownerType)
+            } ?? false
+            guard matchesType || matchesInit else { continue }
+            for (name, _) in PatternNameExtractor.names(from: binding.pattern, converter: converter) {
+                result.insert(name)
+            }
+        }
+    }
+}
+
 enum TypeFragmentBuilder {
     private struct MemberScope {
         let ownerKey: TypeKey
         let defaultAccess: AccessLevel
         let genericParams: Set<String>
+        let sameTypeMemberNames: Set<String>
         let localScopeID: String?
         let localTypeScope: LocalTypeScope?
     }
@@ -351,10 +420,16 @@ enum TypeFragmentBuilder {
             excluding: [header.qualifiedName, shortName]
         )
         let defaultAccess = defaultMemberAccess(for: header)
+        let sameTypeMemberNames = SameTypeMemberCollector.collect(
+            from: header.memberBlock.members,
+            ownerType: header.qualifiedName,
+            converter: context.converter
+        )
         let scope = MemberScope(
             ownerKey: key,
             defaultAccess: defaultAccess,
             genericParams: genericParameterNames,
+            sameTypeMemberNames: sameTypeMemberNames,
             localScopeID: localScopeID,
             localTypeScope: localTypeScope
         )
@@ -449,7 +524,9 @@ enum TypeFragmentBuilder {
                 let end = decl.endPositionBeforeTrailingTrivia.utf8Offset
                 return LocalTypeScope(
                     declarationRange: start..<max(start, end),
-                    enclosingBlockRange: parentScope.enclosingBlockRange
+                    enclosingBlockRange: parentScope.enclosingBlockRange,
+                    shadowRange: parentScope.shadowRange,
+                    excludedSiblingRanges: parentScope.excludedSiblingRanges
                 )
             }
             build(
@@ -467,6 +544,7 @@ enum TypeFragmentBuilder {
                 variable,
                 ownerKey: scope.ownerKey,
                 defaultAccess: scope.defaultAccess,
+                sameTypeMemberNames: scope.sameTypeMemberNames,
                 context: context,
                 members: &members,
                 accumulator: &accumulator
@@ -484,8 +562,7 @@ enum TypeFragmentBuilder {
         }
         extractCallableMember(
             decl,
-            ownerKey: scope.ownerKey,
-            defaultAccess: scope.defaultAccess,
+            scope: scope,
             context: context,
             members: &members,
             accumulator: &accumulator
@@ -494,12 +571,14 @@ enum TypeFragmentBuilder {
 
     private static func extractCallableMember(
         _ decl: DeclSyntax,
-        ownerKey: TypeKey,
-        defaultAccess: AccessLevel,
+        scope: MemberScope,
         context: ExtractionContext,
         members: inout TypeMemberAccumulator,
         accumulator: inout DeclarationAccumulator
     ) {
+        let ownerKey = scope.ownerKey
+        let defaultAccess = scope.defaultAccess
+        let sameTypeMembers = scope.sameTypeMemberNames
         if let sub = decl.as(SubscriptDeclSyntax.self) {
             let access = SyntaxHelpers.accessLevel(from: sub.modifiers, defaultAccess: defaultAccess)
             members.subscriptAccessLevels.append(access)
@@ -507,6 +586,7 @@ enum TypeFragmentBuilder {
                 sub,
                 ownerKey: ownerKey,
                 defaultAccess: defaultAccess,
+                sameTypeMemberNames: sameTypeMembers,
                 context: context
             )
             for (facts, usageResult) in results {
@@ -535,6 +615,7 @@ enum TypeFragmentBuilder {
                 fn,
                 ownerKey: ownerKey,
                 defaultAccess: defaultAccess,
+                sameTypeMemberNames: sameTypeMembers,
                 context: context
             )
             let shadows = Set(extracted?.0.signature.parameters.filter { !$0.isWildcard }.map(\.name) ?? [])
@@ -550,6 +631,7 @@ enum TypeFragmentBuilder {
                 initializer,
                 ownerKey: ownerKey,
                 defaultAccess: defaultAccess,
+                sameTypeMemberNames: sameTypeMembers,
                 context: context
             )
             let shadows = Set(extracted?.0.signature.parameters.filter { !$0.isWildcard }.map(\.name) ?? [])
@@ -564,6 +646,7 @@ enum TypeFragmentBuilder {
             extracted = CallableExtractor.extractDeinitializer(
                 deinitializer,
                 ownerKey: ownerKey,
+                sameTypeMemberNames: sameTypeMembers,
                 context: context
             )
             NestedDeclarationExtractor.extract(
@@ -589,6 +672,7 @@ private enum PropertyMemberExtractor {
         _ variable: VariableDeclSyntax,
         ownerKey: TypeKey,
         defaultAccess: AccessLevel,
+        sameTypeMemberNames: Set<String>,
         context: ExtractionContext,
         members: inout TypeMemberAccumulator,
         accumulator: inout DeclarationAccumulator
@@ -596,7 +680,7 @@ private enum PropertyMemberExtractor {
         let isMutable = variable.bindingSpecifier.tokenKind == .keyword(.var)
         let isStatic = SyntaxHelpers.isStatic(variable.modifiers)
         let isOverride = SyntaxHelpers.isOverride(variable.modifiers)
-        let hasPropertyWrapper = SyntaxHelpers.hasPropertyWrapperAttribute(variable.attributes)
+        let hasPropertyWrapper = PropertyWrapperAttributeScanner.hasPropertyWrapperAttribute(variable.attributes)
         let access = SyntaxHelpers.accessLevel(from: variable.modifiers, defaultAccess: defaultAccess)
 
         for binding in variable.bindings {
@@ -637,6 +721,7 @@ private enum PropertyMemberExtractor {
                 binding,
                 propertyNames: names.map(\.0),
                 ownerKey: ownerKey,
+                sameTypeMemberNames: sameTypeMemberNames,
                 signature: FunctionSignatureFacts(
                     access: access,
                     isStatic: isStatic,
@@ -656,6 +741,7 @@ private enum PropertyMemberExtractor {
         _ binding: PatternBindingSyntax,
         propertyNames: [String],
         ownerKey: TypeKey,
+        sameTypeMemberNames: Set<String>,
         signature: FunctionSignatureFacts,
         context: ExtractionContext,
         members: inout TypeMemberAccumulator,
@@ -666,13 +752,21 @@ private enum PropertyMemberExtractor {
             var state = UsageScopeState(
                 ownerType: ownerKey.qualifiedName,
                 parameters: [],
-                converter: context.converter
+                converter: context.converter,
+                sameTypeMemberNames: sameTypeMemberNames
             )
             UsageExprScanner.scanRead(initializer, state: &state)
             let refs = state.memberReferences()
             members.readMemberNames.formUnion(refs.readMemberNames)
             members.calledMemberNames.formUnion(refs.calledMemberNames)
             members.initializerReferences = members.initializerReferences.merging(refs)
+            NestedDeclarationExtractor.extract(
+                from: Syntax(initializer),
+                enclosingOwnerKey: ownerKey,
+                enclosingShadows: Set(propertyNames),
+                context: context,
+                accumulator: &accumulator
+            )
         }
         if let accessorBlock = binding.accessorBlock, CallableFinalizer.hasAccessorBody(accessorBlock) {
             let descriptor = CallableDescriptor(
@@ -681,7 +775,8 @@ private enum PropertyMemberExtractor {
                 kind: .accessor,
                 span: SyntaxHelpers.span(for: binding, context: context),
                 signature: signature,
-                recursionName: nil
+                recursionName: nil,
+                sameTypeMemberNames: sameTypeMemberNames
             )
             let results = CallableFinalizer.finalizeAccessors(
                 descriptor: descriptor,
@@ -713,6 +808,7 @@ struct CallableDescriptor {
     let byteOffsetRange: Range<Int>?
     let signature: FunctionSignatureFacts
     let recursionName: String?
+    let sameTypeMemberNames: Set<String>
 
     init(
         name: String,
@@ -722,7 +818,8 @@ struct CallableDescriptor {
         span: SourceSpan,
         byteOffsetRange: Range<Int>? = nil,
         signature: FunctionSignatureFacts,
-        recursionName: String?
+        recursionName: String?,
+        sameTypeMemberNames: Set<String> = []
     ) {
         self.name = name
         self.ownerKey = ownerKey
@@ -732,6 +829,7 @@ struct CallableDescriptor {
         self.byteOffsetRange = byteOffsetRange
         self.signature = signature
         self.recursionName = recursionName
+        self.sameTypeMemberNames = sameTypeMemberNames
     }
 }
 
@@ -740,6 +838,7 @@ enum CallableExtractor {
         _ decl: FunctionDeclSyntax,
         ownerKey: TypeKey?,
         defaultAccess: AccessLevel,
+        sameTypeMemberNames: Set<String> = [],
         context: ExtractionContext
     ) -> (FunctionFacts, UsageScanResult) {
         let name = SyntaxHelpers.normalizedIdentifier(decl.name.text)
@@ -762,7 +861,8 @@ enum CallableExtractor {
             span: SyntaxHelpers.span(for: decl, context: context),
             byteOffsetRange: offsetRange(of: decl),
             signature: signature,
-            recursionName: name
+            recursionName: name,
+            sameTypeMemberNames: sameTypeMemberNames
         )
         return CallableFinalizer.finalize(descriptor: descriptor, statements: decl.body?.statements, context: context)
     }
@@ -814,6 +914,7 @@ enum CallableExtractor {
         _ decl: InitializerDeclSyntax,
         ownerKey: TypeKey,
         defaultAccess: AccessLevel,
+        sameTypeMemberNames: Set<String> = [],
         context: ExtractionContext
     ) -> (FunctionFacts, UsageScanResult) {
         let params = SyntaxHelpers.parameters(
@@ -834,7 +935,8 @@ enum CallableExtractor {
             kind: .initializer,
             span: SyntaxHelpers.span(for: decl, context: context),
             signature: signature,
-            recursionName: nil
+            recursionName: nil,
+            sameTypeMemberNames: sameTypeMemberNames
         )
         return CallableFinalizer.finalize(descriptor: descriptor, statements: decl.body?.statements, context: context)
     }
@@ -842,6 +944,7 @@ enum CallableExtractor {
     static func extractDeinitializer(
         _ decl: DeinitializerDeclSyntax,
         ownerKey: TypeKey,
+        sameTypeMemberNames: Set<String> = [],
         context: ExtractionContext
     ) -> (FunctionFacts, UsageScanResult) {
         let signature = FunctionSignatureFacts(
@@ -858,7 +961,8 @@ enum CallableExtractor {
             kind: .deinitializer,
             span: SyntaxHelpers.span(for: decl, context: context),
             signature: signature,
-            recursionName: nil
+            recursionName: nil,
+            sameTypeMemberNames: sameTypeMemberNames
         )
         return CallableFinalizer.finalize(descriptor: descriptor, statements: decl.body?.statements, context: context)
     }
@@ -867,6 +971,7 @@ enum CallableExtractor {
         _ decl: SubscriptDeclSyntax,
         ownerKey: TypeKey,
         defaultAccess: AccessLevel,
+        sameTypeMemberNames: Set<String> = [],
         context: ExtractionContext
     ) -> [(FunctionFacts, UsageScanResult)] {
         let params = SyntaxHelpers.parameters(
@@ -887,7 +992,8 @@ enum CallableExtractor {
             kind: .subscriptDecl,
             span: SyntaxHelpers.span(for: decl, context: context),
             signature: signature,
-            recursionName: nil
+            recursionName: nil,
+            sameTypeMemberNames: sameTypeMemberNames
         )
         return CallableFinalizer.finalizeAccessors(
             descriptor: descriptor,
@@ -935,7 +1041,8 @@ enum CallableFinalizer {
             isStatic: descriptor.signature.isStatic,
             controlFlow: controlResult,
             converter: context.converter,
-            outerShadows: outerShadows
+            outerShadows: outerShadows,
+            sameTypeMemberNames: descriptor.sameTypeMemberNames
         )
         return makeResult(descriptor: descriptor, controlFlow: controlResult.node, usageResult: usageResult)
     }
@@ -976,7 +1083,8 @@ enum CallableFinalizer {
                 parameters: descriptor.signature.parameters,
                 ownerType: descriptor.ownerKey?.qualifiedName,
                 controlFlow: controlResult,
-                converter: context.converter
+                converter: context.converter,
+                sameTypeMemberNames: descriptor.sameTypeMemberNames
             )
             recordReadParams(
                 descriptor.signature.parameters,

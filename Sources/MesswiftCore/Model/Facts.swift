@@ -115,6 +115,7 @@ public struct ParameterFacts: Sendable, Hashable {
     public let typeName: String?
     public let hasDefaultValue: Bool
     public let isVariadic: Bool
+    let externalLabel: String?
 
     public init(name: String, line: Int, isWildcard: Bool, isInOut: Bool) {
         self.name = name
@@ -124,6 +125,7 @@ public struct ParameterFacts: Sendable, Hashable {
         self.typeName = nil
         self.hasDefaultValue = false
         self.isVariadic = false
+        self.externalLabel = nil
     }
 
     init(
@@ -133,7 +135,8 @@ public struct ParameterFacts: Sendable, Hashable {
         isInOut: Bool,
         typeName: String?,
         hasDefaultValue: Bool = false,
-        isVariadic: Bool = false
+        isVariadic: Bool = false,
+        externalLabel: String? = nil
     ) {
         self.name = name
         self.line = line
@@ -142,6 +145,7 @@ public struct ParameterFacts: Sendable, Hashable {
         self.typeName = typeName
         self.hasDefaultValue = hasDefaultValue
         self.isVariadic = isVariadic
+        self.externalLabel = externalLabel
     }
 }
 
@@ -389,8 +393,24 @@ enum CurriedLiteralKind: Sendable, Hashable {
     }
 }
 
-struct LiteralCurriedArity: Sendable, Hashable {
+enum CallArgumentLabel: Sendable, Hashable {
+    case named(String)
+    case unlabeled
+    case trailingClosure
+}
+
+struct CallSignature: Sendable, Hashable {
     let argumentCount: Int
+    let labels: [CallArgumentLabel]?
+
+    init(argumentCount: Int, labels: [CallArgumentLabel]? = nil) {
+        self.argumentCount = argumentCount
+        self.labels = labels
+    }
+}
+
+struct LiteralCurriedArity: Sendable, Hashable {
+    let signature: CallSignature
     let literalKind: CurriedLiteralKind
 }
 
@@ -416,10 +436,10 @@ struct LocalTypeScope: Sendable, Hashable {
 public struct TypeMemberReferences: Sendable, Hashable {
     public let readMemberNames: Set<String>
     public let calledMemberNames: Set<String>
-    let calledMemberArities: [String: Set<Int>]
-    let curriedMemberArities: [String: Set<Int>]
-    let literalCurriedMemberArities: [String: Set<LiteralCurriedArity>]
-    let curriedStaticMemberArities: [String: Set<Int>]
+    let calledMemberSignatures: [String: Set<CallSignature>]
+    let curriedMemberSignatures: [String: Set<CallSignature>]
+    let literalCurriedMemberSignatures: [String: Set<LiteralCurriedArity>]
+    let curriedStaticMemberSignatures: [String: Set<CallSignature>]
 
     public init(
         readMemberNames: Set<String> = [],
@@ -427,50 +447,50 @@ public struct TypeMemberReferences: Sendable, Hashable {
     ) {
         self.readMemberNames = readMemberNames
         self.calledMemberNames = calledMemberNames
-        self.calledMemberArities = [:]
-        self.curriedMemberArities = [:]
-        self.literalCurriedMemberArities = [:]
-        self.curriedStaticMemberArities = [:]
+        self.calledMemberSignatures = [:]
+        self.curriedMemberSignatures = [:]
+        self.literalCurriedMemberSignatures = [:]
+        self.curriedStaticMemberSignatures = [:]
     }
 
     init(
         readMemberNames: Set<String> = [],
         calledMemberNames: Set<String> = [],
-        calledMemberArities: [String: Set<Int>] = [:],
-        curriedMemberArities: [String: Set<Int>] = [:],
-        literalCurriedMemberArities: [String: Set<LiteralCurriedArity>] = [:],
-        curriedStaticMemberArities: [String: Set<Int>] = [:]
+        calledMemberSignatures: [String: Set<CallSignature>] = [:],
+        curriedMemberSignatures: [String: Set<CallSignature>] = [:],
+        literalCurriedMemberSignatures: [String: Set<LiteralCurriedArity>] = [:],
+        curriedStaticMemberSignatures: [String: Set<CallSignature>] = [:]
     ) {
         self.readMemberNames = readMemberNames
         self.calledMemberNames = calledMemberNames
-        self.calledMemberArities = calledMemberArities
-        self.curriedMemberArities = curriedMemberArities
-        self.literalCurriedMemberArities = literalCurriedMemberArities
-        self.curriedStaticMemberArities = curriedStaticMemberArities
+        self.calledMemberSignatures = calledMemberSignatures
+        self.curriedMemberSignatures = curriedMemberSignatures
+        self.literalCurriedMemberSignatures = literalCurriedMemberSignatures
+        self.curriedStaticMemberSignatures = curriedStaticMemberSignatures
     }
 
     func merging(_ other: TypeMemberReferences) -> TypeMemberReferences {
         TypeMemberReferences(
             readMemberNames: readMemberNames.union(other.readMemberNames),
             calledMemberNames: calledMemberNames.union(other.calledMemberNames),
-            calledMemberArities: Self.mergeSets(calledMemberArities, other.calledMemberArities),
-            curriedMemberArities: Self.mergeSets(curriedMemberArities, other.curriedMemberArities),
-            literalCurriedMemberArities: Self.mergeSets(
-                literalCurriedMemberArities,
-                other.literalCurriedMemberArities
+            calledMemberSignatures: Self.mergeSets(calledMemberSignatures, other.calledMemberSignatures),
+            curriedMemberSignatures: Self.mergeSets(curriedMemberSignatures, other.curriedMemberSignatures),
+            literalCurriedMemberSignatures: Self.mergeSets(
+                literalCurriedMemberSignatures,
+                other.literalCurriedMemberSignatures
             ),
-            curriedStaticMemberArities: Self.mergeSets(
-                curriedStaticMemberArities,
-                other.curriedStaticMemberArities
+            curriedStaticMemberSignatures: Self.mergeSets(
+                curriedStaticMemberSignatures,
+                other.curriedStaticMemberSignatures
             )
         )
     }
 
-    func hasAnyRecordedArities(for name: String) -> Bool {
-        !(calledMemberArities[name]?.isEmpty ?? true)
-            || !(curriedMemberArities[name]?.isEmpty ?? true)
-            || !(literalCurriedMemberArities[name]?.isEmpty ?? true)
-            || !(curriedStaticMemberArities[name]?.isEmpty ?? true)
+    func hasAnyRecordedSignatures(for name: String) -> Bool {
+        !(calledMemberSignatures[name]?.isEmpty ?? true)
+            || !(curriedMemberSignatures[name]?.isEmpty ?? true)
+            || !(literalCurriedMemberSignatures[name]?.isEmpty ?? true)
+            || !(curriedStaticMemberSignatures[name]?.isEmpty ?? true)
     }
 
     private static func mergeSets<T: Hashable>(
@@ -670,28 +690,28 @@ public struct GlobalVarFacts: Sendable, Hashable {
 
 struct CallSiteFact: Sendable, Hashable {
     let offset: Int
-    let argumentCount: Int?
-    let curriedArgumentCount: Int?
+    let callSignature: CallSignature?
+    let curriedSignature: CallSignature?
     let literalCurriedKind: CurriedLiteralKind?
     let typeQualification: String?
-    let receiverTypeRoot: String?
+    let receiverTypeName: String?
     let receiverOriginOffset: Int?
 
     init(
         offset: Int,
-        argumentCount: Int?,
-        curriedArgumentCount: Int? = nil,
+        callSignature: CallSignature?,
+        curriedSignature: CallSignature? = nil,
         literalCurriedKind: CurriedLiteralKind? = nil,
         typeQualification: String? = nil,
-        receiverTypeRoot: String? = nil,
+        receiverTypeName: String? = nil,
         receiverOriginOffset: Int? = nil
     ) {
         self.offset = offset
-        self.argumentCount = argumentCount
-        self.curriedArgumentCount = curriedArgumentCount
+        self.callSignature = callSignature
+        self.curriedSignature = curriedSignature
         self.literalCurriedKind = literalCurriedKind
         self.typeQualification = typeQualification
-        self.receiverTypeRoot = receiverTypeRoot
+        self.receiverTypeName = receiverTypeName
         self.receiverOriginOffset = receiverOriginOffset
     }
 }
