@@ -173,12 +173,14 @@ enum UsageDeclScanner {
                 UsageExprScanner.scanRead(initExpr, state: &state)
             }
             UsageAccessorScanner.scanAccessorBlock(binding.accessorBlock, state: &state)
+            let declaredType = binding.typeAnnotation.flatMap { TypeAliasExtractor.namedType(from: $0.type) }
             for item in PatternNameExtractor.bindings(from: binding.pattern, converter: state.converter) {
                 state.declareLocal(
                     name: item.name,
                     line: item.line,
                     isLoopVariable: false,
-                    isSelfKeyword: item.isSelfKeyword
+                    isSelfKeyword: item.isSelfKeyword,
+                    typeName: declaredType
                 )
                 state.sameTypes.set(item.name, isSameType: isSameType)
             }

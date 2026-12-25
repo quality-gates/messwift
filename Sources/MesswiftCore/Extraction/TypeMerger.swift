@@ -67,19 +67,14 @@ public enum TypeMerger {
         }
 
         return fragments.map { fragment in
-            guard fragment.isExtension, fragment.key.privateFile == nil else {
+            guard fragment.key.privateFile == nil else {
                 return fragment.key
             }
-            let nameKey = NameLookupKey(
-                module: fragment.key.module,
-                qualifiedName: fragment.key.qualifiedName
-            )
-            let fileKey = FileNameLookupKey(
-                file: fragment.span.file,
-                module: fragment.key.module,
-                qualifiedName: fragment.key.qualifiedName
-            )
-            if !publicPrimaries.contains(nameKey), privatePrimaries.contains(fileKey) {
+            if inheritsPrivateFile(
+                for: fragment,
+                publicPrimaries: publicPrimaries,
+                privatePrimaries: privatePrimaries
+            ) {
                 return TypeKey(
                     module: fragment.key.module,
                     qualifiedName: fragment.key.qualifiedName,
@@ -88,6 +83,29 @@ public enum TypeMerger {
             }
             return fragment.key
         }
+    }
+
+    private static func inheritsPrivateFile(
+        for fragment: TypeFragment,
+        publicPrimaries: Set<NameLookupKey>,
+        privatePrimaries: Set<FileNameLookupKey>
+    ) -> Bool {
+        var candidate = fragment.isExtension
+            ? fragment.key.qualifiedName
+            : enclosingPrefix(of: fragment.key.qualifiedName)
+        while !candidate.isEmpty {
+            let nameKey = NameLookupKey(module: fragment.key.module, qualifiedName: candidate)
+            let fileKey = FileNameLookupKey(
+                file: fragment.span.file,
+                module: fragment.key.module,
+                qualifiedName: candidate
+            )
+            if !publicPrimaries.contains(nameKey), privatePrimaries.contains(fileKey) {
+                return true
+            }
+            candidate = enclosingPrefix(of: candidate)
+        }
+        return false
     }
 
     private static func buildMergedTypes(
@@ -236,7 +254,7 @@ public enum TypeMerger {
         fragmentKeys: Zip2Sequence<[TypeFragment], [TypeKey]>
     ) -> [FunctionFacts] {
         var resolvedExtensionOwner: [FileNameLookupKey: TypeKey] = [:]
-        for (fragment, key) in fragmentKeys where fragment.isExtension && key.privateFile != nil {
+        for (fragment, key) in fragmentKeys where fragment.key.privateFile == nil && key.privateFile != nil {
             let lookup = FileNameLookupKey(
                 file: fragment.span.file,
                 module: key.module,

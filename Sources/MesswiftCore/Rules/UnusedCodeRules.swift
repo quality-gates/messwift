@@ -368,31 +368,13 @@ private struct TypeOwnershipResolver {
         inType current: TypeFacts,
         module: String
     ) -> (type: TypeFacts?, fallbackName: String) {
-        let file = current.primarySpan.file
-        let aliases = combinedAliases(file: file, module: module)
-        var scope = current.name
-        while true {
-            let candidate = scope.isEmpty ? inherited : "\(scope).\(inherited)"
-            if let directType = pickBestMatch(named: candidate, inFile: file, module: module) {
-                return (directType, directType.name)
-            }
-            if let aliasTarget = aliases[candidate], aliasTarget != TypeAliasPathResolver.functionTypeSentinel {
-                let ownerScope = scope.isEmpty ? nil : scope
-                let resolved = TypeAliasPathResolver.resolve(aliasTarget, ownerType: ownerScope, aliases: aliases)
-                let superType = resolveVisibleType(named: resolved, enclosingName: ownerScope, inFile: file, module: module)
-                return (superType, superType?.name ?? resolved)
-            }
-            if scope.isEmpty { break }
-            scope = enclosingPrefix(of: scope)
-        }
-        let fallback = TypeAliasPathResolver.resolve(inherited, ownerType: current.name, aliases: aliases)
-        let superType = resolveVisibleType(
-            named: fallback,
-            enclosingName: enclosingPrefix(of: current.name),
-            inFile: file,
-            module: module
+        InheritanceScopeResolver.resolve(
+            inherited,
+            startScope: enclosingPrefix(of: current.name),
+            file: current.primarySpan.file,
+            module: module,
+            resolver: self
         )
-        return (superType, superType?.name ?? fallback)
     }
 
     func resolveVisibleType(
@@ -411,7 +393,7 @@ private struct TypeOwnershipResolver {
         return pickBestMatch(named: name, inFile: file, module: module)
     }
 
-    private func pickBestMatch(named name: String, inFile file: String, module: String) -> TypeFacts? {
+    func pickBestMatch(named name: String, inFile file: String, module: String) -> TypeFacts? {
         if let privateMatch = privateNonLocalTypes[NonLocalPrivateKey(module: module, name: name, file: file)] {
             return privateMatch
         }
@@ -428,6 +410,95 @@ private struct TypeOwnershipResolver {
             || explicitType == owner.name
             || owner.name.hasSuffix(".\(explicitType)")
             || explicitType == "\(owner.key.module).\(owner.name)"
+    }
+}
+
+private enum InheritanceScopeResolver {
+    private enum ScopeStep {
+        case nominal(TypeFacts)
+        case alias(target: String, nextScope: String)
+        case none
+    }
+
+    static func resolve(
+        _ inherited: String,
+        startScope: String,
+        file: String,
+        module: String,
+        resolver: TypeOwnershipResolver
+    ) -> (type: TypeFacts?, fallbackName: String) {
+        let aliases = resolver.combinedAliases(file: file, module: module)
+        var currentName = inherited
+        var currentScope = startScope
+        var visited: Set<String> = ["\(currentScope)|\(currentName)"]
+        for _ in 0..<8 {
+            switch lookupStep(
+                name: currentName,
+                startScope: currentScope,
+                file: file,
+                module: module,
+                aliases: aliases,
+                resolver: resolver
+            ) {
+            case .nominal(let type):
+                return (type, type.name)
+            case .alias(let target, let nextScope):
+                let stateKey = "\(nextScope)|\(target)"
+                guard visited.insert(stateKey).inserted else {
+                    return (nil, target)
+                }
+                currentName = target
+                currentScope = nextScope
+            case .none:
+                return (nil, currentName)
+            }
+        }
+        return (nil, currentName)
+    }
+
+    private static func lookupStep(
+        name: String,
+        startScope: String,
+        file: String,
+        module: String,
+        aliases: [String: String],
+        resolver: TypeOwnershipResolver
+    ) -> ScopeStep {
+        var scope = startScope
+        while true {
+            let candidate = scope.isEmpty ? name : "\(scope).\(name)"
+            if let direct = resolver.pickBestMatch(named: candidate, inFile: file, module: module) {
+                return .nominal(direct)
+            }
+            if let target = aliasTarget(for: name, inScope: scope, aliases: aliases) {
+                return .alias(target: target, nextScope: scope)
+            }
+            if scope.isEmpty { break }
+            scope = resolver.enclosingPrefix(of: scope)
+        }
+        return .none
+    }
+
+    private static func aliasTarget(
+        for name: String,
+        inScope scope: String,
+        aliases: [String: String]
+    ) -> String? {
+        let candidate = scope.isEmpty ? name : "\(scope).\(name)"
+        if let direct = aliases[candidate], direct != TypeAliasPathResolver.functionTypeSentinel {
+            return direct
+        }
+        let parts = name.split(separator: ".").map(String.init)
+        guard parts.count > 1 else { return nil }
+        for prefixLen in stride(from: parts.count - 1, through: 1, by: -1) {
+            let prefix = parts[0..<prefixLen].joined(separator: ".")
+            let key = scope.isEmpty ? prefix : "\(scope).\(prefix)"
+            if let target = aliases[key], target != TypeAliasPathResolver.functionTypeSentinel {
+                let tail = parts[prefixLen...].joined(separator: ".")
+                return "\(target).\(tail)"
+            }
+        }
+        return nil
     }
 }
 
@@ -494,6 +565,65 @@ private enum ReceiverCompatibilityChecker {
             return true
         }
         return targetType.kind == .protocolDecl || resolver.isSubtype(resolvedArg, of: targetType, file: file)
+    }
+
+    static func singleArgMatches(
+        _ signature: CallSignature,
+        argType: String,
+        method: FunctionFacts,
+        owner: TypeFacts,
+        ownership: TypeOwnershipResolver
+    ) -> Bool {
+        guard method.signature.isStatic else {
+            return ownership.isCompatibleReceiverType(argType, for: owner, file: method.span.file)
+        }
+        guard signature.labels.count == 1, let onlyLabel = signature.labels.first else {
+            return true
+        }
+        let params = method.signature.parameters
+        if signature.exactMatch {
+            guard params.count == 1 else { return false }
+            return ownership.isCompatibleStaticFirstArg(
+                argType,
+                paramType: params[0].typeName,
+                file: method.span.file,
+                owner: owner
+            )
+        }
+        return params.indices.contains { index in
+            matchesBindableStaticParam(
+                at: index,
+                in: params,
+                label: onlyLabel,
+                argType: argType,
+                file: method.span.file,
+                owner: owner,
+                ownership: ownership
+            )
+        }
+    }
+
+    private static func matchesBindableStaticParam(
+        at index: Int,
+        in params: [ParameterFacts],
+        label: CallArgumentLabel,
+        argType: String,
+        file: String,
+        owner: TypeFacts,
+        ownership: TypeOwnershipResolver
+    ) -> Bool {
+        let param = params[index]
+        guard CallSignatureMatcher.labelMatches(label, param: param),
+              params[..<index].allSatisfy(CallSignatureMatcher.isSkippable),
+              params[(index + 1)...].allSatisfy(CallSignatureMatcher.isSkippable) else {
+            return false
+        }
+        return ownership.isCompatibleStaticFirstArg(
+            argType,
+            paramType: param.typeName,
+            file: file,
+            owner: owner
+        )
     }
 }
 
@@ -607,14 +737,14 @@ private struct PrivateMethodCallLookup {
     }
 
     private func partialInstanceMatches(_ site: CallSiteFact, context: SiteMatchContext) -> Bool {
-        if let argType = site.receiverTypeName {
-            return ownership.isCompatibleReceiverType(
-                argType,
-                for: context.ownerType,
-                file: context.method.span.file
-            )
+        guard let argType = site.receiverTypeName else {
+            return true
         }
-        return !context.hasStaticOneArgOverload
+        return ownership.isCompatibleReceiverType(
+            argType,
+            for: context.ownerType,
+            file: context.method.span.file
+        )
     }
 
     private func siteInScope(_ site: CallSiteFact, context: SiteMatchContext) -> Bool {
@@ -904,19 +1034,14 @@ private enum CallSignatureMatcher {
             return false
         }
         if let argType = signature.singleArgTypeName, let owner, let ownership {
-            if method.signature.isStatic {
-                guard ownership.isCompatibleStaticFirstArg(
-                    argType,
-                    paramType: method.signature.parameters.first?.typeName,
-                    file: method.span.file,
-                    owner: owner
-                ) else {
-                    return false
-                }
-            } else {
-                guard ownership.isCompatibleReceiverType(argType, for: owner, file: method.span.file) else {
-                    return false
-                }
+            guard ReceiverCompatibilityChecker.singleArgMatches(
+                signature,
+                argType: argType,
+                method: method,
+                owner: owner,
+                ownership: ownership
+            ) else {
+                return false
             }
         }
         if signature.exactMatch {
@@ -1002,11 +1127,11 @@ private enum CallSignatureMatcher {
         return stepMatch || (param.isVariadic && variadicTail)
     }
 
-    private static func isSkippable(_ param: ParameterFacts) -> Bool {
+    static func isSkippable(_ param: ParameterFacts) -> Bool {
         param.hasDefaultValue || param.isVariadic
     }
 
-    private static func labelMatches(_ label: CallArgumentLabel, param: ParameterFacts) -> Bool {
+    static func labelMatches(_ label: CallArgumentLabel, param: ParameterFacts) -> Bool {
         switch label {
         case .trailingClosure:
             return param.acceptsClosure

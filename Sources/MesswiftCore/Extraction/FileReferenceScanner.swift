@@ -19,6 +19,7 @@ struct ReceiverTypeBinding: Sendable, Hashable {
 struct ScopeBindings {
     var types: [String: ReceiverTypeBinding] = [:]
     var names: Set<String> = []
+    var aliases: [String: String] = [:]
 }
 
 struct FileWalkScope {
@@ -249,9 +250,7 @@ private enum FileScopeWalker {
         into summary: inout FileReferenceSummary
     ) -> FileWalkScope {
         var current = scope
-        if hasEscapedSelfFunction(in: statements) {
-            current.selfShadowed = true
-        }
+        applyBlockPrelude(for: statements, to: &current)
         for item in statements {
             if case .decl(let decl) = item.item {
                 if let variable = decl.as(VariableDeclSyntax.self) {
@@ -299,6 +298,18 @@ private enum FileScopeWalker {
             ifOffset: ifOffset,
             into: &scope.localBindings
         )
+    }
+
+    private static func applyBlockPrelude(
+        for statements: CodeBlockItemListSyntax,
+        to scope: inout FileWalkScope
+    ) {
+        if hasEscapedSelfFunction(in: statements) {
+            scope.selfShadowed = true
+        }
+        if scope.insideCallableBody {
+            BlockLocalScopeHoister.apply(in: statements, into: &scope.localBindings)
+        }
     }
 
     private static func hasEscapedSelfFunction(in statements: CodeBlockItemListSyntax) -> Bool {
@@ -512,9 +523,66 @@ private enum FileClauseScopeWalker {
     }
 }
 
+private enum BlockLocalScopeHoister {
+    static func apply(in statements: CodeBlockItemListSyntax, into bindings: inout ScopeBindings) {
+        for item in statements {
+            guard case .decl(let decl) = item.item else { continue }
+            if let alias = decl.as(TypeAliasDeclSyntax.self),
+               let target = TypeAliasExtractor.typeAliasTarget(from: alias.initializer.value) {
+                let name = SyntaxHelpers.normalizedIdentifier(alias.name.text)
+                bindings.aliases[name] = target
+            } else if let (typeName, members) = nominalTypeInfo(of: decl) {
+                bindings.names.remove(typeName)
+                bindings.types.removeValue(forKey: typeName)
+                collectMemberAliases(members, prefix: typeName, into: &bindings.aliases)
+            }
+        }
+    }
+
+    private static func collectMemberAliases(
+        _ members: MemberBlockItemListSyntax,
+        prefix: String,
+        into aliases: inout [String: String]
+    ) {
+        for item in members {
+            let decl = item.decl
+            if let alias = decl.as(TypeAliasDeclSyntax.self),
+               let rawTarget = TypeAliasExtractor.typeAliasTarget(from: alias.initializer.value) {
+                let name = SyntaxHelpers.normalizedIdentifier(alias.name.text)
+                let target = TypeAliasPathResolver.qualifySelfTarget(rawTarget, ownerType: prefix)
+                aliases["\(prefix).\(name)"] = target
+            } else if let (nestedName, nestedMembers) = nominalTypeInfo(of: decl) {
+                collectMemberAliases(nestedMembers, prefix: "\(prefix).\(nestedName)", into: &aliases)
+            }
+        }
+    }
+
+    private static func nominalTypeInfo(of decl: DeclSyntax) -> (String, MemberBlockItemListSyntax)? {
+        if let cls = decl.as(ClassDeclSyntax.self) {
+            return (SyntaxHelpers.normalizedIdentifier(cls.name.text), cls.memberBlock.members)
+        }
+        if let str = decl.as(StructDeclSyntax.self) {
+            return (SyntaxHelpers.normalizedIdentifier(str.name.text), str.memberBlock.members)
+        }
+        if let enm = decl.as(EnumDeclSyntax.self) {
+            return (SyntaxHelpers.normalizedIdentifier(enm.name.text), enm.memberBlock.members)
+        }
+        if let act = decl.as(ActorDeclSyntax.self) {
+            return (SyntaxHelpers.normalizedIdentifier(act.name.text), act.memberBlock.members)
+        }
+        return nil
+    }
+}
+
 private enum ReceiverTypeExtractor {
-    static func typeName(from type: TypeSyntax) -> String? {
-        TypeAliasExtractor.namedType(from: type)
+    static func typeName(from type: TypeSyntax, aliases: [String: String] = [:]) -> String? {
+        guard let raw = TypeAliasExtractor.namedType(from: type) else { return nil }
+        return resolveLocalAlias(raw, aliases: aliases)
+    }
+
+    static func resolveLocalAlias(_ name: String, aliases: [String: String]) -> String {
+        guard !aliases.isEmpty else { return name }
+        return TypeAliasPathResolver.resolve(name, ownerType: nil, aliases: aliases)
     }
 
     static func bindingFromExpression(
@@ -528,12 +596,36 @@ private enum ReceiverTypeExtractor {
         }
         if let call = unwrapped.as(FunctionCallExprSyntax.self),
            let prefix = constructedTypePrefix(of: call.calledExpression) {
-            return ReceiverTypeBinding(typeName: prefix, originOffset: offset)
+            let resolved = resolveLocalAlias(prefix, aliases: scope.localBindings.aliases)
+            return ReceiverTypeBinding(typeName: resolved, originOffset: offset)
         }
-        if let castName = castTargetTypeName(of: unwrapped) {
+        if let castName = castTargetTypeName(of: unwrapped, aliases: scope.localBindings.aliases) {
             return ReceiverTypeBinding(typeName: castName, originOffset: offset)
         }
+        if let literalType = primitiveLiteralType(of: unwrapped) {
+            return ReceiverTypeBinding(typeName: literalType, originOffset: offset)
+        }
         return nil
+    }
+
+    private static let literalTypesBySyntax: [SyntaxKind: String] = [
+        .integerLiteralExpr: "Int",
+        .floatLiteralExpr: "Double",
+        .stringLiteralExpr: "String",
+        .booleanLiteralExpr: "Bool",
+    ]
+
+    private static func primitiveLiteralType(of expr: ExprSyntax) -> String? {
+        if let direct = literalTypesBySyntax[expr.kind] {
+            return direct
+        }
+        guard let prefix = expr.as(PrefixOperatorExprSyntax.self),
+              prefix.operator.text == "-" || prefix.operator.text == "+" else {
+            return nil
+        }
+        let operand = ExprUnwrapper.unwrapParentheses(prefix.expression)
+        let kind = operand.kind
+        return (kind == .integerLiteralExpr || kind == .floatLiteralExpr) ? literalTypesBySyntax[kind] : nil
     }
 
     private static func constructedTypePrefix(of expr: ExprSyntax) -> String? {
@@ -549,16 +641,16 @@ private enum ReceiverTypeExtractor {
         return nil
     }
 
-    private static func castTargetTypeName(of expr: ExprSyntax) -> String? {
+    private static func castTargetTypeName(of expr: ExprSyntax, aliases: [String: String]) -> String? {
         if let asExpr = expr.as(AsExprSyntax.self) {
-            return typeName(from: asExpr.type)
+            return typeName(from: asExpr.type, aliases: aliases)
         }
         if let seq = expr.as(SequenceExprSyntax.self) {
             let elements = Array(seq.elements)
             if elements.count >= 2,
                elements[elements.count - 2].is(UnresolvedAsExprSyntax.self),
                let typeExpr = elements.last?.as(TypeExprSyntax.self) {
-                return typeName(from: typeExpr.type)
+                return typeName(from: typeExpr.type, aliases: aliases)
             }
         }
         return nil
@@ -613,7 +705,7 @@ private enum PatternBindingTracker {
         guard raw != "_" else { return }
         let name = SyntaxHelpers.normalizedIdentifier(raw)
         bindings.names.insert(name)
-        if let type, let resolvedName = ReceiverTypeExtractor.typeName(from: type) {
+        if let type, let resolvedName = ReceiverTypeExtractor.typeName(from: type, aliases: bindings.aliases) {
             let offset = token.positionAfterSkippingLeadingTrivia.utf8Offset
             bindings.types[name] = ReceiverTypeBinding(typeName: resolvedName, originOffset: offset)
         } else {
@@ -736,7 +828,11 @@ private enum ReceiverOriginResolver {
     ) {
         let offset = pattern.positionAfterSkippingLeadingTrivia.utf8Offset
         let resolved: ReceiverTypeBinding?
-        if let typeAnnotation, let resolvedName = ReceiverTypeExtractor.typeName(from: typeAnnotation) {
+        if let typeAnnotation,
+           let resolvedName = ReceiverTypeExtractor.typeName(
+               from: typeAnnotation,
+               aliases: scope.localBindings.aliases
+           ) {
             resolved = ReceiverTypeBinding(typeName: resolvedName, originOffset: offset)
         } else if let initializer {
             resolved = ReceiverTypeExtractor.bindingFromExpression(initializer, offset: offset, scope: scope)
@@ -1264,16 +1360,18 @@ enum FileMutationScanner {
                 summary.mutatedIdentifiers.insert(name)
                 if let enclosingType = scope.enclosingType {
                     summary.mutatedQualifiedMembers.insert("\(enclosingType).\(name)")
-                    summary.staticMutationSites.append(
-                        StaticMutationSite(
-                            offset: offset,
-                            typePrefix: nil,
-                            memberName: name,
-                            enclosingType: enclosingType,
-                            enclosingDeclOffset: scope.enclosingDeclOffset,
-                            isInsideLocalType: scope.isInsideLocalType
+                    if !scope.localBindings.names.contains(name) {
+                        summary.staticMutationSites.append(
+                            StaticMutationSite(
+                                offset: offset,
+                                typePrefix: nil,
+                                memberName: name,
+                                enclosingType: enclosingType,
+                                enclosingDeclOffset: scope.enclosingDeclOffset,
+                                isInsideLocalType: scope.isInsideLocalType
+                            )
                         )
-                    )
+                    }
                 }
             }
             return
@@ -1309,16 +1407,19 @@ enum FileMutationScanner {
             let relativeTarget = "\(normalizedNested).\(memberName)"
             summary.mutatedQualifiedMembers.insert(relativeTarget)
             recordEnclosingPublicMutations(enclosingType: scope.enclosingType, target: relativeTarget, into: &summary)
-            summary.staticMutationSites.append(
-                StaticMutationSite(
-                    offset: offset,
-                    typePrefix: normalizedNested,
-                    memberName: memberName,
-                    enclosingType: scope.enclosingType,
-                    enclosingDeclOffset: scope.enclosingDeclOffset,
-                    isInsideLocalType: scope.isInsideLocalType
+            let rootName = normalizedNested.split(separator: ".").first.map(String.init) ?? normalizedNested
+            if !scope.localBindings.names.contains(rootName) {
+                summary.staticMutationSites.append(
+                    StaticMutationSite(
+                        offset: offset,
+                        typePrefix: normalizedNested,
+                        memberName: memberName,
+                        enclosingType: scope.enclosingType,
+                        enclosingDeclOffset: scope.enclosingDeclOffset,
+                        isInsideLocalType: scope.isInsideLocalType
+                    )
                 )
-            )
+            }
             recordMemberMutation(nested, scope: scope, into: &summary)
         }
     }

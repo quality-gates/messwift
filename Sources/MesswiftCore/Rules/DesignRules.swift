@@ -186,7 +186,12 @@ private struct StaticMutationIndex {
             for site in sites {
                 let targetKeys = lookup.resolveMutationOwners(site, in: file)
                 if targetKeys.isEmpty, let prefix = site.typePrefix {
-                    unresolvedParsed[file.module, default: []].insert("\(prefix).\(site.memberName)")
+                    Self.recordUnresolvedParsed(
+                        prefix: prefix,
+                        site: site,
+                        module: file.module,
+                        into: &unresolvedParsed
+                    )
                 } else {
                     for key in targetKeys {
                         resolvedKeys.insert(StaticMemberKey(ownerKey: key, memberName: site.memberName))
@@ -238,16 +243,127 @@ private struct StaticMutationIndex {
             || moduleFallback.contains(selfTarget)
     }
 
+    private static func recordUnresolvedParsed(
+        prefix: String,
+        site: StaticMutationSite,
+        module: String,
+        into unresolved: inout [String: Set<String>]
+    ) {
+        let target = "\(prefix).\(site.memberName)"
+        unresolved[module, default: []].insert(target)
+        guard !site.isInsideLocalType, let enclosing = site.enclosingType, !enclosing.isEmpty else {
+            return
+        }
+        var current = enclosing
+        while !current.isEmpty {
+            unresolved[module, default: []].insert("\(current).\(target)")
+            guard let dot = current.lastIndex(of: ".") else { break }
+            current = String(current[..<dot])
+        }
+    }
+
     private func matchesFileFallback(_ target: String, _ selfTarget: String, in path: String) -> Bool {
         guard let entries = untrackedMutatedByFile[path] else { return false }
         return entries.contains(target) || entries.contains(selfTarget)
     }
 }
 
+private struct LocalIntervalEntry {
+    let type: TypeFacts
+    let scope: LocalTypeScope
+}
+
+private struct LocalIntervalBucket {
+    let entries: [LocalIntervalEntry]
+    let parent: [Int?]
+
+    init(types: [TypeFacts]) {
+        let sorted = types.compactMap { type -> LocalIntervalEntry? in
+            guard let scope = type.localTypeScope else { return nil }
+            return LocalIntervalEntry(type: type, scope: scope)
+        }.sorted { lhs, rhs in
+            let lRange = lhs.scope.enclosingBlockRange
+            let rRange = rhs.scope.enclosingBlockRange
+            if lRange.lowerBound != rRange.lowerBound {
+                return lRange.lowerBound < rRange.lowerBound
+            }
+            return lRange.upperBound > rRange.upperBound
+        }
+        var parentLinks = Array<Int?>(repeating: nil, count: sorted.count)
+        var stack: [Int] = []
+        for index in sorted.indices {
+            let start = sorted[index].scope.enclosingBlockRange.lowerBound
+            while let top = stack.last,
+                  sorted[top].scope.enclosingBlockRange.upperBound <= start {
+                stack.removeLast()
+            }
+            parentLinks[index] = stack.last
+            stack.append(index)
+        }
+        self.entries = sorted
+        self.parent = parentLinks
+    }
+
+    func pickInnermost(at offset: Int, containedIn enclosingDeclRange: Range<Int>?) -> [TypeKey] {
+        guard var cursor = rightmostIndex(atOrBefore: offset) else {
+            return []
+        }
+        var bestWidth: Int?
+        var matches: [TypeKey] = []
+        while true {
+            let entry = entries[cursor]
+            if let width = matchingScopeWidth(entry.scope, at: offset, containedIn: enclosingDeclRange) {
+                if bestWidth == nil || width < bestWidth! {
+                    bestWidth = width
+                    matches = [entry.type.key]
+                } else if width == bestWidth! {
+                    matches.append(entry.type.key)
+                }
+            }
+            guard let next = parent[cursor] else { break }
+            cursor = next
+        }
+        return matches
+    }
+
+    private func rightmostIndex(atOrBefore offset: Int) -> Int? {
+        var low = 0
+        var high = entries.count - 1
+        var answer: Int?
+        while low <= high {
+            let mid = (low + high) / 2
+            if entries[mid].scope.enclosingBlockRange.lowerBound <= offset {
+                answer = mid
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+        return answer
+    }
+
+    private func matchingScopeWidth(
+        _ scope: LocalTypeScope,
+        at offset: Int,
+        containedIn enclosingDeclRange: Range<Int>?
+    ) -> Int? {
+        guard scope.enclosingBlockRange.contains(offset),
+              !scope.excludedSiblingRanges.contains(where: { $0.contains(offset) }) else {
+            return nil
+        }
+        if let bound = enclosingDeclRange,
+           scope.enclosingBlockRange.lowerBound < bound.lowerBound
+            || scope.enclosingBlockRange.upperBound > bound.upperBound {
+            return nil
+        }
+        return scope.shadowRange.upperBound - scope.shadowRange.lowerBound
+    }
+}
+
 private struct StaticTypeLookup {
     let privateNonLocalByKey: [PrivateTypeNameKey: TypeKey]
     let sharedNonLocalByKey: [ModuleTypeNameKey: TypeKey]
-    let localTypesByFileAndName: [FileTypeNameKey: [TypeFacts]]
+    let localBucketsByFileAndName: [FileTypeNameKey: LocalIntervalBucket]
     let localKeyByScopeAndName: [ScopeTypeNameKey: TypeKey]
     let localTypeByDeclOffset: [FileDeclOffsetKey: TypeFacts]
 
@@ -273,7 +389,7 @@ private struct StaticTypeLookup {
         }
         self.privateNonLocalByKey = privateNonLocal
         self.sharedNonLocalByKey = sharedNonLocal
-        self.localTypesByFileAndName = localByName
+        self.localBucketsByFileAndName = localByName.mapValues { LocalIntervalBucket(types: $0) }
         self.localKeyByScopeAndName = localByScope
         self.localTypeByDeclOffset = localByOffset
     }
@@ -356,45 +472,10 @@ private struct StaticTypeLookup {
         inFile file: String,
         containedIn enclosingDeclRange: Range<Int>?
     ) -> [TypeKey] {
-        guard let candidates = localTypesByFileAndName[FileTypeNameKey(file: file, name: name)] else {
+        guard let bucket = localBucketsByFileAndName[FileTypeNameKey(file: file, name: name)] else {
             return []
         }
-        var bestWidth: Int?
-        var matches: [TypeKey] = []
-        for type in candidates {
-            guard let width = matchingLocalScopeWidth(
-                for: type,
-                at: offset,
-                containedIn: enclosingDeclRange
-            ) else {
-                continue
-            }
-            if bestWidth == nil || width < bestWidth! {
-                bestWidth = width
-                matches = [type.key]
-            } else if width == bestWidth! {
-                matches.append(type.key)
-            }
-        }
-        return matches
-    }
-
-    private func matchingLocalScopeWidth(
-        for type: TypeFacts,
-        at offset: Int,
-        containedIn enclosingDeclRange: Range<Int>?
-    ) -> Int? {
-        guard let scope = type.localTypeScope,
-              scope.enclosingBlockRange.contains(offset),
-              !scope.excludedSiblingRanges.contains(where: { $0.contains(offset) }) else {
-            return nil
-        }
-        if let bound = enclosingDeclRange,
-           scope.enclosingBlockRange.lowerBound < bound.lowerBound
-            || scope.enclosingBlockRange.upperBound > bound.upperBound {
-            return nil
-        }
-        return scope.shadowRange.upperBound - scope.shadowRange.lowerBound
+        return bucket.pickInnermost(at: offset, containedIn: enclosingDeclRange)
     }
 
     private func resolveNonLocalOwner(

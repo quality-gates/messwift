@@ -2339,3 +2339,148 @@ private func makeNegTempDir() throws -> URL {
         "ShorthandStaticGetter.ping@55",
     ])
 }
+
+@Test func nestedShadowsLocalTypeReShadowingPrivateExtensionsRelativeManualFactsAndInheritanceAndDispatchWork() throws {
+    let staticA = """
+    enum cache { enum entry { static var x = 0 } }
+    struct Value { var x = 0 }
+    struct Box { var entry = Value() }
+    func update(_ cache: inout Box) { cache.entry.x += 1 }
+
+    enum DirectShadow {
+        static var n = 0
+        static func f(_ n: inout Int) { n += 1 }
+    }
+
+    func testLocalTypeReshadow(_ Cache: Int) {
+        _ = Cache
+        do {
+            struct Cache { static var n = 0 }
+            Cache.n += 1
+        }
+    }
+
+    private enum ExtOuter {}
+    extension ExtOuter {
+        enum Inner { static var n = 0 }
+    }
+    func bumpExt() { ExtOuter.Inner.n += 1 }
+    """
+
+    let staticB = """
+    private enum ExtOuter {}
+    extension ExtOuter {
+        enum Inner { static var n = 0 }
+    }
+    """
+
+    let designLoaded = try RulesetLoader.load(spec: "design")
+    let designReport = Analyzer.analyze(
+        sources: [
+            (path: "Sources/Neg/StaticScopeExtA.swift", source: staticA),
+            (path: "Sources/Neg/StaticScopeExtB.swift", source: staticB),
+        ],
+        rules: designLoaded.rules
+    )
+    #expect(designReport.errors.isEmpty)
+    #expect(designReport.violations.map { "\($0.file)@\($0.beginLine):\($0.description)" } == [
+        "Sources/Neg/StaticScopeExtA.swift@14:Avoid using the mutable global variable Cache.n.",
+        "Sources/Neg/StaticScopeExtA.swift@21:Avoid using the mutable global variable ExtOuter.Inner.n.",
+    ])
+
+    let manualNestedDecl = FileFacts(
+        path: "Sources/Mixed/NestedDecl.swift",
+        module: "Mixed",
+        globals: [GlobalVarFacts(name: "x", ownerType: "Outer.Inner", line: 1, isStatic: true)]
+    )
+    let parsedRelativeMut = try SourceParser.parse(
+        source: "struct Outer { static func set() { Inner.x = 1 } }",
+        path: "Sources/Mixed/NestedMut.swift"
+    ).get()
+    let nestedMixed = TypeMerger.merge(files: [manualNestedDecl, parsedRelativeMut])
+    let globalRule = try RulesetLoader.load(spec: "design/GlobalVariable").rules[0]
+    guard case .project(let evaluateGlobal) = globalRule.evaluator else {
+        Issue.record("Expected project evaluator for GlobalVariable")
+        return
+    }
+    let globalCtx = RuleContext(
+        descriptor: globalRule.descriptor,
+        ruleSetName: globalRule.ruleSetName,
+        priority: globalRule.priority,
+        properties: globalRule.properties
+    )
+    #expect(evaluateGlobal(nestedMixed, globalCtx).map(\.description) == [
+        "Avoid using the mutable global variable Outer.Inner.x.",
+    ])
+
+    let unusedSource = """
+    class OuterParent { fileprivate func ping() {} }
+    class NestedShadowChild: OuterParent {
+        class OuterParent { fileprivate func ping() {} }
+    }
+    func runChild(_ c: NestedShadowChild) { c.ping() }
+
+    class WrongAliasBase { fileprivate func ping() {} }
+    typealias ChainBase = WrongAliasBase
+    enum ChainNS {
+        class ChainBase { fileprivate func ping() {} }
+        typealias Parent = ChainBase
+        class Child: Parent {}
+    }
+    func runChain(_ c: ChainNS.Child) { c.ping() }
+
+    struct LocalAliasA { fileprivate func mark() {} }
+    struct LocalAliasB { fileprivate func mark() {} }
+    struct ConsumerBox { typealias Peer = LocalAliasA }
+    func useLocalConsumerAlias() {
+        struct ConsumerBox { typealias Peer = LocalAliasB }
+        let b: ConsumerBox.Peer = LocalAliasB()
+        b.mark()
+    }
+
+    struct DefaultLeadingStatic {
+        private static func f(flag: Bool = false, _ n: Int) { _ = (flag, n) }
+        func f() {}
+        func run(_ n: Int) { DefaultLeadingStatic.f(n) }
+    }
+
+    struct FactoryPartialApp {
+        private func f(_ n: Int) { _ = n }
+        static func f(_ n: Int) { _ = n }
+        func make() -> FactoryPartialApp { self }
+        func run() -> (Int) -> Void { FactoryPartialApp.f(make()) }
+    }
+
+    struct InferredLiteralStatic {
+        private func ping(_ n: Int) { _ = n }
+        static func ping(_ n: Int) { _ = n }
+        func run() {
+            let n = 1
+            InferredLiteralStatic.ping(n)
+        }
+    }
+
+    struct LocalTypedCurried {
+        private func f(x: Int) { _ = x }
+        static func f(x: Int) -> (Int) -> Void { { _ in _ = x } }
+        func run() {
+            let n: Int = 1
+            LocalTypedCurried.f(x:)(n)(1)
+        }
+    }
+    """
+
+    let unusedLoaded = try RulesetLoader.load(spec: "unusedcode")
+    let unusedReport = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/InheritAliasDispatchEdge.swift", source: unusedSource)],
+        rules: unusedLoaded.rules
+    )
+    #expect(unusedReport.errors.isEmpty)
+    #expect(unusedReport.violations.map { "\($0.typeName).\($0.methodName)@\($0.beginLine)" } == [
+        "NestedShadowChild.OuterParent.ping@3",
+        "WrongAliasBase.ping@7",
+        "LocalAliasA.mark@16",
+        "InferredLiteralStatic.ping@39",
+        "LocalTypedCurried.f@48",
+    ])
+}

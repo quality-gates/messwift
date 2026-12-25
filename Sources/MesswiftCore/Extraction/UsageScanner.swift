@@ -6,6 +6,7 @@ struct UsageBinding {
     let isParameter: Bool
     let isLoopVariable: Bool
     let isInOut: Bool
+    let typeName: String?
     let originalParameter: ParameterFacts?
     var isRead: Bool
 }
@@ -135,6 +136,7 @@ struct UsageScopeState {
                     isParameter: true,
                     isLoopVariable: false,
                     isInOut: param.isInOut,
+                    typeName: param.typeName,
                     originalParameter: param,
                     isRead: false
                 )
@@ -166,13 +168,15 @@ struct UsageScopeState {
         name: String,
         line: Int,
         isLoopVariable: Bool,
-        isSelfKeyword: Bool = false
+        isSelfKeyword: Bool = false,
+        typeName: String? = nil
     ) {
         _ = declareLocalReturningIndex(
             name: name,
             line: line,
             isLoopVariable: isLoopVariable,
-            isSelfKeyword: isSelfKeyword
+            isSelfKeyword: isSelfKeyword,
+            typeName: typeName
         )
     }
 
@@ -180,7 +184,8 @@ struct UsageScopeState {
         name: String,
         line: Int,
         isLoopVariable: Bool,
-        isSelfKeyword: Bool = false
+        isSelfKeyword: Bool = false,
+        typeName: String? = nil
     ) -> Int? {
         if isSelfKeyword {
             return nil
@@ -197,6 +202,7 @@ struct UsageScopeState {
                 isParameter: false,
                 isLoopVariable: isLoopVariable,
                 isInOut: false,
+                typeName: typeName,
                 originalParameter: nil,
                 isRead: false
             )
@@ -1658,7 +1664,7 @@ private enum CurriedSelfTypeCallScanner {
               case .bindings(let ids, _) = state.resolve(SyntaxHelpers.normalizedIdentifier(ref.baseName.text)) else {
             return nil
         }
-        return ids.compactMap { state.bindings[$0].originalParameter?.typeName }.first
+        return ids.compactMap { state.bindings[$0].typeName }.first
     }
 
     private static func buildStaticSignature(
