@@ -1,0 +1,6 @@
+Sources/Corpus/Fixture.swift:11  CouplingBetweenObjects   The class HeavyPayload has a coupling between objects value of 14. Consider to reduce the number of dependencies under 13.
+Sources/Corpus/Fixture.swift:21  UnusedPrivateField       Avoid unused private fields such as 'wrappedDead'.
+Sources/Corpus/Fixture.swift:26  UnusedPrivateMethod      Avoid unused private methods such as 'deadRecursive'.
+Sources/Corpus/Fixture.swift:40  DevelopmentCodeFragment  The method CorpusType::exercise() calls the typical debug function print() which is mostly only used during development.
+Sources/Corpus/Fixture.swift:51  UnusedFormalParameter    Avoid unused parameters such as 'unusedInner'.
+Sources/Corpus/Fixture.swift:54  EmptyCatchBlock          Avoid empty catch blocks in innerWorker.

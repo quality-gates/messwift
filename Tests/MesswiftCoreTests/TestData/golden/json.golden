@@ -1,0 +1,80 @@
+{
+  "errors" : [
+    {
+      "fileName" : "Sources/App/Broken:file,1.swift",
+      "message" : "1:5: unexpected <token>\nnear %end"
+    }
+  ],
+  "files" : [
+    {
+      "file" : "Sources/App/a:b,c #1%20.swift",
+      "violations" : [
+        {
+          "beginLine" : 10,
+          "class" : "",
+          "description" : "The function <run>() & \"exits\"\nwith 100% certainty.",
+          "endLine" : 12,
+          "externalInfoUrl" : "https://phpmd.org/rules/design.html#exitexpression",
+          "function" : "run",
+          "method" : "",
+          "package" : "App",
+          "priority" : 1,
+          "rule" : "ExitExpression",
+          "ruleSet" : "Design Rules"
+        }
+      ]
+    },
+    {
+      "file" : "Sources/App/Service.swift",
+      "violations" : [
+        {
+          "beginLine" : 5,
+          "class" : "Service",
+          "description" : "The class Service has CBO 14.",
+          "endLine" : 40,
+          "externalInfoUrl" : "https://phpmd.org/rules/design.html#couplingbetweenobjects",
+          "function" : "",
+          "method" : "execute",
+          "package" : "App",
+          "priority" : 2,
+          "rule" : "CouplingBetweenObjects",
+          "ruleSet" : "Design Rules"
+        },
+        {
+          "beginLine" : 22,
+          "class" : "Service",
+          "description" : "Method 'handle' has CCN 12\u0007.",
+          "endLine" : 38,
+          "externalInfoUrl" : "#",
+          "function" : "",
+          "method" : "handle",
+          "package" : "App",
+          "priority" : 3,
+          "rule" : "CyclomaticComplexity",
+          "ruleSet" : "Code Size Rules"
+        }
+      ]
+    },
+    {
+      "file" : "Sources/App/ZeroLine.swift",
+      "violations" : [
+        {
+          "beginLine" : 0,
+          "class" : "",
+          "description" : "Informational note",
+          "endLine" : 0,
+          "externalInfoUrl" : "",
+          "function" : "",
+          "method" : "",
+          "package" : "",
+          "priority" : 4,
+          "rule" : "CustomNoteRule",
+          "ruleSet" : "Custom"
+        }
+      ]
+    }
+  ],
+  "package" : "messwift",
+  "timestamp" : "2026-12-25T00:00:00Z",
+  "version" : "0.1.0"
+}

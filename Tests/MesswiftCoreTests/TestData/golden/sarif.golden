@@ -1,0 +1,140 @@
+{
+  "$schema" : "https://json.schemastore.org/sarif-2.1.0.json",
+  "runs" : [
+    {
+      "results" : [
+        {
+          "level" : "error",
+          "locations" : [
+            {
+              "physicalLocation" : {
+                "artifactLocation" : {
+                  "uri" : "Sources/App/a%3Ab,c%20%231%2520.swift"
+                },
+                "region" : {
+                  "endLine" : 12,
+                  "startLine" : 10
+                }
+              }
+            }
+          ],
+          "message" : {
+            "text" : "The function <run>() & \"exits\"\nwith 100% certainty."
+          },
+          "ruleId" : "ExitExpression"
+        },
+        {
+          "level" : "warning",
+          "locations" : [
+            {
+              "physicalLocation" : {
+                "artifactLocation" : {
+                  "uri" : "Sources/App/Service.swift"
+                },
+                "region" : {
+                  "endLine" : 40,
+                  "startLine" : 5
+                }
+              }
+            }
+          ],
+          "message" : {
+            "text" : "The class Service has CBO 14."
+          },
+          "ruleId" : "CouplingBetweenObjects"
+        },
+        {
+          "level" : "warning",
+          "locations" : [
+            {
+              "physicalLocation" : {
+                "artifactLocation" : {
+                  "uri" : "Sources/App/Service.swift"
+                },
+                "region" : {
+                  "endLine" : 38,
+                  "startLine" : 22
+                }
+              }
+            }
+          ],
+          "message" : {
+            "text" : "Method 'handle' has CCN 12\u0007."
+          },
+          "ruleId" : "CyclomaticComplexity"
+        },
+        {
+          "level" : "note",
+          "locations" : [
+            {
+              "physicalLocation" : {
+                "artifactLocation" : {
+                  "uri" : "Sources/App/ZeroLine.swift"
+                }
+              }
+            }
+          ],
+          "message" : {
+            "text" : "Informational note"
+          },
+          "ruleId" : "CustomNoteRule"
+        },
+        {
+          "level" : "error",
+          "locations" : [
+            {
+              "physicalLocation" : {
+                "artifactLocation" : {
+                  "uri" : "Sources/App/Broken%3Afile,1.swift"
+                }
+              }
+            }
+          ],
+          "message" : {
+            "text" : "1:5: unexpected <token>\nnear %end"
+          },
+          "ruleId" : ""
+        }
+      ],
+      "tool" : {
+        "driver" : {
+          "name" : "messwift",
+          "rules" : [
+            {
+              "helpUri" : "https://phpmd.org/rules/design.html#exitexpression",
+              "id" : "ExitExpression",
+              "name" : "ExitExpression",
+              "shortDescription" : {
+                "text" : "An exit expression within regular code is untestable and should be avoided."
+              }
+            },
+            {
+              "helpUri" : "https://phpmd.org/rules/design.html#couplingbetweenobjects",
+              "id" : "CouplingBetweenObjects",
+              "name" : "CouplingBetweenObjects",
+              "shortDescription" : {
+                "text" : "A type with too many dependencies has negative impacts on stability, maintainability, and understandability."
+              }
+            },
+            {
+              "id" : "CyclomaticComplexity",
+              "name" : "CyclomaticComplexity",
+              "shortDescription" : {
+                "text" : "Complexity is determined by the number of decision points in a method plus one for the method entry."
+              }
+            },
+            {
+              "id" : "CustomNoteRule",
+              "name" : "CustomNoteRule",
+              "shortDescription" : {
+                "text" : ""
+              }
+            }
+          ],
+          "version" : "0.1.0"
+        }
+      }
+    }
+  ],
+  "version" : "2.1.0"
+}

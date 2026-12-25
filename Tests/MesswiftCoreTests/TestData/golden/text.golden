@@ -1,0 +1,7 @@
+Sources/App/a:b,c #1%20.swift:10  ExitExpression          The function <run>() & "exits"
+with 100% certainty.
+Sources/App/Service.swift:5       CouplingBetweenObjects  The class Service has CBO 14.
+Sources/App/Service.swift:22      CyclomaticComplexity    Method 'handle' has CCN 12.
+Sources/App/ZeroLine.swift:0      CustomNoteRule          Informational note
+Sources/App/Broken:file,1.swift	-	1:5: unexpected <token>
+near %end

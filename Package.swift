@@ -30,7 +30,8 @@ let package = Package(
         ),
         .testTarget(
             name: "MesswiftCoreTests",
-            dependencies: ["MesswiftCore"]
+            dependencies: ["MesswiftCore"],
+            exclude: ["TestData"]
         ),
     ]
 )

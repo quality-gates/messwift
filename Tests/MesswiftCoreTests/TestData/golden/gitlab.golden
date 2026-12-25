@@ -1,0 +1,67 @@
+[
+  {
+    "check_name" : "ExitExpression",
+    "description" : "The function <run>() & \"exits\"\nwith 100% certainty.",
+    "fingerprint" : "a08391beeeb828d0",
+    "location" : {
+      "lines" : {
+        "begin" : 10
+      },
+      "path" : "Sources/App/a:b,c #1%20.swift"
+    },
+    "severity" : "critical",
+    "type" : "issue"
+  },
+  {
+    "check_name" : "CouplingBetweenObjects",
+    "description" : "The class Service has CBO 14.",
+    "fingerprint" : "a713ba7e12e2910b",
+    "location" : {
+      "lines" : {
+        "begin" : 5
+      },
+      "path" : "Sources/App/Service.swift"
+    },
+    "severity" : "major",
+    "type" : "issue"
+  },
+  {
+    "check_name" : "CyclomaticComplexity",
+    "description" : "Method 'handle' has CCN 12\u0007.",
+    "fingerprint" : "4f78705c9a340753",
+    "location" : {
+      "lines" : {
+        "begin" : 22
+      },
+      "path" : "Sources/App/Service.swift"
+    },
+    "severity" : "minor",
+    "type" : "issue"
+  },
+  {
+    "check_name" : "CustomNoteRule",
+    "description" : "Informational note",
+    "fingerprint" : "8868b3cd98668d73",
+    "location" : {
+      "lines" : {
+        "begin" : 0
+      },
+      "path" : "Sources/App/ZeroLine.swift"
+    },
+    "severity" : "info",
+    "type" : "issue"
+  },
+  {
+    "check_name" : "parse-error",
+    "description" : "1:5: unexpected <token>\nnear %end",
+    "fingerprint" : "5b49dfc99654794f",
+    "location" : {
+      "lines" : {
+        "begin" : 0
+      },
+      "path" : "Sources/App/Broken:file,1.swift"
+    },
+    "severity" : "blocker",
+    "type" : "issue"
+  }
+]

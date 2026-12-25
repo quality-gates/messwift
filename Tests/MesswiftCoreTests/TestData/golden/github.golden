@@ -1,0 +1,5 @@
+::warning file=Sources/App/a%3Ab%2Cc #1%2520.swift,line=10,col=1::The function <run>() & "exits"%0Awith 100%25 certainty. (ExitExpression)
+::warning file=Sources/App/Service.swift,line=5,col=1::The class Service has CBO 14. (CouplingBetweenObjects)
+::warning file=Sources/App/Service.swift,line=22,col=1::Method 'handle' has CCN 12. (CyclomaticComplexity)
+::warning file=Sources/App/ZeroLine.swift,line=0,col=1::Informational note (CustomNoteRule)
+::error file=Sources/App/Broken%3Afile%2C1.swift::1:5: unexpected <token>%0Anear %25end

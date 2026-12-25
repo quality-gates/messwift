@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<pmd version="0.1.0" tool="messwift" timestamp="2026-12-25T00:00:00Z">
+  <file name="Sources/App/a:b,c #1%20.swift">
+    <violation beginline="10" endline="12" rule="ExitExpression" ruleset="Design Rules" package="App" externalInfoUrl="https://phpmd.org/rules/design.html#exitexpression" function="run" priority="1">
+      The function &lt;run&gt;() &amp; &quot;exits&quot;
+with 100% certainty.
+    </violation>
+  </file>
+  <file name="Sources/App/Service.swift">
+    <violation beginline="5" endline="40" rule="CouplingBetweenObjects" ruleset="Design Rules" package="App" externalInfoUrl="https://phpmd.org/rules/design.html#couplingbetweenobjects" class="Service" method="execute" priority="2">
+      The class Service has CBO 14.
+    </violation>
+    <violation beginline="22" endline="38" rule="CyclomaticComplexity" ruleset="Code Size Rules" package="App" externalInfoUrl="#" class="Service" method="handle" priority="3">
+      Method &#039;handle&#039; has CCN 12.
+    </violation>
+  </file>
+  <file name="Sources/App/ZeroLine.swift">
+    <violation beginline="0" endline="0" rule="CustomNoteRule" ruleset="Custom" priority="4">
+      Informational note
+    </violation>
+  </file>
+  <error filename="Sources/App/Broken:file,1.swift" msg="1:5: unexpected &lt;token&gt;
+near %end" />
+</pmd>

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<checkstyle version="0.1.0">
+  <file name="Sources/App/a:b,c #1%20.swift">
+    <error line="10" column="1" severity="error" message="The function &lt;run&gt;() &amp; &quot;exits&quot;
+with 100% certainty." source="Design Rules/ExitExpression"/>
+  </file>
+  <file name="Sources/App/Service.swift">
+    <error line="5" column="1" severity="error" message="The class Service has CBO 14." source="Design Rules/CouplingBetweenObjects"/>
+    <error line="22" column="1" severity="warning" message="Method &#039;handle&#039; has CCN 12." source="Code Size Rules/CyclomaticComplexity"/>
+  </file>
+  <file name="Sources/App/ZeroLine.swift">
+    <error line="0" column="1" severity="info" message="Informational note" source="Custom/CustomNoteRule"/>
+  </file>
+  <file name="Sources/App/Broken:file,1.swift">
+    <error line="0" column="1" severity="error" message="1:5: unexpected &lt;token&gt;
+near %end" source="messwift/parse-error"/>
+  </file>
+</checkstyle>

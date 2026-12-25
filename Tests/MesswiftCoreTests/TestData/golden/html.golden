@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>messwift report</title></head><body>
+<h1>messwift report</h1>
+<h2>Sources/App/a:b,c #1%20.swift</h2>
+<table border="1" cellspacing="0" cellpadding="3">
+<tr><th>Line</th><th>Rule</th><th>Description</th></tr>
+<tr><td>10</td><td>ExitExpression</td><td>The function &lt;run&gt;() &amp; &quot;exits&quot;
+with 100% certainty.</td></tr>
+</table>
+<h2>Sources/App/Service.swift</h2>
+<table border="1" cellspacing="0" cellpadding="3">
+<tr><th>Line</th><th>Rule</th><th>Description</th></tr>
+<tr><td>5</td><td>CouplingBetweenObjects</td><td>The class Service has CBO 14.</td></tr>
+<tr><td>22</td><td>CyclomaticComplexity</td><td>Method &#039;handle&#039; has CCN 12.</td></tr>
+</table>
+<h2>Sources/App/ZeroLine.swift</h2>
+<table border="1" cellspacing="0" cellpadding="3">
+<tr><th>Line</th><th>Rule</th><th>Description</th></tr>
+<tr><td>0</td><td>CustomNoteRule</td><td>Informational note</td></tr>
+</table>
+<p>Sources/App/Broken:file,1.swift: 1:5: unexpected &lt;token&gt;
+near %end</p>
+</body></html>
