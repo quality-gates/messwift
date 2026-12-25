@@ -473,6 +473,7 @@ enum TypeFragmentBuilder {
         let isMutable = variable.bindingSpecifier.tokenKind == .keyword(.var)
         let isStatic = SyntaxHelpers.isStatic(variable.modifiers)
         let isOverride = SyntaxHelpers.isOverride(variable.modifiers)
+        let hasPropertyWrapper = SyntaxHelpers.hasPropertyWrapperAttribute(variable.attributes)
         let access = SyntaxHelpers.accessLevel(from: variable.modifiers, defaultAccess: defaultAccess)
 
         for binding in variable.bindings {
@@ -481,6 +482,13 @@ enum TypeFragmentBuilder {
             let typeName = isStored
                 ? binding.typeAnnotation.flatMap { TypeAliasExtractor.namedType(from: $0.type) }
                 : nil
+            let flags = FieldFlags.make(
+                isStatic: isStatic,
+                isMutable: isMutable,
+                isStored: isStored,
+                isCallable: isCallable,
+                hasPropertyWrapper: hasPropertyWrapper
+            )
             let names = PatternNameExtractor.names(from: binding.pattern, converter: context.converter)
             for (name, line) in names {
                 members.fields.append(
@@ -488,11 +496,8 @@ enum TypeFragmentBuilder {
                         name: name,
                         line: line,
                         access: access,
-                        isStatic: isStatic,
-                        isMutable: isMutable,
-                        isStored: isStored,
+                        flags: flags,
                         file: context.path,
-                        isCallable: isCallable,
                         typeName: typeName
                     )
                 )

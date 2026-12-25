@@ -20,36 +20,63 @@ public struct ProtocolKey: Sendable, Hashable {
     }
 }
 
+public struct FieldFlags: OptionSet, Sendable, Hashable {
+    public let rawValue: UInt8
+
+    public init(rawValue: UInt8) {
+        self.rawValue = rawValue
+    }
+
+    public static let isStatic = FieldFlags(rawValue: 1 << 0)
+    public static let isMutable = FieldFlags(rawValue: 1 << 1)
+    public static let isStored = FieldFlags(rawValue: 1 << 2)
+    public static let isCallable = FieldFlags(rawValue: 1 << 3)
+    public static let hasPropertyWrapper = FieldFlags(rawValue: 1 << 4)
+
+    public static func make(
+        isStatic: Bool = false,
+        isMutable: Bool = false,
+        isStored: Bool = false,
+        isCallable: Bool = false,
+        hasPropertyWrapper: Bool = false
+    ) -> FieldFlags {
+        var result: FieldFlags = []
+        if isStatic { result.insert(.isStatic) }
+        if isMutable { result.insert(.isMutable) }
+        if isStored { result.insert(.isStored) }
+        if isCallable { result.insert(.isCallable) }
+        if hasPropertyWrapper { result.insert(.hasPropertyWrapper) }
+        return result
+    }
+}
+
 public struct FieldFacts: Sendable, Hashable {
     public let name: String
     public let file: String
     public let line: Int
     public let access: AccessLevel
-    public let isStatic: Bool
-    public let isMutable: Bool
-    public let isStored: Bool
-    public let isCallable: Bool
+    public let flags: FieldFlags
     public let typeName: String?
+
+    public var isStatic: Bool { flags.contains(.isStatic) }
+    public var isMutable: Bool { flags.contains(.isMutable) }
+    public var isStored: Bool { flags.contains(.isStored) }
+    public var isCallable: Bool { flags.contains(.isCallable) }
+    public var hasPropertyWrapper: Bool { flags.contains(.hasPropertyWrapper) }
 
     public init(
         name: String,
         line: Int,
         access: AccessLevel,
-        isStatic: Bool,
-        isMutable: Bool,
-        isStored: Bool,
+        flags: FieldFlags,
         file: String = "",
-        isCallable: Bool = false,
         typeName: String? = nil
     ) {
         self.name = name
         self.file = file
         self.line = line
         self.access = access
-        self.isStatic = isStatic
-        self.isMutable = isMutable
-        self.isStored = isStored
-        self.isCallable = isCallable
+        self.flags = flags
         self.typeName = typeName
     }
 }

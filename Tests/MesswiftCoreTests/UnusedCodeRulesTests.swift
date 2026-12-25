@@ -1042,3 +1042,39 @@ private func analyzeUnusedMulti(
         "Avoid unused parameters such as 'for'.",
     ])
 }
+
+@Test func propertyWrapperProjectedAndBackingReadsMarkPrivateFieldUsedWithoutMaskingPlainFields() throws {
+    let source = """
+    @propertyWrapper
+    struct Box<T> {
+        var wrappedValue: T
+        var projectedValue: T { wrappedValue }
+    }
+
+    struct ViewModel {
+        @Box private var count = 0
+        @Box private var flag = false
+        @Box private var selfProjected = 1
+        @Box private var selfBacking = 2
+        @Box private var deadWrapped = 3
+
+        private var plain = 0
+        private var _plain = 1
+
+        @MainActor private var actorOnly = 0
+        private var _actorOnly = 2
+
+        func readProjected() -> Int { $count + self.$selfProjected }
+        func readBacking() -> (Box<Bool>, Box<Int>) { (_flag, self._selfBacking) }
+        func readUnrelatedUnderscore() -> Int { _plain + _actorOnly }
+    }
+    """
+
+    let violations = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateField")
+    #expect(violations.map(\.description) == [
+        "Avoid unused private fields such as 'deadWrapped'.",
+        "Avoid unused private fields such as 'plain'.",
+        "Avoid unused private fields such as 'actorOnly'.",
+    ])
+    #expect(violations.map(\.beginLine) == [12, 14, 17])
+}

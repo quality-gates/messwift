@@ -193,11 +193,12 @@ enum UnusedMemberEvaluator {
         on type: TypeFacts,
         in project: ProjectFacts
     ) -> Bool {
-        if type.readMemberNames.contains(field.name) {
+        let names = candidateFieldNames(for: field)
+        if names.contains(where: { type.readMemberNames.contains($0) }) {
             return true
         }
         if field.isCallable || !methodNames.contains(field.name),
-           type.calledMemberNames.contains(field.name) {
+           names.contains(where: { type.calledMemberNames.contains($0) }) {
             return true
         }
         guard field.access == .fileprivate else {
@@ -206,7 +207,12 @@ enum UnusedMemberEvaluator {
         let fileRefs = field.isCallable
             ? project.referencedMembersByFile[fieldFile]
             : project.referencedPropertiesByFile[fieldFile]
-        return fileRefs?.contains(field.name) == true
+        return names.contains { fileRefs?.contains($0) == true }
+    }
+
+    private static func candidateFieldNames(for field: FieldFacts) -> [String] {
+        guard field.hasPropertyWrapper else { return [field.name] }
+        return [field.name, "$\(field.name)", "_\(field.name)"]
     }
 
     private static func isCheckablePrivateMethod(_ method: FunctionFacts) -> Bool {

@@ -431,11 +431,8 @@ private enum CallableAliasResolver {
                 name: field.name,
                 line: field.line,
                 access: field.access,
-                isStatic: field.isStatic,
-                isMutable: field.isMutable,
-                isStored: field.isStored,
+                flags: field.flags.union(.isCallable),
                 file: field.file,
-                isCallable: true,
                 typeName: field.typeName
             )
         }

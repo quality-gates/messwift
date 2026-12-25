@@ -27,6 +27,41 @@ enum SyntaxHelpers {
         }
     }
 
+    private static let nonWrapperAttributes: Set<String> = [
+        "available", "backDeployed", "discardableResult", "dynamicCallable",
+        "dynamicMemberLookup", "exclusivity", "frozen", "GKInspectable",
+        "IBAction", "IBDesignable", "IBInspectable", "IBOutlet", "IBSegueAction",
+        "inlinable", "MainActor", "noDerivative", "nonisolated", "nonobjc",
+        "NSApplicationMain", "NSCopying", "NSManaged", "objc", "objcMembers",
+        "preconcurrency", "propertyWrapper", "resultBuilder", "Sendable",
+        "testable", "UIApplicationMain", "unchecked", "unknown", "usableFromInline",
+        "warn_unqualified_access",
+    ]
+
+    static func hasPropertyWrapperAttribute(_ attributes: AttributeListSyntax) -> Bool {
+        for element in attributes {
+            guard case .attribute(let attr) = element else { continue }
+            let leaf = attributeLeafName(attr.attributeName)
+            guard !leaf.isEmpty, !leaf.hasPrefix("_"), !nonWrapperAttributes.contains(leaf) else {
+                continue
+            }
+            if let first = leaf.first, first.isUppercase {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func attributeLeafName(_ type: TypeSyntax) -> String {
+        if let ident = type.as(IdentifierTypeSyntax.self) {
+            return normalizedIdentifier(ident.name.text)
+        }
+        if let member = type.as(MemberTypeSyntax.self) {
+            return normalizedIdentifier(member.name.text)
+        }
+        return ""
+    }
+
     static func isOverride(_ modifiers: DeclModifierListSyntax) -> Bool {
         modifiers.contains { $0.name.tokenKind == .keyword(.override) }
     }
