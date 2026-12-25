@@ -60,7 +60,7 @@ All `unusedcode` rules default to priority `3`.
 
 ## Extension merging
 
-For private fields and methods, reads and calls on other instances count inside the type and its same-file extensions, including extensions of nested types. If the receiver type cannot be determined (for example, the result of a function call), the analyzer counts the access as a possible use. This can hide an unused member when another type has a member with the same name.
+For private fields and methods, reads and calls on other instances count inside the type and its same-file extensions, including extensions of nested types. A unique non-generic free function in the same file can supply the receiver type through its explicit return type. If the receiver type cannot be determined (for example, the result of an overloaded factory), the analyzer counts the access as a possible use. This can hide an unused member when another type has a member with the same name.
 
 `messwift` merges extensions within the same inferred module onto their nominal type declaration before computing whole-type metrics (`ExcessiveClassLength`, `TooManyMethods`, `TooManyPublicMethods`, `ExcessivePublicCount`, `ExcessiveClassComplexity`, `CouplingBetweenObjects`, `LackOfCohesionOfMethods`, `UnusedPrivateField`, and `UnusedPrivateMethod`). Splitting a large type across extensions does not hide its size or complexity. `private` and `fileprivate` nominal types stay scoped to their file.
 

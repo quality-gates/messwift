@@ -1897,7 +1897,16 @@ private func makeNegTempDir() throws -> URL {
         rules: loaded.rules
     )
     #expect(report.errors.isEmpty)
-    #expect(report.violations.isEmpty)
+    // Both branches replace the parameter with CondB, so CondA.ping is unused.
+    #expect(report.violations.map { "\($0.typeName).\($0.methodName)" } == ["CondA.ping"])
+
+    let ambiguous = source + "\nfunc makeCondB(_ n: Int) -> CondA { _ = n; return CondA() }"
+    let unresolved = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/AliasAndCondReceiver.swift", source: ambiguous)],
+        rules: loaded.rules
+    )
+    #expect(unresolved.errors.isEmpty)
+    #expect(unresolved.violations.isEmpty)
 }
 
 @Test func additionalTrailingClosuresExactRefsPartialCurriedStaticSelfAndQualifiedClosureAliasesWork() throws {

@@ -1398,3 +1398,52 @@ private func analyzeUnusedMulti(
     let findings = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateMethod")
     #expect(findings.map(\.methodName) == ["neverCalled"])
 }
+
+@Test func factoryReceiverRequiresAnUnambiguousFreeFunction() throws {
+    func findings(_ factory: String, member: String = "", local: String = "") throws -> [String] {
+        let source = """
+        struct Other {
+            let value = 1
+            func helper() -> Int { 2 }
+        }
+        struct Owner {
+            private let value = 0
+            private func helper() -> Int { 0 }
+            \(member)
+            func read() -> Int {
+                \(local)
+                let item = makeOther()
+                return item.value + item.helper()
+            }
+        }
+        \(factory)
+        """
+        return try ["UnusedPrivateField", "UnusedPrivateMethod"].flatMap { rule in
+            try analyzeUnusedSingle(source, ruleName: rule).map(\.rule)
+        }
+    }
+    let other = "func makeOther() -> Other { Other() }"
+    let owner = "func makeOther() -> Owner { Owner() }"
+    #expect(try findings(other) == ["UnusedPrivateField", "UnusedPrivateMethod"])
+    #expect(try findings(owner).isEmpty)
+    #expect(try findings(other, local: owner).isEmpty)
+    #expect(try findings(other, member: owner).isEmpty)
+    #expect(try findings(other, local: "let makeOther = { Owner() }").isEmpty)
+    #expect(try findings(other + "\nfunc makeOther(_ n: Int) -> Owner { Owner() }").isEmpty)
+}
+
+@Test func incompatibleFileFactoryDoesNotOverrideExternalOverload() throws {
+    let source = """
+    struct Other { func helper() {} }
+    func makeOther(_ n: Int) -> Other { Other() }
+    struct Owner {
+        private func helper() {}
+        func read() { makeOther().helper() }
+    }
+    """
+    let results = try analyzeUnusedMulti([
+        (path: "Sources/Demo/Owner.swift", source: source),
+        (path: "Sources/Demo/Factory.swift", source: "func makeOther() -> Owner { Owner() }")
+    ], ruleName: "UnusedPrivateMethod")
+    #expect(results.isEmpty)
+}

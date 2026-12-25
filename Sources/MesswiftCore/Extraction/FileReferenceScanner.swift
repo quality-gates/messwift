@@ -24,6 +24,7 @@ struct ScopeBindings {
 }
 
 struct FileWalkScope {
+    var factoryResults: [String: FactoryResult] = [:]
     var enclosingType: String?
     var enclosingDeclOffset: Int?
     var isInsideLocalType = false
@@ -61,7 +62,7 @@ struct FileWalkScope {
 enum FileReferenceScanner {
     static func scan(tree: SourceFileSyntax) -> FileReferenceSummary {
         var summary = FileReferenceSummary()
-        walk(Syntax(tree), scope: FileWalkScope(), into: &summary)
+        walk(Syntax(tree), scope: FileWalkScope(factoryResults: FileFactoryIndex.results(in: tree)), into: &summary)
         return summary
     }
 
@@ -188,6 +189,7 @@ enum FileReferenceScanner {
                 : "\(current.enclosingType!).\(typeName)"
             let declOffset = node.positionAfterSkippingLeadingTrivia.utf8Offset
             return FileWalkScope(
+                factoryResults: current.factoryResults,
                 enclosingType: qualified,
                 enclosingDeclOffset: declOffset,
                 isInsideLocalType: isNewLocal || current.isInsideLocalType,
@@ -614,6 +616,11 @@ enum ReceiverTypeExtractor {
            let prefix = constructedTypePrefix(of: call.calledExpression) {
             let resolved = resolveLocalAlias(prefix, aliases: scope.localBindings.aliases)
             return ReceiverTypeBinding(typeName: resolved, originOffset: offset)
+        }
+        if let call = unwrapped.as(FunctionCallExprSyntax.self),
+           let ref = call.calledExpression.as(DeclReferenceExprSyntax.self) {
+            let name = SyntaxHelpers.normalizedIdentifier(ref.baseName.text)
+            if !scope.localBindings.names.contains(name) { return scope.factoryResults[name]?.match(call) }
         }
         if let castName = castTargetTypeName(of: unwrapped, aliases: scope.localBindings.aliases) {
             return ReceiverTypeBinding(typeName: castName, originOffset: offset)
