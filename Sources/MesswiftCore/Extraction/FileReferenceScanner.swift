@@ -139,14 +139,12 @@ enum FileReferenceScanner {
             let qualified = current.enclosingType.map { "\($0).\(typeName)" } ?? typeName
             return FileWalkScope(enclosingType: qualified, selfShadowed: false, localBindingOffsets: [:])
         }
-        if !current.selfShadowed, SelfShadowScanner.nodeShadowsSelf(node) {
-            return FileWalkScope(
-                enclosingType: current.enclosingType,
-                selfShadowed: true,
-                localBindingOffsets: current.localBindingOffsets
-            )
+        var next = current
+        if !next.selfShadowed, SelfShadowScanner.nodeShadowsSelf(node) {
+            next.selfShadowed = true
         }
-        return current
+        ReceiverOriginResolver.recordNodeBindingOffsets(from: node, into: &next.localBindingOffsets)
+        return next
     }
 
     private static func declaredTypeName(of node: Syntax) -> String? {
@@ -241,7 +239,7 @@ private enum FileScopeWalker {
             if SelfShadowScanner.patternBindsEscapedSelf(binding.pattern) {
                 scope.selfShadowed = true
             }
-            SelfShadowScanner.recordBindingOffsets(
+            ReceiverOriginResolver.recordBindingOffsets(
                 from: binding.pattern,
                 initializer: binding.initializer?.value,
                 into: &scope
@@ -263,9 +261,10 @@ private enum FileScopeWalker {
                 scope.selfShadowed = true
             }
             if case .optionalBinding(let binding) = element.condition {
-                SelfShadowScanner.recordBindingOffsets(
+                ReceiverOriginResolver.recordBindingOffsets(
                     from: binding.pattern,
                     initializer: binding.initializer?.value,
+                    preserveExistingOnShorthand: binding.initializer == nil,
                     into: &scope
                 )
             }
@@ -303,6 +302,7 @@ private enum FileScopeWalker {
         if SelfShadowScanner.closureBindsEscapedSelf(closure) {
             bodyScope.selfShadowed = true
         }
+        ReceiverOriginResolver.recordClosureBindingOffsets(from: closure, into: &bodyScope.localBindingOffsets)
         walkBlock(closure.statements, scope: bodyScope, into: &summary)
     }
 }
@@ -343,6 +343,7 @@ private enum FileClauseScopeWalker {
         if SelfShadowScanner.patternBindsEscapedSelf(forStmt.pattern) {
             loopScope.selfShadowed = true
         }
+        ReceiverOriginResolver.recordBindingOffsets(from: forStmt.pattern, initializer: nil, into: &loopScope)
         if let whereClause = forStmt.whereClause {
             FileReferenceScanner.walk(Syntax(whereClause), scope: loopScope, into: &summary)
         }
@@ -439,6 +440,111 @@ private enum ReceiverOriginResolver {
             return CallReferenceScanner.qualifiedTypePrefix(of: base) != nil
         }
         return false
+    }
+    static func recordBindingOffsets(
+        from pattern: PatternSyntax,
+        initializer: ExprSyntax?,
+        preserveExistingOnShorthand: Bool = false,
+        into scope: inout FileWalkScope
+    ) {
+        let aliasOffset: Int?
+        if let initializer,
+           let ref = unwrapReceiver(initializer).as(DeclReferenceExprSyntax.self) {
+            aliasOffset = scope.localBindingOffsets[SyntaxHelpers.normalizedIdentifier(ref.baseName.text)]
+        } else {
+            aliasOffset = nil
+        }
+        collectBindingOffsets(
+            from: pattern,
+            overrideOffset: aliasOffset,
+            preserveExisting: preserveExistingOnShorthand,
+            into: &scope.localBindingOffsets
+        )
+    }
+
+    static func recordNodeBindingOffsets(
+        from node: Syntax,
+        into offsets: inout [String: Int]
+    ) {
+        if let fn = node.as(FunctionDeclSyntax.self) {
+            recordParameterClauseOffsets(fn.signature.parameterClause, into: &offsets)
+        } else if let initDecl = node.as(InitializerDeclSyntax.self) {
+            recordParameterClauseOffsets(initDecl.signature.parameterClause, into: &offsets)
+        } else if let sub = node.as(SubscriptDeclSyntax.self) {
+            recordParameterClauseOffsets(sub.parameterClause, into: &offsets)
+        } else if let accessor = node.as(AccessorDeclSyntax.self), let param = accessor.parameters?.name {
+            recordTokenOffset(param, into: &offsets)
+        }
+    }
+
+    static func recordClosureBindingOffsets(
+        from closure: ClosureExprSyntax,
+        into offsets: inout [String: Int]
+    ) {
+        guard let clause = closure.signature?.parameterClause else { return }
+        switch clause {
+        case .simpleInput(let shorthand):
+            for param in shorthand {
+                recordTokenOffset(param.name, into: &offsets)
+            }
+        case .parameterClause(let full):
+            for param in full.parameters {
+                recordTokenOffset(param.secondName ?? param.firstName, into: &offsets)
+            }
+        }
+    }
+
+    private static func recordParameterClauseOffsets(
+        _ clause: FunctionParameterClauseSyntax,
+        into offsets: inout [String: Int]
+    ) {
+        for param in clause.parameters {
+            recordTokenOffset(param.secondName ?? param.firstName, into: &offsets)
+        }
+    }
+
+    private static func recordTokenOffset(_ token: TokenSyntax, into offsets: inout [String: Int]) {
+        let raw = token.text
+        guard raw != "_" else { return }
+        offsets[SyntaxHelpers.normalizedIdentifier(raw)] = token.positionAfterSkippingLeadingTrivia.utf8Offset
+    }
+
+    private static func collectBindingOffsets(
+        from pattern: PatternSyntax,
+        overrideOffset: Int?,
+        preserveExisting: Bool,
+        into offsets: inout [String: Int]
+    ) {
+        if let ident = pattern.as(IdentifierPatternSyntax.self) {
+            let raw = ident.identifier.text
+            if raw != "_" {
+                let name = SyntaxHelpers.normalizedIdentifier(raw)
+                if preserveExisting, offsets[name] != nil {
+                    return
+                }
+                offsets[name] = overrideOffset ?? ident.identifier.positionAfterSkippingLeadingTrivia.utf8Offset
+            }
+            return
+        }
+        if let tuple = pattern.as(TuplePatternSyntax.self) {
+            for element in tuple.elements {
+                collectBindingOffsets(
+                    from: element.pattern,
+                    overrideOffset: nil,
+                    preserveExisting: preserveExisting,
+                    into: &offsets
+                )
+            }
+            return
+        }
+        if let binding = pattern.as(ValueBindingPatternSyntax.self) {
+            collectBindingOffsets(
+                from: binding.pattern,
+                overrideOffset: overrideOffset,
+                preserveExisting: preserveExisting,
+                into: &offsets
+            )
+        }
     }
 }
 
@@ -577,45 +683,6 @@ private enum CallReferenceScanner {
 }
 
 private enum SelfShadowScanner {
-    static func recordBindingOffsets(
-        from pattern: PatternSyntax,
-        initializer: ExprSyntax?,
-        into scope: inout FileWalkScope
-    ) {
-        let aliasOffset: Int?
-        if let initializer,
-           let ref = ReceiverOriginResolver.unwrapReceiver(initializer).as(DeclReferenceExprSyntax.self) {
-            aliasOffset = scope.localBindingOffsets[SyntaxHelpers.normalizedIdentifier(ref.baseName.text)]
-        } else {
-            aliasOffset = nil
-        }
-        collectBindingOffsets(from: pattern, overrideOffset: aliasOffset, into: &scope.localBindingOffsets)
-    }
-
-    private static func collectBindingOffsets(
-        from pattern: PatternSyntax,
-        overrideOffset: Int?,
-        into offsets: inout [String: Int]
-    ) {
-        if let ident = pattern.as(IdentifierPatternSyntax.self) {
-            let raw = ident.identifier.text
-            if raw != "_" {
-                let name = SyntaxHelpers.normalizedIdentifier(raw)
-                offsets[name] = overrideOffset ?? ident.identifier.positionAfterSkippingLeadingTrivia.utf8Offset
-            }
-            return
-        }
-        if let tuple = pattern.as(TuplePatternSyntax.self) {
-            for element in tuple.elements {
-                collectBindingOffsets(from: element.pattern, overrideOffset: nil, into: &offsets)
-            }
-            return
-        }
-        if let binding = pattern.as(ValueBindingPatternSyntax.self) {
-            collectBindingOffsets(from: binding.pattern, overrideOffset: overrideOffset, into: &offsets)
-        }
-    }
-
     static func nodeShadowsSelf(_ node: Syntax) -> Bool {
         if let fn = node.as(FunctionDeclSyntax.self) {
             return parametersBindEscapedSelf(fn.signature.parameterClause)

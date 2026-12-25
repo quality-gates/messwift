@@ -28,6 +28,29 @@ struct SameTypeScopeStack {
         scopes[scopes.count - 1][name] = isSameType
     }
 
+    func topShadowedTypes() -> Set<String> {
+        shadowedTypes[shadowedTypes.count - 1]
+    }
+
+    mutating func restoreTopShadowedTypes(_ types: Set<String>) {
+        shadowedTypes[shadowedTypes.count - 1] = types
+    }
+
+    mutating func mergeShadowedTypeBranches(
+        _ branchShadowed: [Set<String>],
+        onto baseShadowed: Set<String>
+    ) {
+        guard let first = branchShadowed.first else {
+            restoreTopShadowedTypes(baseShadowed)
+            return
+        }
+        var intersection = first
+        for branch in branchShadowed.dropFirst() {
+            intersection.formIntersection(branch)
+        }
+        restoreTopShadowedTypes(baseShadowed.union(intersection))
+    }
+
     mutating func shadowType(_ name: String) {
         shadowedTypes[shadowedTypes.count - 1].insert(name)
     }

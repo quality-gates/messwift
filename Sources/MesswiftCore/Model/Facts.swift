@@ -379,8 +379,13 @@ enum CurriedLiteralKind: Sendable, Hashable {
     ]
 
     func matchesConformance(in inheritedTypes: Set<String>) -> Bool {
-        guard let required = Self.protocolsByKind[self] else { return false }
-        return !inheritedTypes.isDisjoint(with: required)
+        guard let required = Self.protocolsByKind[self], !required.isEmpty else { return false }
+        return inheritedTypes.contains { inherited in
+            if required.contains(inherited) {
+                return true
+            }
+            return inherited.hasPrefix("Swift.") && required.contains(String(inherited.dropFirst(6)))
+        }
     }
 }
 

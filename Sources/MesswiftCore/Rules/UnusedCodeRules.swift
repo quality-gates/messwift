@@ -152,20 +152,23 @@ private struct SiteMatchContext {
         for type: TypeFacts,
         in allTypes: [TypeFacts]
     ) -> [Range<Int>] {
-        guard let scope = type.localTypeScope else { return [] }
-        let outer = scope.enclosingBlockRange
+        let shortName = type.name.split(separator: ".").last.map(String.init) ?? type.name
+        let outerRange = type.localTypeScope?.enclosingBlockRange
         return allTypes.compactMap { other in
             guard other.key != type.key,
-                  other.name == type.name,
+                  other.name == type.name || other.name == shortName,
                   other.primarySpan.file == type.primarySpan.file,
                   let inner = other.localTypeScope?.enclosingBlockRange,
-                  inner != outer,
-                  inner.lowerBound >= outer.lowerBound,
-                  inner.upperBound <= outer.upperBound else {
+                  isAllowedShadowRange(inner, inside: outerRange) else {
                 return nil
             }
             return inner
         }
+    }
+
+    private static func isAllowedShadowRange(_ inner: Range<Int>, inside outer: Range<Int>?) -> Bool {
+        guard let outer else { return true }
+        return inner != outer && inner.lowerBound >= outer.lowerBound && inner.upperBound <= outer.upperBound
     }
 
     static func hasStaticOneArgOverload(for method: FunctionFacts, on type: TypeFacts) -> Bool {

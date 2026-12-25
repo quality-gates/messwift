@@ -568,6 +568,13 @@ private func makeNegTempDir() throws -> URL {
         private func ping(_ x: Int = 0) -> Int { x }
         static let result = StringLiteralMixedHost.ping(-1)()
     }
+    struct QualifiedLiteralCurriedHost: Swift.ExpressibleByIntegerLiteral {
+        init(integerLiteral value: Int) { _ = value }
+        private static func ping(_ x: Int) -> (Int) -> Int { { $0 + x } }
+        private func ping(_ x: Int) -> Int { x }
+        private func ping(_ a: Int, _ b: Int) -> Int { a + b }
+        static func run() -> Int { QualifiedLiteralCurriedHost.ping(-1)(2) }
+    }
     """
 
     let loaded = try RulesetLoader.load(spec: "unusedcode")
@@ -589,6 +596,7 @@ private func makeNegTempDir() throws -> URL {
         "MixedStaticInstanceOverload.ping@26",
         "LiteralCurriedHost.ping@33",
         "StringLiteralMixedHost.ping@40",
+        "QualifiedLiteralCurriedHost.ping@47",
     ])
 }
 
@@ -654,6 +662,7 @@ private func makeNegTempDir() throws -> URL {
     func outerInstanceCalledInsideShadowingBlock() {
         struct Local {
             fileprivate func ping() {}
+            fileprivate func shorthandPing() {}
         }
         let outer: Local? = Local()
         do {
@@ -662,6 +671,9 @@ private func makeNegTempDir() throws -> URL {
             }
             let copy = outer!
             copy.ping()
+            if let outer {
+                outer.shorthandPing()
+            }
             Local.ping()
         }
     }
@@ -687,16 +699,42 @@ private func makeNegTempDir() throws -> URL {
     }
 
     struct MethodShadowedLocalHost {
-        private func ping() {}
+        fileprivate func hostPing() {}
+        private static func sping() {}
+        private func ifBranchPing() {}
 
         func run() {
             struct MethodShadowedLocalHost {
-                private func ping() {}
-                func trigger() { ping() }
+                fileprivate func hostPing() {}
+                private static func sping() {}
+                func trigger() {
+                    hostPing()
+                    MethodShadowedLocalHost.sping()
+                }
             }
+            MethodShadowedLocalHost().hostPing()
             MethodShadowedLocalHost().trigger()
             let inner = MethodShadowedLocalHost()
-            inner.trigger()
+            inner.hostPing()
+            let closure: (MethodShadowedLocalHost) -> Void = { (param: MethodShadowedLocalHost) in
+                param.hostPing()
+            }
+            closure(inner)
+            func nested(_ param: MethodShadowedLocalHost) {
+                param.hostPing()
+            }
+            nested(inner)
+        }
+
+        func conditionalTypeShadow() {
+            #if DEBUG
+            struct MethodShadowedLocalHost {
+                func noop() {}
+            }
+            MethodShadowedLocalHost().noop()
+            #else
+            MethodShadowedLocalHost().ifBranchPing()
+            #endif
         }
     }
     """
@@ -711,8 +749,9 @@ private func makeNegTempDir() throws -> URL {
         "Local.ping@13",
         "Local.pong@27",
         "Local.ping@34",
-        "Local.ping@75",
-        "MethodShadowedLocalHost.ping@94",
+        "Local.ping@79",
+        "MethodShadowedLocalHost.hostPing@98",
+        "MethodShadowedLocalHost.sping@99",
     ])
     let makeField = FieldFacts.init
     let makeParam = ParameterFacts.init
@@ -762,17 +801,44 @@ private func makeNegTempDir() throws -> URL {
         .empty,
         makeUsage([], [], [], [], [], nil, [], [])
     )
+    let filePrivateMemberRefMethod = makeFunc(
+        "baz",
+        "ManualHost",
+        key,
+        .method,
+        span,
+        FunctionSignatureFacts(
+            access: .fileprivate,
+            isStatic: false,
+            isOverride: false,
+            hasBody: true,
+            returnCount: 0,
+            parameters: []
+        ),
+        .empty,
+        makeUsage([], [], [], [], [], nil, [], [])
+    )
     let manualFile = FileFacts(
         path: "Manual.swift",
         module: "Manual",
-        references: makeFileRefs([], [], [], [], ["ManualHost.ping"])
+        references: makeFileRefs([], [], ["baz"], [], ["ManualHost.ping"])
     )
-    let manualMembers = makeMembers([], [privateMethod, filePrivateMethod], [], [], [], [], [], false, makeRefs([], []))
+    let manualMembers = makeMembers(
+        [],
+        [privateMethod, filePrivateMethod, filePrivateMemberRefMethod],
+        [],
+        [],
+        [],
+        [],
+        [],
+        false,
+        makeRefs([], [])
+    )
     let manualType = makeType(key, "ManualHost", .structDecl, .internal, span, [span], manualMembers)
     let manualProject = ProjectFacts(
         files: [manualFile],
         types: [manualType],
-        allFunctions: [privateMethod, filePrivateMethod],
+        allFunctions: [privateMethod, filePrivateMethod, filePrivateMemberRefMethod],
         mutatedGlobalsByModule: [:],
         mutatedStaticMembersByModule: [:],
         protocolMethodsByProtocol: [:],

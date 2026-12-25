@@ -633,7 +633,8 @@ enum UsageScanner {
                     state.declareShadow(name: param.name)
                     let isSameType = SameTypeInstanceTracker.matchesOwnerType(
                         param.typeName,
-                        ownerType: state.ownerType
+                        ownerType: state.ownerType,
+                        sameTypes: state.sameTypes
                     )
                     state.sameTypes.set(param.name, isSameType: isSameType)
                 }
@@ -651,8 +652,10 @@ enum UsageScanner {
         let topIndex = state.scopes.count - 1
         let baseScope = state.scopes[topIndex]
         let baseSameTypes = state.sameTypes.topScope()
+        let baseShadowedTypes = state.sameTypes.topShadowedTypes()
         var branchScopes: [[String: ScopeEntry]] = []
         var branchSameTypes: [[String: Bool]] = []
+        var branchShadowedTypes: [Set<String>] = []
         var hasUnconditionalElse = false
         for clause in ifConfig.clauses {
             if clause.condition == nil {
@@ -661,17 +664,21 @@ enum UsageScanner {
             if case .statements(let stmts) = clause.elements {
                 state.scopes[topIndex] = baseScope
                 state.sameTypes.restoreTopScope(baseSameTypes)
+                state.sameTypes.restoreTopShadowedTypes(baseShadowedTypes)
                 scanStatements(stmts, state: &state)
                 branchScopes.append(state.scopes[topIndex])
                 branchSameTypes.append(state.sameTypes.topScope())
+                branchShadowedTypes.append(state.sameTypes.topShadowedTypes())
             } else {
                 branchScopes.append(baseScope)
                 branchSameTypes.append(baseSameTypes)
+                branchShadowedTypes.append(baseShadowedTypes)
             }
         }
         if !hasUnconditionalElse {
             branchScopes.append(baseScope)
             branchSameTypes.append(baseSameTypes)
+            branchShadowedTypes.append(baseShadowedTypes)
         }
         state.scopes[topIndex] = baseScope
         state.scopes[topIndex] = ScopeBranchMerger.merge(
@@ -680,6 +687,7 @@ enum UsageScanner {
             resolveOuter: { state.resolve($0) }
         )
         state.sameTypes.mergeBranches(branchSameTypes, onto: baseSameTypes)
+        state.sameTypes.mergeShadowedTypeBranches(branchShadowedTypes, onto: baseShadowedTypes)
     }
 
     private static func scanStmt(_ stmt: StmtSyntax, state: inout UsageScopeState) {
@@ -1065,7 +1073,8 @@ enum UsageBranchScanner {
                 state.declareShadow(name: name)
                 let isSameType = SameTypeInstanceTracker.matchesOwnerType(
                     param.type,
-                    ownerType: state.ownerType
+                    ownerType: state.ownerType,
+                    sameTypes: state.sameTypes
                 )
                 state.sameTypes.set(name, isSameType: isSameType)
             }
