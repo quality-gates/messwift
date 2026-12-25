@@ -403,7 +403,7 @@ enum UsageScanner {
         state: inout UsageScopeState
     ) {
         if let param = accessor.parameters?.name.text {
-            state.declareShadow(name: param)
+            state.declareShadow(name: SyntaxHelpers.normalizedIdentifier(param))
             return
         }
         switch accessor.accessorSpecifier.tokenKind {
@@ -700,9 +700,9 @@ enum UsageBranchScanner {
             for item in capture.items {
                 UsageExprScanner.scanRead(item.expression, state: &state)
                 if let alias = item.name?.text {
-                    captureNames.append(alias)
+                    captureNames.append(SyntaxHelpers.normalizedIdentifier(alias))
                 } else if let ref = item.expression.as(DeclReferenceExprSyntax.self) {
-                    captureNames.append(ref.baseName.text)
+                    captureNames.append(SyntaxHelpers.normalizedIdentifier(ref.baseName.text))
                 }
             }
         }
@@ -737,11 +737,11 @@ enum UsageBranchScanner {
         switch clause {
         case .simpleInput(let shorthand):
             for param in shorthand {
-                state.declareShadow(name: param.name.text)
+                state.declareShadow(name: SyntaxHelpers.normalizedIdentifier(param.name.text))
             }
         case .parameterClause(let full):
             for param in full.parameters {
-                let name = (param.secondName ?? param.firstName).text
+                let name = SyntaxHelpers.normalizedIdentifier((param.secondName ?? param.firstName).text)
                 state.declareShadow(name: name)
             }
         }
@@ -751,7 +751,7 @@ enum UsageBranchScanner {
 enum UsageExprScanner {
     static func scanRead(_ expr: ExprSyntax, state: inout UsageScopeState) {
         if let ref = expr.as(DeclReferenceExprSyntax.self) {
-            state.markIdentifierRead(ref.baseName.text)
+            state.markIdentifierRead(SyntaxHelpers.normalizedIdentifier(ref.baseName.text))
             return
         }
         if let seq = expr.as(SequenceExprSyntax.self) {
@@ -771,7 +771,7 @@ enum UsageExprScanner {
 
     static func scanWriteTarget(_ expr: ExprSyntax, state: inout UsageScopeState) {
         if let ref = expr.as(DeclReferenceExprSyntax.self) {
-            state.markIdentifierWrite(ref.baseName.text)
+            state.markIdentifierWrite(SyntaxHelpers.normalizedIdentifier(ref.baseName.text))
             return
         }
         if let member = expr.as(MemberAccessExprSyntax.self) {
@@ -877,7 +877,7 @@ enum UsageExprScanner {
 enum UsageMemberScanner {
     static func scanMemberAccess(_ member: MemberAccessExprSyntax, state: inout UsageScopeState) {
         guard let base = member.base else { return }
-        let name = member.declName.baseName.text
+        let name = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
         if isSelfReference(base) {
             state.markSelfFieldRead(name)
             return
@@ -892,7 +892,7 @@ enum UsageMemberScanner {
     static func scanMemberWriteTarget(_ member: MemberAccessExprSyntax, state: inout UsageScopeState) {
         guard let base = member.base else { return }
         if isSelfReference(base) {
-            state.markSelfFieldWrite(member.declName.baseName.text)
+            state.markSelfFieldWrite(SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text))
             return
         }
         if isSelfTypeReference(base, ownerType: state.ownerType) {
@@ -904,7 +904,7 @@ enum UsageMemberScanner {
     static func scanKeyPath(_ keyPath: KeyPathExprSyntax, state: inout UsageScopeState) {
         for component in keyPath.components {
             if case .property(let prop) = component.component {
-                state.markTypeMemberRead(prop.declName.baseName.text)
+                state.markTypeMemberRead(SyntaxHelpers.normalizedIdentifier(prop.declName.baseName.text))
             }
         }
         UsageExprScanner.scanChildren(Syntax(keyPath), state: &state)
@@ -914,7 +914,7 @@ enum UsageMemberScanner {
         let unwrapped = unwrapExpr(target)
         let line = SyntaxHelpers.line(of: unwrapped, converter: state.converter)
         if let ref = unwrapped.as(DeclReferenceExprSyntax.self) {
-            let name = ref.baseName.text
+            let name = SyntaxHelpers.normalizedIdentifier(ref.baseName.text)
             state.markCall(name: name, qualifiedName: name, line: line, isSelfCall: false, isUnqualified: true)
             return
         }
@@ -930,7 +930,7 @@ enum UsageMemberScanner {
         line: Int,
         state: inout UsageScopeState
     ) {
-        let name = member.declName.baseName.text
+        let name = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
         if let base = member.base, isSelfReference(base) {
             state.markCall(name: name, qualifiedName: "self.\(name)", line: line, isSelfCall: true, isUnqualified: false)
             return
@@ -1034,7 +1034,8 @@ enum AccessorDetector {
         let elements = Array(seq.elements)
         guard elements.count == 3,
               elements[1].is(AssignmentExprSyntax.self),
-              elements[2].as(DeclReferenceExprSyntax.self)?.baseName.text == paramName else {
+              let rhs = elements[2].as(DeclReferenceExprSyntax.self),
+              SyntaxHelpers.normalizedIdentifier(rhs.baseName.text) == paramName else {
             return nil
         }
         return fieldName(from: elements[0], allowUnqualifiedMatching: paramName)
@@ -1043,10 +1044,10 @@ enum AccessorDetector {
     private static func fieldName(from expr: ExprSyntax, allowUnqualifiedMatching: String? = nil) -> String? {
         if let member = expr.as(MemberAccessExprSyntax.self),
            member.base?.as(DeclReferenceExprSyntax.self)?.baseName.text == "self" {
-            return member.declName.baseName.text
+            return SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
         }
         if let ref = expr.as(DeclReferenceExprSyntax.self) {
-            let name = ref.baseName.text
+            let name = SyntaxHelpers.normalizedIdentifier(ref.baseName.text)
             if name != "self", name != allowUnqualifiedMatching {
                 return name
             }

@@ -92,7 +92,7 @@ enum FileReferenceScanner {
         into summary: inout FileReferenceSummary
     ) {
         if let member = node.as(MemberAccessExprSyntax.self) {
-            let name = member.declName.baseName.text
+            let name = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
             summary.referencedMemberNames.insert(name)
             if !CallReferenceScanner.isDirectCallTarget(member) {
                 summary.referencedPropertyNames.insert(name)
@@ -102,7 +102,7 @@ enum FileReferenceScanner {
         if let keyPath = node.as(KeyPathExprSyntax.self) {
             for component in keyPath.components {
                 if case .property(let prop) = component.component {
-                    let name = prop.declName.baseName.text
+                    let name = SyntaxHelpers.normalizedIdentifier(prop.declName.baseName.text)
                     summary.referencedMemberNames.insert(name)
                     summary.referencedPropertyNames.insert(name)
                 }
@@ -125,11 +125,11 @@ enum FileReferenceScanner {
     }
 
     private static func declaredTypeName(of node: Syntax) -> String? {
-        if let decl = node.as(ClassDeclSyntax.self) { return decl.name.text }
-        if let decl = node.as(StructDeclSyntax.self) { return decl.name.text }
-        if let decl = node.as(EnumDeclSyntax.self) { return decl.name.text }
-        if let decl = node.as(ActorDeclSyntax.self) { return decl.name.text }
-        if let decl = node.as(ProtocolDeclSyntax.self) { return decl.name.text }
+        if let decl = node.as(ClassDeclSyntax.self) { return SyntaxHelpers.normalizedIdentifier(decl.name.text) }
+        if let decl = node.as(StructDeclSyntax.self) { return SyntaxHelpers.normalizedIdentifier(decl.name.text) }
+        if let decl = node.as(EnumDeclSyntax.self) { return SyntaxHelpers.normalizedIdentifier(decl.name.text) }
+        if let decl = node.as(ActorDeclSyntax.self) { return SyntaxHelpers.normalizedIdentifier(decl.name.text) }
+        if let decl = node.as(ProtocolDeclSyntax.self) { return SyntaxHelpers.normalizedIdentifier(decl.name.text) }
         if let decl = node.as(ExtensionDeclSyntax.self) { return decl.extendedType.trimmedDescription }
         return nil
     }
@@ -160,21 +160,22 @@ private enum CallReferenceScanner {
               let typePrefix = qualifiedTypePrefix(of: base) else {
             return
         }
-        let memberName = member.declName.baseName.text
+        let memberName = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
         summary.typeQualifiedCalls.insert("\(typePrefix).\(memberName)")
     }
 
     private static func qualifiedTypePrefix(of expr: ExprSyntax) -> String? {
         if let ref = expr.as(DeclReferenceExprSyntax.self) {
-            guard let first = ref.baseName.text.first, first.isUppercase else { return nil }
-            return ref.baseName.text
+            let name = SyntaxHelpers.normalizedIdentifier(ref.baseName.text)
+            guard let first = name.first, first.isUppercase else { return nil }
+            return name
         }
         if let member = expr.as(MemberAccessExprSyntax.self),
            let base = member.base,
-           let parent = qualifiedTypePrefix(of: base),
-           let first = member.declName.baseName.text.first,
-           first.isUppercase {
-            return "\(parent).\(member.declName.baseName.text)"
+           let parent = qualifiedTypePrefix(of: base) {
+            let leaf = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
+            guard let first = leaf.first, first.isUppercase else { return nil }
+            return "\(parent).\(leaf)"
         }
         return nil
     }
@@ -232,7 +233,7 @@ enum FileMutationScanner {
         into summary: inout FileReferenceSummary
     ) {
         if let ref = expr.as(DeclReferenceExprSyntax.self) {
-            let name = ref.baseName.text
+            let name = SyntaxHelpers.normalizedIdentifier(ref.baseName.text)
             summary.mutatedIdentifiers.insert(name)
             if let enclosingType, name != "self" {
                 summary.mutatedQualifiedMembers.insert("\(enclosingType).\(name)")
@@ -251,11 +252,11 @@ enum FileMutationScanner {
         enclosingType: String?,
         into summary: inout FileReferenceSummary
     ) {
-        let memberName = member.declName.baseName.text
+        let memberName = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
         guard let base = member.base else { return }
         if let baseRef = base.as(DeclReferenceExprSyntax.self) {
             recordDirectBaseMutation(
-                baseName: baseRef.baseName.text,
+                baseName: SyntaxHelpers.normalizedIdentifier(baseRef.baseName.text),
                 memberName: memberName,
                 enclosingType: enclosingType,
                 into: &summary

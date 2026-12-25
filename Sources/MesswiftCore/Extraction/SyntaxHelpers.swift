@@ -64,13 +64,20 @@ enum SyntaxHelpers {
         return 1
     }
 
+    static func normalizedIdentifier(_ raw: String) -> String {
+        guard raw.count >= 2, raw.hasPrefix("`"), raw.hasSuffix("`") else {
+            return raw
+        }
+        return String(raw.dropFirst().dropLast())
+    }
+
     static func parameters(
         from clause: FunctionParameterClauseSyntax,
         converter: SourceLocationConverter
     ) -> [ParameterFacts] {
         clause.parameters.map { param in
             let token = param.secondName ?? param.firstName
-            let name = token.text
+            let name = normalizedIdentifier(token.text)
             return ParameterFacts(
                 name: name,
                 line: line(of: token, converter: converter),
@@ -119,7 +126,7 @@ enum PatternNameExtractor {
         into result: inout [(String, Int)]
     ) {
         if let ident = pattern.as(IdentifierPatternSyntax.self) {
-            let name = ident.identifier.text
+            let name = SyntaxHelpers.normalizedIdentifier(ident.identifier.text)
             if name != "_" {
                 result.append((name, SyntaxHelpers.line(of: ident.identifier, converter: converter)))
             }

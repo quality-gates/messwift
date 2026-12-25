@@ -1002,3 +1002,43 @@ private func analyzeUnusedMulti(
         #expect(report.violations.map(\.typeName) == ["Helper", "Counter"])
     }
 }
+
+@Test func backtickEscapedIdentifiersMatchUnescapedMemberAccessAndStillFlagUnused() throws {
+    let source = """
+    struct Escaped {
+        private let `default` = 1
+        private let `import` = 2
+        private let `switch` = 3
+
+        private func `return`() -> Int { self.default + self.`import` }
+        private func `continue`() -> Int { 4 }
+        private func `break`() -> Int { 5 }
+
+        func run(_ `in`: Int, _ `for`: Int) -> Int {
+            let `class` = `in`
+            let `case` = 9
+            return self.return() + self.`continue`() + `class`
+        }
+    }
+    """
+
+    let fieldViolations = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateField")
+    #expect(fieldViolations.map(\.description) == [
+        "Avoid unused private fields such as 'switch'.",
+    ])
+
+    let methodViolations = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateMethod")
+    #expect(methodViolations.map(\.description) == [
+        "Avoid unused private methods such as 'break'.",
+    ])
+
+    let localViolations = try analyzeUnusedSingle(source, ruleName: "UnusedLocalVariable")
+    #expect(localViolations.map(\.description) == [
+        "Avoid unused local variables such as 'case'.",
+    ])
+
+    let paramViolations = try analyzeUnusedSingle(source, ruleName: "UnusedFormalParameter")
+    #expect(paramViolations.map(\.description) == [
+        "Avoid unused parameters such as 'for'.",
+    ])
+}

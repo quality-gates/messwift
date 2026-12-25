@@ -151,7 +151,8 @@ enum TypeHeaderFactory {
         node: Syntax,
         context: ExtractionContext
     ) -> TypeHeader {
-        let qualified = parentPrefix.map { "\($0).\(name)" } ?? name
+        let normalized = SyntaxHelpers.normalizedIdentifier(name)
+        let qualified = parentPrefix.map { "\($0).\(normalized)" } ?? normalized
         return TypeHeader(
             qualifiedName: qualified,
             kind: kind,
@@ -165,11 +166,11 @@ enum TypeHeaderFactory {
 
     private static func normalizedExtendedTypeName(_ typeSyntax: TypeSyntax) -> String {
         if let ident = typeSyntax.as(IdentifierTypeSyntax.self) {
-            return ident.name.text
+            return SyntaxHelpers.normalizedIdentifier(ident.name.text)
         }
         if let member = typeSyntax.as(MemberTypeSyntax.self) {
             let base = normalizedExtendedTypeName(member.baseType)
-            return "\(base).\(member.name.text)"
+            return "\(base).\(SyntaxHelpers.normalizedIdentifier(member.name.text))"
         }
         return typeSyntax.trimmedDescription
     }
@@ -637,7 +638,7 @@ enum CallableExtractor {
         defaultAccess: AccessLevel,
         context: ExtractionContext
     ) -> (FunctionFacts, UsageScanResult) {
-        let name = decl.name.text
+        let name = SyntaxHelpers.normalizedIdentifier(decl.name.text)
         let params = SyntaxHelpers.parameters(
             from: decl.signature.parameterClause,
             converter: context.converter
