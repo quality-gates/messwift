@@ -3,7 +3,7 @@ import SwiftSyntax
 struct FileReferenceSummary {
     var mutatedIdentifiers: Set<String> = []
     var mutatedQualifiedMembers: Set<String> = []
-    var mutatedQualifiedMemberOffsets: [String: Set<Int>] = [:]
+    var staticMutationSites: [StaticMutationSite] = []
     var referencedMemberNames: Set<String> = []
     var referencedPropertyNames: Set<String> = []
     var typeQualifiedCalls: Set<String> = []
@@ -19,6 +19,7 @@ struct ReceiverTypeBinding: Sendable, Hashable {
 struct FileWalkScope {
     var enclosingType: String?
     var insideCallableBody = false
+    var insideStaticCallable = false
     var selfShadowed = false
     var localTypeBindings: [String: ReceiverTypeBinding] = [:]
 }
@@ -135,7 +136,7 @@ enum FileReferenceScanner {
             return
         }
         if let call = node.as(FunctionCallExprSyntax.self) {
-            CallReferenceScanner.recordTypeQualifiedCall(call, into: &summary)
+            CallReferenceScanner.recordTypeQualifiedCall(call, scope: scope, into: &summary)
             return
         }
         FileMutationScanner.inspectMutation(node, scope: scope, into: &summary)
@@ -149,14 +150,13 @@ enum FileReferenceScanner {
             return FileWalkScope(
                 enclosingType: qualified,
                 insideCallableBody: false,
+                insideStaticCallable: false,
                 selfShadowed: false,
                 localTypeBindings: [:]
             )
         }
         var next = current
-        if isCallableDecl(node) {
-            next.insideCallableBody = true
-        }
+        updateCallableContext(for: node, into: &next)
         if !next.selfShadowed, SelfShadowScanner.nodeShadowsSelf(node) {
             next.selfShadowed = true
         }
@@ -164,13 +164,21 @@ enum FileReferenceScanner {
         return next
     }
 
-    private static func isCallableDecl(_ node: Syntax) -> Bool {
-        node.is(FunctionDeclSyntax.self)
-            || node.is(InitializerDeclSyntax.self)
-            || node.is(DeinitializerDeclSyntax.self)
-            || node.is(SubscriptDeclSyntax.self)
-            || node.is(AccessorDeclSyntax.self)
-            || node.is(ClosureExprSyntax.self)
+    private static func updateCallableContext(for node: Syntax, into scope: inout FileWalkScope) {
+        if let fn = node.as(FunctionDeclSyntax.self) {
+            scope.insideCallableBody = true
+            scope.insideStaticCallable = SyntaxHelpers.isStatic(fn.modifiers)
+        } else if let sub = node.as(SubscriptDeclSyntax.self) {
+            scope.insideCallableBody = true
+            scope.insideStaticCallable = SyntaxHelpers.isStatic(sub.modifiers)
+        } else if let variable = node.as(VariableDeclSyntax.self), !scope.insideCallableBody {
+            scope.insideStaticCallable = SyntaxHelpers.isStatic(variable.modifiers)
+        } else if node.is(InitializerDeclSyntax.self) || node.is(DeinitializerDeclSyntax.self) {
+            scope.insideCallableBody = true
+            scope.insideStaticCallable = false
+        } else if node.is(AccessorDeclSyntax.self) || node.is(ClosureExprSyntax.self) {
+            scope.insideCallableBody = true
+        }
     }
 
     private static func declaredTypeName(of node: Syntax) -> String? {
@@ -537,15 +545,20 @@ private enum PatternBindingTracker {
         ifOffset: Int,
         into bindings: inout [String: ReceiverTypeBinding]
     ) {
-        guard let first = branchScopes.first else { return }
-        var candidateNames = Set(first.keys)
-        for branch in branchScopes.dropFirst() {
-            candidateNames.formIntersection(branch.keys)
+        guard !branchScopes.isEmpty else { return }
+        var affectedNames = Set(bindings.keys)
+        for branch in branchScopes {
+            affectedNames.formUnion(branch.keys)
         }
-        for name in candidateNames {
-            let typeNames = Set(branchScopes.compactMap { $0[name]?.typeName })
+        for name in affectedNames {
+            let branchValues = branchScopes.map { $0[name] }
+            guard branchValues.allSatisfy({ $0 != nil }) else {
+                bindings.removeValue(forKey: name)
+                continue
+            }
+            let typeNames = Set(branchValues.compactMap { $0?.typeName })
             if typeNames.count == 1, let commonType = typeNames.first {
-                let earliest = branchScopes.compactMap { $0[name]?.originOffset }.min() ?? ifOffset
+                let earliest = branchValues.compactMap { $0?.originOffset }.min() ?? ifOffset
                 bindings[name] = ReceiverTypeBinding(typeName: commonType, originOffset: earliest)
             } else {
                 bindings.removeValue(forKey: name)
@@ -790,20 +803,71 @@ private enum ReceiverOriginResolver {
     }
 }
 
+private enum CallDispatchResolver {
+    static func isUnshadowedSelfBase(_ base: ExprSyntax?, scope: FileWalkScope) -> Bool {
+        guard let base, !scope.selfShadowed else { return false }
+        return ReceiverOriginResolver.unwrapReceiver(base).as(DeclReferenceExprSyntax.self)?.baseName.text == "self"
+    }
+
+    static func resolveSelfQualification(_ prefix: String, scope: FileWalkScope) -> String {
+        guard let enclosing = scope.enclosingType else { return prefix }
+        if prefix == "Self" {
+            return enclosing
+        }
+        if prefix.hasPrefix("Self.") {
+            return "\(enclosing).\(prefix.dropFirst(5))"
+        }
+        return prefix
+    }
+
+    static func referenceDispatch(
+        typeQualification: String?,
+        isUnshadowedSelf: Bool,
+        scope: FileWalkScope
+    ) -> CallDispatchKind {
+        if typeQualification != nil { return .any }
+        if isUnshadowedSelf { return scope.insideStaticCallable ? .staticOnly : .instance }
+        return .instance
+    }
+
+    static func callDispatchKind(
+        typeQualification: String?,
+        isUnshadowedSelf: Bool,
+        hasExplicitLabels: Bool,
+        scope: FileWalkScope
+    ) -> CallDispatchKind {
+        if typeQualification != nil { return hasExplicitLabels ? .any : .staticOnly }
+        if isUnshadowedSelf { return scope.insideStaticCallable ? .staticOnly : .instance }
+        return .instance
+    }
+}
+
 private enum CallReferenceScanner {
     static func directCallSite(
         for member: MemberAccessExprSyntax,
         offset: Int,
         scope: FileWalkScope
     ) -> CallSiteFact {
-        let typeQualification = member.base.flatMap(qualifiedTypePrefix(of:))
+        let rawTypeQual = member.base.flatMap(qualifiedTypePrefix(of:))
+        let typeQualification = rawTypeQual.map { CallDispatchResolver.resolveSelfQualification($0, scope: scope) }
+        let isUnshadowedSelf = CallDispatchResolver.isUnshadowedSelfBase(member.base, scope: scope)
         let explicitLabels = CallArgumentExtractor.explicitDeclLabels(from: member.declName.argumentNames)
-        let receiverBinding = typeQualification == nil
-            ? ReceiverOriginResolver.resolveReceiver(for: member.base, offset: offset, scope: scope)
-            : nil
+        let receiverBinding: ReceiverTypeBinding?
+        if typeQualification != nil {
+            receiverBinding = nil
+        } else if isUnshadowedSelf, let enclosing = scope.enclosingType {
+            receiverBinding = ReceiverTypeBinding(typeName: enclosing, originOffset: offset)
+        } else {
+            receiverBinding = ReceiverOriginResolver.resolveReceiver(for: member.base, offset: offset, scope: scope)
+        }
         guard let innerCall = enclosingDirectCall(of: Syntax(member)) else {
+            let refDispatch = CallDispatchResolver.referenceDispatch(
+                typeQualification: typeQualification,
+                isUnshadowedSelf: isUnshadowedSelf,
+                scope: scope
+            )
             let refSignature = explicitLabels.map {
-                CallSignature(labels: $0, dispatch: typeQualification != nil ? .any : .instance)
+                CallSignature(labels: $0, dispatch: refDispatch, exactMatch: true)
             }
             return CallSiteFact(
                 offset: offset,
@@ -815,9 +879,16 @@ private enum CallReferenceScanner {
                 receiverOriginOffset: receiverBinding?.originOffset
             )
         }
-        let callDispatch: CallDispatchKind = typeQualification != nil ? .staticOnly : .instance
+        let callDispatch = CallDispatchResolver.callDispatchKind(
+            typeQualification: typeQualification,
+            isUnshadowedSelf: isUnshadowedSelf,
+            hasExplicitLabels: explicitLabels != nil,
+            scope: scope
+        )
         let rawSignature = CallArgumentExtractor.signature(of: innerCall, dispatch: callDispatch)
-        let signature = explicitLabels.map { CallSignature(labels: $0, dispatch: callDispatch) } ?? rawSignature
+        let signature = explicitLabels.map {
+            CallSignature(labels: $0, dispatch: callDispatch, exactMatch: true)
+        } ?? rawSignature
         let curried = typeQualification != nil
             ? enclosingCurriedCallInfo(for: innerCall, explicitLabels: explicitLabels)
             : nil
@@ -856,7 +927,9 @@ private enum CallReferenceScanner {
             return nil
         }
         let outerSignature = CallArgumentExtractor.signature(of: outerCall, dispatch: .instance)
-        let effective = explicitLabels.map { CallSignature(labels: $0, dispatch: .instance) } ?? outerSignature
+        let effective = explicitLabels.map {
+            CallSignature(labels: $0, dispatch: .instance, exactMatch: true)
+        } ?? outerSignature
         return (
             signature: effective,
             literalKind: ExprUnwrapper.curriedLiteralKind(for: receiver)
@@ -879,19 +952,24 @@ private enum CallReferenceScanner {
 
     static func recordTypeQualifiedCall(
         _ call: FunctionCallExprSyntax,
+        scope: FileWalkScope,
         into summary: inout FileReferenceSummary
     ) {
         guard let member = ExprUnwrapper.unwrapParentheses(call.calledExpression).as(MemberAccessExprSyntax.self),
               let base = member.base,
-              let typePrefix = qualifiedTypePrefix(of: base) else {
+              let rawPrefix = qualifiedTypePrefix(of: base) else {
             return
         }
+        let typePrefix = CallDispatchResolver.resolveSelfQualification(rawPrefix, scope: scope)
         let memberName = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
         let qualified = "\(typePrefix).\(memberName)"
         let offset = member.declName.positionAfterSkippingLeadingTrivia.utf8Offset
         let explicitLabels = CallArgumentExtractor.explicitDeclLabels(from: member.declName.argumentNames)
-        let rawSignature = CallArgumentExtractor.signature(of: call, dispatch: .staticOnly)
-        let signature = explicitLabels.map { CallSignature(labels: $0, dispatch: .staticOnly) } ?? rawSignature
+        let dispatch: CallDispatchKind = explicitLabels != nil ? .any : .staticOnly
+        let rawSignature = CallArgumentExtractor.signature(of: call, dispatch: dispatch)
+        let signature = explicitLabels.map {
+            CallSignature(labels: $0, dispatch: dispatch, exactMatch: true)
+        } ?? rawSignature
         let curried = enclosingCurriedCallInfo(for: call, explicitLabels: explicitLabels)
         summary.typeQualifiedCalls.insert(qualified)
         summary.typeQualifiedCallSites[qualified, default: []].insert(
@@ -1059,7 +1137,15 @@ enum FileMutationScanner {
                 let name = SyntaxHelpers.normalizedIdentifier(raw)
                 summary.mutatedIdentifiers.insert(name)
                 if let enclosingType = scope.enclosingType {
-                    recordQualifiedMutation("\(enclosingType).\(name)", offset: offset, into: &summary)
+                    summary.mutatedQualifiedMembers.insert("\(enclosingType).\(name)")
+                    summary.staticMutationSites.append(
+                        StaticMutationSite(
+                            offset: offset,
+                            typePrefix: nil,
+                            memberName: name,
+                            enclosingType: enclosingType
+                        )
+                    )
                 }
             }
             return
@@ -1093,12 +1179,14 @@ enum FileMutationScanner {
         if let nested = base.as(MemberAccessExprSyntax.self) {
             let normalizedNested = SameTypeInstanceTracker.normalizedQualifiedName(of: ExprSyntax(nested))
             let relativeTarget = "\(normalizedNested).\(memberName)"
-            recordQualifiedMutation(relativeTarget, offset: offset, into: &summary)
-            recordEnclosingRelativeMutations(
-                enclosingType: scope.enclosingType,
-                relativeTarget: relativeTarget,
-                offset: offset,
-                into: &summary
+            summary.mutatedQualifiedMembers.insert(relativeTarget)
+            summary.staticMutationSites.append(
+                StaticMutationSite(
+                    offset: offset,
+                    typePrefix: normalizedNested,
+                    memberName: memberName,
+                    enclosingType: scope.enclosingType
+                )
             )
             recordMemberMutation(nested, scope: scope, into: &summary)
         }
@@ -1113,47 +1201,32 @@ enum FileMutationScanner {
     ) {
         if rawBaseName == "Self" || (rawBaseName == "self" && !scope.selfShadowed) {
             if let enclosingType = scope.enclosingType {
-                recordQualifiedMutation("\(enclosingType).\(memberName)", offset: offset, into: &summary)
+                summary.mutatedQualifiedMembers.insert("\(enclosingType).\(memberName)")
+                summary.staticMutationSites.append(
+                    StaticMutationSite(
+                        offset: offset,
+                        typePrefix: nil,
+                        memberName: memberName,
+                        enclosingType: enclosingType
+                    )
+                )
             }
             return
         }
         let baseName = SyntaxHelpers.normalizedIdentifier(rawBaseName)
-        let target = "\(baseName).\(memberName)"
-        recordQualifiedMutation(target, offset: offset, into: &summary)
+        summary.mutatedQualifiedMembers.insert("\(baseName).\(memberName)")
         if let first = baseName.first, first.isLowercase {
             summary.mutatedIdentifiers.insert(baseName)
         } else {
-            recordEnclosingRelativeMutations(
-                enclosingType: scope.enclosingType,
-                relativeTarget: target,
-                offset: offset,
-                into: &summary
+            summary.staticMutationSites.append(
+                StaticMutationSite(
+                    offset: offset,
+                    typePrefix: baseName,
+                    memberName: memberName,
+                    enclosingType: scope.enclosingType
+                )
             )
         }
-    }
-
-    private static func recordEnclosingRelativeMutations(
-        enclosingType: String?,
-        relativeTarget: String,
-        offset: Int,
-        into summary: inout FileReferenceSummary
-    ) {
-        guard let enclosingType, !enclosingType.isEmpty else { return }
-        var prefix = enclosingType
-        while !prefix.isEmpty {
-            recordQualifiedMutation("\(prefix).\(relativeTarget)", offset: offset, into: &summary)
-            guard let dot = prefix.lastIndex(of: ".") else { break }
-            prefix = String(prefix[..<dot])
-        }
-    }
-
-    private static func recordQualifiedMutation(
-        _ key: String,
-        offset: Int,
-        into summary: inout FileReferenceSummary
-    ) {
-        summary.mutatedQualifiedMembers.insert(key)
-        summary.mutatedQualifiedMemberOffsets[key, default: []].insert(offset)
     }
 
     private static func recordWrappedMutation(

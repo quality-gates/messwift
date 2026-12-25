@@ -398,8 +398,8 @@ enum CurriedLiteralKind: Sendable, Hashable {
 }
 
 enum CallArgumentLabel: Sendable, Hashable {
-    case named(String)
-    case unlabeled
+    case named(String, requiresClosure: Bool = false)
+    case unlabeled(requiresClosure: Bool = false)
     case trailingClosure
 }
 
@@ -412,22 +412,35 @@ enum CallDispatchKind: Sendable, Hashable {
 struct CallSignature: Sendable, Hashable {
     let labels: [CallArgumentLabel]
     let dispatch: CallDispatchKind
+    let exactMatch: Bool
 
     var argumentCount: Int { labels.count }
 
-    init(labels: [CallArgumentLabel], dispatch: CallDispatchKind = .any) {
+    init(
+        labels: [CallArgumentLabel],
+        dispatch: CallDispatchKind = .any,
+        exactMatch: Bool = false
+    ) {
         self.labels = labels
         self.dispatch = dispatch
+        self.exactMatch = exactMatch
     }
 }
 
 enum TypeAliasPathResolver {
-    static func resolve(_ typeName: String, aliases: [String: String]) -> String {
+    static let functionTypeSentinel = "<function>"
+
+    static func resolve(
+        _ typeName: String,
+        ownerType: String? = nil,
+        aliases: [String: String]
+    ) -> String {
         guard !aliases.isEmpty else { return typeName }
         var current = typeName
         var seen: Set<String> = [current]
         for _ in 0..<8 {
-            guard let next = step(current, aliases: aliases), seen.insert(next).inserted else {
+            guard let next = step(current, ownerType: ownerType, aliases: aliases),
+                  seen.insert(next).inserted else {
                 break
             }
             current = next
@@ -435,20 +448,54 @@ enum TypeAliasPathResolver {
         return current
     }
 
-    private static func step(_ typeName: String, aliases: [String: String]) -> String? {
-        if let direct = aliases[typeName], direct != "<function>" {
+    static func resolvesToFunction(
+        _ typeName: String,
+        ownerType: String? = nil,
+        aliases: [String: String]
+    ) -> Bool {
+        guard !aliases.isEmpty else { return false }
+        let resolved = resolve(typeName, ownerType: ownerType, aliases: aliases)
+        return lookup(resolved, ownerType: ownerType, aliases: aliases) == functionTypeSentinel
+    }
+
+    private static func step(
+        _ typeName: String,
+        ownerType: String?,
+        aliases: [String: String]
+    ) -> String? {
+        if let direct = lookup(typeName, ownerType: ownerType, aliases: aliases),
+           direct != functionTypeSentinel {
             return direct
         }
         let parts = typeName.split(separator: ".").map(String.init)
         guard parts.count > 1 else { return nil }
         for prefixLength in stride(from: parts.count - 1, through: 1, by: -1) {
             let prefix = parts[0..<prefixLength].joined(separator: ".")
-            if let target = aliases[prefix], target != "<function>" {
+            if let target = lookup(prefix, ownerType: ownerType, aliases: aliases),
+               target != functionTypeSentinel {
                 let tail = parts[prefixLength...].joined(separator: ".")
                 return "\(target).\(tail)"
             }
         }
         return nil
+    }
+
+    private static func lookup(
+        _ name: String,
+        ownerType: String?,
+        aliases: [String: String]
+    ) -> String? {
+        if let ownerType, !ownerType.isEmpty {
+            var prefix = ownerType
+            while !prefix.isEmpty {
+                if let hit = aliases["\(prefix).\(name)"] {
+                    return hit
+                }
+                guard let dot = prefix.lastIndex(of: ".") else { break }
+                prefix = String(prefix[..<dot])
+            }
+        }
+        return aliases[name]
     }
 }
 
@@ -775,6 +822,13 @@ struct CallSiteFact: Sendable, Hashable {
     }
 }
 
+struct StaticMutationSite: Sendable, Hashable {
+    let offset: Int
+    let typePrefix: String?
+    let memberName: String
+    let enclosingType: String?
+}
+
 public struct FileReferenceFacts: Sendable, Hashable {
     public let mutatedIdentifiers: Set<String>
     public let mutatedQualifiedMembers: Set<String>
@@ -783,7 +837,7 @@ public struct FileReferenceFacts: Sendable, Hashable {
     public let typeQualifiedCalls: Set<String>
     let referencedMemberSites: [String: Set<CallSiteFact>]
     let typeQualifiedCallSites: [String: Set<CallSiteFact>]
-    let mutatedQualifiedMemberOffsets: [String: Set<Int>]
+    let staticMutationSites: [StaticMutationSite]?
 
     public init(
         mutatedIdentifiers: Set<String> = [],
@@ -799,7 +853,7 @@ public struct FileReferenceFacts: Sendable, Hashable {
         self.typeQualifiedCalls = typeQualifiedCalls
         self.referencedMemberSites = [:]
         self.typeQualifiedCallSites = [:]
-        self.mutatedQualifiedMemberOffsets = [:]
+        self.staticMutationSites = nil
     }
 
     init(
@@ -810,7 +864,7 @@ public struct FileReferenceFacts: Sendable, Hashable {
         typeQualifiedCalls: Set<String> = [],
         referencedMemberSites: [String: Set<CallSiteFact>],
         typeQualifiedCallSites: [String: Set<CallSiteFact>],
-        mutatedQualifiedMemberOffsets: [String: Set<Int>] = [:]
+        staticMutationSites: [StaticMutationSite]? = []
     ) {
         self.mutatedIdentifiers = mutatedIdentifiers
         self.mutatedQualifiedMembers = mutatedQualifiedMembers
@@ -819,7 +873,7 @@ public struct FileReferenceFacts: Sendable, Hashable {
         self.typeQualifiedCalls = typeQualifiedCalls
         self.referencedMemberSites = referencedMemberSites
         self.typeQualifiedCallSites = typeQualifiedCallSites
-        self.mutatedQualifiedMemberOffsets = mutatedQualifiedMemberOffsets
+        self.staticMutationSites = staticMutationSites
     }
 }
 
@@ -836,7 +890,7 @@ public struct FileFacts: Sendable, Hashable {
     public let typeQualifiedCalls: Set<String>
     let referencedMemberSites: [String: Set<CallSiteFact>]
     let typeQualifiedCallSites: [String: Set<CallSiteFact>]
-    let mutatedQualifiedMemberOffsets: [String: Set<Int>]
+    let staticMutationSites: [StaticMutationSite]?
     public let typeAliasTargets: [String: String]
     public let privateTypeAliasTargets: [String: String]
 
@@ -862,7 +916,7 @@ public struct FileFacts: Sendable, Hashable {
         self.typeQualifiedCalls = references.typeQualifiedCalls
         self.referencedMemberSites = references.referencedMemberSites
         self.typeQualifiedCallSites = references.typeQualifiedCallSites
-        self.mutatedQualifiedMemberOffsets = references.mutatedQualifiedMemberOffsets
+        self.staticMutationSites = references.staticMutationSites
         self.typeAliasTargets = typeAliasTargets
         self.privateTypeAliasTargets = privateTypeAliasTargets
     }

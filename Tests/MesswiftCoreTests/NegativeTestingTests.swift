@@ -1747,3 +1747,231 @@ private func makeNegTempDir() throws -> URL {
         "StaticVsInstance.ping@37",
     ])
 }
+
+@Test func staticMutationsIsolateNestedLocalsCrossFileLocalsQualifiedShadowedLeavesAndNearestOwners() throws {
+    let fileA = """
+    func nestedLocalMutation() {
+        struct Local { static var flag = 0 }
+        do {
+            struct Local { static var flag = 0 }
+            Local.flag = 1
+        }
+    }
+
+    func untouchedLocalInFileA() {
+        struct CrossLocal { static var flag = 0 }
+    }
+
+    enum QualOuter {
+        enum Inner { static var flag = 0 }
+    }
+
+    func mutateQualifiedUnderLeafShadow() {
+        struct Inner {}
+        QualOuter.Inner.flag = 1
+    }
+
+    enum NearestOuter {
+        enum Inner { static var flag = 0 }
+        enum Middle {
+            enum Inner { static var flag = 0 }
+            static func update() { Inner.flag = 1 }
+        }
+    }
+    """
+
+    let fileB = """
+    struct CrossLocal { static var flag = 0 }
+    func mutateCrossLocalInFileB() { CrossLocal.flag = 1 }
+    """
+
+    let loaded = try RulesetLoader.load(spec: "design")
+    let report = Analyzer.analyze(
+        sources: [
+            (path: "Sources/Neg/StaticMutA.swift", source: fileA),
+            (path: "Sources/Neg/StaticMutB.swift", source: fileB),
+        ],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.map { "\($0.file)@\($0.beginLine):\($0.description)" } == [
+        "Sources/Neg/StaticMutA.swift@4:Avoid using the mutable global variable Local.flag.",
+        "Sources/Neg/StaticMutA.swift@14:Avoid using the mutable global variable QualOuter.Inner.flag.",
+        "Sources/Neg/StaticMutA.swift@25:Avoid using the mutable global variable NearestOuter.Middle.Inner.flag.",
+        "Sources/Neg/StaticMutB.swift@1:Avoid using the mutable global variable CrossLocal.flag.",
+    ])
+}
+
+@Test func nestedTransitiveInheritanceAndPrivateFileInheritanceRespectScope() throws {
+    let fileA = """
+    enum Scope {
+        class Base { fileprivate func ping() {} }
+        class Middle: Base {}
+        final class Child: Middle {}
+    }
+
+    func runNestedChild(_ child: Scope.Child) {
+        child.ping()
+    }
+
+    private class IsoChild: IsoBase {}
+    """
+
+    let fileB = """
+    private class IsoChild {
+        func ping() {}
+    }
+
+    class IsoBase {
+        fileprivate func ping() {}
+    }
+
+    func runIsolated() {
+        IsoChild().ping()
+    }
+    """
+
+    let loaded = try RulesetLoader.load(spec: "unusedcode")
+    let report = Analyzer.analyze(
+        sources: [
+            (path: "Sources/Neg/InheritA.swift", source: fileA),
+            (path: "Sources/Neg/InheritB.swift", source: fileB),
+        ],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.map { "\($0.file):\($0.typeName).\($0.methodName)@\($0.beginLine)" } == [
+        "Sources/Neg/InheritB.swift:IsoBase.ping@6",
+    ])
+}
+
+@Test func ownerRelativeAliasesShadowedAliasesClosureParamsAndStaleConditionalReceiversResolveCleanly() throws {
+    let source = """
+    final class OwnerAliasPair {
+        typealias Peer = OwnerAliasPair
+        var other: Peer?
+        private let secret = 1
+        private func helper() -> Int { 1 }
+    }
+    extension OwnerAliasPair {
+        func read() -> Int {
+            guard let other else { return 0 }
+            return other.secret + other.helper()
+        }
+    }
+
+    typealias OriginalPair = ShadowPair
+    struct ShadowPair {
+        private let secret = 1
+        private func helper() -> Int { 1 }
+        func read() -> Int {
+            struct ShadowPair {}
+            let value = OriginalPair()
+            return value.secret + value.helper()
+        }
+        func makeClosure() -> (OriginalPair) -> Int {
+            { (p: OriginalPair) in p.secret + p.helper() }
+        }
+    }
+
+    struct CondA { fileprivate func ping() {} }
+    struct CondB { fileprivate func ping() {} }
+    func makeCondB() -> CondB { CondB() }
+
+    func runStaleReplacement(_ value: CondA) {
+        _ = value
+        do {
+            #if DEBUG
+            let value = CondB()
+            #else
+            let value = makeCondB()
+            #endif
+            value.ping()
+        }
+    }
+    """
+
+    let loaded = try RulesetLoader.load(spec: "unusedcode")
+    let report = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/AliasAndCondReceiver.swift", source: source)],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.isEmpty)
+}
+
+@Test func additionalTrailingClosuresExactRefsPartialCurriedStaticSelfAndQualifiedClosureAliasesWork() throws {
+    let source = """
+    struct ExtraTrailing {
+        private func f(_ a: () -> Void, then n: Int) {
+            if n > 0 { f(a, then: n - 1) }
+        }
+        func f(_ a: () -> Void, then b: () -> Void) {
+            a()
+            b()
+        }
+        func run() { f {} then: {} }
+    }
+
+    struct ExactRefDefaults {
+        private func loop(x: Int, y: Int = 0) {
+            if x > 0 { loop(x: x - 1, y: y) }
+        }
+        func loop(x: Int) { _ = x }
+        func take() -> (Int) -> Void { self.loop(x:) }
+    }
+
+    struct PartialCurried {
+        private func f(x: Int) { _ = x }
+        func f(y: Int) { _ = y }
+        func take() -> (Int) -> Void { PartialCurried.f(x:)(self) }
+    }
+
+    struct ExplicitCurriedVsStatic {
+        private static func ping(_ n: Int) {
+            if n > 0 { ping(n - 1) }
+        }
+        func ping(x: Int) { _ = x }
+        func run() { ExplicitCurriedVsStatic.ping(x:)(self)(1) }
+    }
+
+    struct StaticSelfDispatch {
+        fileprivate func f(_ x: Int) {
+            if x > 0 { f(x - 1) }
+        }
+        static func f(_ x: Int) { _ = x }
+        static func run() { self.f(1) }
+    }
+
+    struct UnrelatedSelfCaller {
+        static func ping() {}
+        static func run() { Self.ping() }
+    }
+    struct OtherFileprivatePing {
+        fileprivate static func ping() {}
+    }
+
+    enum Callbacks {
+        typealias Date = () -> Void
+    }
+    struct QualifiedClosureAlias {
+        private func f(_ body: Callbacks.Date) { body() }
+        func f() {}
+        func run() { f {} }
+    }
+    """
+
+    let loaded = try RulesetLoader.load(spec: "unusedcode")
+    let report = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/ExactOverloadAndDispatch.swift", source: source)],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.map { "\($0.typeName).\($0.methodName)@\($0.beginLine)" } == [
+        "ExtraTrailing.f@2",
+        "ExactRefDefaults.loop@13",
+        "ExplicitCurriedVsStatic.ping@27",
+        "StaticSelfDispatch.f@35",
+        "OtherFileprivatePing.ping@47",
+    ])
+}

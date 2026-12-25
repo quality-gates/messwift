@@ -129,55 +129,153 @@ enum DesignStructureRules {
         guard let owner = global.ownerType else {
             return mutatedGlobals.contains(global.name)
         }
-        let qualifiedKey = "\(owner).\(global.name)"
-        if let localScope = global.localScope {
-            if !file.mutatedQualifiedMemberOffsets.isEmpty {
-                let offsets = file.mutatedQualifiedMemberOffsets[qualifiedKey] ?? []
-                return offsets.contains { offset in
-                    localScope.enclosingBlockRange.contains(offset)
-                        && !localScope.excludedSiblingRanges.contains { $0.contains(offset) }
-                }
-            }
-            return mutatedStatics.contains(qualifiedKey)
-        }
-        return hasUnshadowedStaticMutation(
-            qualifiedKey: qualifiedKey,
+        return StaticMutationEvaluator.isStaticMutated(
+            global,
             owner: owner,
-            in: project,
-            module: file.module,
-            mutatedStatics: mutatedStatics
+            in: file,
+            project: project,
+            fallbackMutatedStatics: mutatedStatics
         )
     }
+}
 
-    private static func hasUnshadowedStaticMutation(
-        qualifiedKey: String,
+private enum StaticMutationEvaluator {
+    static func isStaticMutated(
+        _ global: GlobalVarFacts,
         owner: String,
-        in project: ProjectFacts,
-        module: String,
-        mutatedStatics: Set<String>
+        in file: FileFacts,
+        project: ProjectFacts,
+        fallbackMutatedStatics: Set<String>
     ) -> Bool {
-        let filesWithOffsets = project.files.filter {
-            $0.module == module && !$0.mutatedQualifiedMemberOffsets.isEmpty
+        if let localScope = global.localScope {
+            guard let sites = file.staticMutationSites else {
+                return fallbackMutatedStatics.contains("\(owner).\(global.name)")
+            }
+            return hasLocalStaticMutation(
+                global,
+                owner: owner,
+                localScope: localScope,
+                sites: sites,
+                inFile: file.path,
+                allTypes: project.types
+            )
         }
-        guard !filesWithOffsets.isEmpty else {
-            return mutatedStatics.contains(qualifiedKey)
+        let trackedFiles = project.files.filter { $0.module == file.module && $0.staticMutationSites != nil }
+        guard !trackedFiles.isEmpty else {
+            return fallbackMutatedStatics.contains("\(owner).\(global.name)")
+                || fallbackMutatedStatics.contains("Self.\(global.name)")
         }
-        let ownerComponents = Set(owner.split(separator: ".").map(String.init))
-        for file in filesWithOffsets {
-            let offsets = file.mutatedQualifiedMemberOffsets[qualifiedKey] ?? []
-            guard !offsets.isEmpty else { continue }
-            let localShadowRanges = project.types.compactMap { type -> Range<Int>? in
-                guard type.primarySpan.file == file.path,
-                      ownerComponents.contains(type.name),
-                      let localScope = type.localTypeScope else {
-                    return nil
+        let moduleTypeNames = Set(
+            project.types
+                .filter { $0.key.module == file.module && $0.localTypeScope == nil }
+                .map(\.name)
+        )
+        return trackedFiles.contains { candidateFile in
+            hasNonLocalStaticMutation(
+                owner: owner,
+                memberName: global.name,
+                sites: candidateFile.staticMutationSites ?? [],
+                inFile: candidateFile.path,
+                moduleTypeNames: moduleTypeNames,
+                allTypes: project.types
+            )
+        }
+    }
+
+    private static func hasLocalStaticMutation(
+        _ global: GlobalVarFacts,
+        owner: String,
+        localScope: LocalTypeScope,
+        sites: [StaticMutationSite],
+        inFile filePath: String,
+        allTypes: [TypeFacts]
+    ) -> Bool {
+        let nestedShadows = nestedLocalShadows(inside: localScope, inFile: filePath, allTypes: allTypes)
+        let localNames = Set(
+            allTypes
+                .filter { $0.primarySpan.file == filePath && $0.localTypeScope != nil }
+                .map(\.name)
+        )
+        return sites.contains { site in
+            site.memberName == global.name
+                && isOffsetInLocalScope(site.offset, localScope: localScope)
+                && !isShadowedByLocal(site: site, localShadows: nestedShadows)
+                && resolveSiteOwner(site, knownTypeNames: localNames) == owner
+        }
+    }
+
+    private static func nestedLocalShadows(
+        inside localScope: LocalTypeScope,
+        inFile filePath: String,
+        allTypes: [TypeFacts]
+    ) -> [(name: String, range: Range<Int>)] {
+        allTypes.compactMap { other -> (name: String, range: Range<Int>)? in
+            guard other.primarySpan.file == filePath,
+                  let inner = other.localTypeScope,
+                  inner.enclosingBlockRange != localScope.enclosingBlockRange,
+                  inner.shadowRange.lowerBound >= localScope.enclosingBlockRange.lowerBound,
+                  inner.shadowRange.upperBound <= localScope.enclosingBlockRange.upperBound else {
+                return nil
+            }
+            return (other.name, inner.shadowRange)
+        }
+    }
+
+    private static func isOffsetInLocalScope(_ offset: Int, localScope: LocalTypeScope) -> Bool {
+        localScope.enclosingBlockRange.contains(offset)
+            && !localScope.excludedSiblingRanges.contains { $0.contains(offset) }
+    }
+
+    private static func hasNonLocalStaticMutation(
+        owner: String,
+        memberName: String,
+        sites: [StaticMutationSite],
+        inFile filePath: String,
+        moduleTypeNames: Set<String>,
+        allTypes: [TypeFacts]
+    ) -> Bool {
+        let localShadows = allTypes.compactMap { type -> (name: String, range: Range<Int>)? in
+            guard type.primarySpan.file == filePath, let localScope = type.localTypeScope else {
+                return nil
+            }
+            return (type.name, localScope.shadowRange)
+        }
+        return sites.contains { site in
+            site.memberName == memberName
+                && !isShadowedByLocal(site: site, localShadows: localShadows)
+                && resolveSiteOwner(site, knownTypeNames: moduleTypeNames) == owner
+        }
+    }
+
+    private static func isShadowedByLocal(
+        site: StaticMutationSite,
+        localShadows: [(name: String, range: Range<Int>)]
+    ) -> Bool {
+        guard let target = site.typePrefix ?? site.enclosingType else {
+            return false
+        }
+        let root = target.split(separator: ".").first.map(String.init) ?? target
+        return localShadows.contains { $0.name == root && $0.range.contains(site.offset) }
+    }
+
+    private static func resolveSiteOwner(
+        _ site: StaticMutationSite,
+        knownTypeNames: Set<String>
+    ) -> String? {
+        guard let prefix = site.typePrefix else {
+            return site.enclosingType
+        }
+        if let enclosing = site.enclosingType {
+            var current = enclosing
+            while !current.isEmpty {
+                let candidate = "\(current).\(prefix)"
+                if knownTypeNames.contains(candidate) {
+                    return candidate
                 }
-                return localScope.shadowRange
-            }
-            if offsets.contains(where: { offset in !localShadowRanges.contains { $0.contains(offset) } }) {
-                return true
+                guard let dot = current.lastIndex(of: ".") else { break }
+                current = String(current[..<dot])
             }
         }
-        return false
+        return prefix
     }
 }

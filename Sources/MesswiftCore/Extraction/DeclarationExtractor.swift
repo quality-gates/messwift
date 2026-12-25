@@ -177,7 +177,7 @@ enum TypeHeaderFactory {
 }
 
 enum DeclarationExtractor {
-    static let functionTypeSentinel = "<function>"
+    static let functionTypeSentinel = TypeAliasPathResolver.functionTypeSentinel
 
     static func extract(tree: SourceFileSyntax, context: ExtractionContext) -> FileFacts {
         let prepass = FileTypePrepass.collect(from: tree, context: context)
@@ -206,7 +206,7 @@ enum DeclarationExtractor {
                 typeQualifiedCalls: refs.typeQualifiedCalls,
                 referencedMemberSites: refs.referencedMemberSites,
                 typeQualifiedCallSites: refs.typeQualifiedCallSites,
-                mutatedQualifiedMemberOffsets: refs.mutatedQualifiedMemberOffsets
+                staticMutationSites: refs.staticMutationSites
             ),
             typeAliasTargets: accumulator.typeAliasTargets,
             privateTypeAliasTargets: accumulator.privateTypeAliasTargets
@@ -376,7 +376,7 @@ private enum FileTypePrepass {
         into aliases: inout [String: String]
     ) {
         if let alias = decl.as(TypeAliasDeclSyntax.self),
-           let target = TypeAliasExtractor.namedType(from: alias.initializer.value) {
+           let target = TypeAliasExtractor.typeAliasTarget(from: alias.initializer.value) {
             let name = SyntaxHelpers.normalizedIdentifier(alias.name.text)
             let key = parentPrefix.map { "\($0).\(name)" } ?? name
             aliases[key] = target
@@ -584,7 +584,7 @@ enum TypeFragmentBuilder {
             sameTypeMemberNames = SameTypeMemberCollector.collect(
                 from: header.memberBlock.members,
                 ownerType: header.qualifiedName,
-                typeAliases: context.typeAliases,
+                typeAliases: [:],
                 converter: context.converter
             )
         }
@@ -743,33 +743,9 @@ enum TypeFragmentBuilder {
         let ownerKey = scope.ownerKey
         let defaultAccess = scope.defaultAccess
         let sameTypeMembers = scope.sameTypeMemberNames
+        let isLocalOwner = scope.localTypeScope != nil
         if let sub = decl.as(SubscriptDeclSyntax.self) {
-            let access = SyntaxHelpers.accessLevel(from: sub.modifiers, defaultAccess: defaultAccess)
-            members.subscriptAccessLevels.append(access)
-            let results = CallableExtractor.extractSubscript(
-                sub,
-                ownerKey: ownerKey,
-                defaultAccess: defaultAccess,
-                sameTypeMemberNames: sameTypeMembers,
-                context: context
-            )
-            for (facts, usageResult) in results {
-                members.propertyAccessors.append(facts)
-                members.readMemberNames.formUnion(usageResult.readMemberNames)
-                members.calledMemberNames.formUnion(usageResult.calledMemberNames)
-            }
-            let subShadows = Set(
-                SyntaxHelpers.parameters(from: sub.parameterClause, converter: context.converter)
-                    .filter { !$0.isWildcard }
-                    .map(\.name)
-            )
-            NestedDeclarationExtractor.extract(
-                from: sub.accessorBlock,
-                enclosingOwnerKey: ownerKey,
-                enclosingShadows: subShadows,
-                context: context,
-                accumulator: &accumulator
-            )
+            extractSubscriptMember(sub, scope: scope, context: context, members: &members, accumulator: &accumulator)
             return
         }
 
@@ -780,6 +756,7 @@ enum TypeFragmentBuilder {
                 ownerKey: ownerKey,
                 defaultAccess: defaultAccess,
                 sameTypeMemberNames: sameTypeMembers,
+                isLocalOwner: isLocalOwner,
                 context: context
             )
             let shadows = Set(extracted?.0.signature.parameters.filter { !$0.isWildcard }.map(\.name) ?? [])
@@ -796,6 +773,7 @@ enum TypeFragmentBuilder {
                 ownerKey: ownerKey,
                 defaultAccess: defaultAccess,
                 sameTypeMemberNames: sameTypeMembers,
+                isLocalOwner: isLocalOwner,
                 context: context
             )
             let shadows = Set(extracted?.0.signature.parameters.filter { !$0.isWildcard }.map(\.name) ?? [])
@@ -811,6 +789,7 @@ enum TypeFragmentBuilder {
                 deinitializer,
                 ownerKey: ownerKey,
                 sameTypeMemberNames: sameTypeMembers,
+                isLocalOwner: isLocalOwner,
                 context: context
             )
             NestedDeclarationExtractor.extract(
@@ -828,6 +807,47 @@ enum TypeFragmentBuilder {
             members.readMemberNames.formUnion(usageResult.readMemberNames)
             members.calledMemberNames.formUnion(usageResult.calledMemberNames)
         }
+    }
+
+    private static func extractSubscriptMember(
+        _ sub: SubscriptDeclSyntax,
+        scope: MemberScope,
+        context: ExtractionContext,
+        members: inout TypeMemberAccumulator,
+        accumulator: inout DeclarationAccumulator
+    ) {
+        let access = SyntaxHelpers.accessLevel(from: sub.modifiers, defaultAccess: scope.defaultAccess)
+        members.subscriptAccessLevels.append(access)
+        let results = CallableExtractor.extractSubscript(
+            sub,
+            ownerKey: scope.ownerKey,
+            defaultAccess: scope.defaultAccess,
+            sameTypeMemberNames: scope.sameTypeMemberNames,
+            isLocalOwner: scope.localTypeScope != nil,
+            context: context
+        )
+        for (facts, usageResult) in results {
+            members.propertyAccessors.append(facts)
+            members.readMemberNames.formUnion(usageResult.readMemberNames)
+            members.calledMemberNames.formUnion(usageResult.calledMemberNames)
+        }
+        let subShadows = Set(
+            SyntaxHelpers.parameters(
+                from: sub.parameterClause,
+                converter: context.converter,
+                ownerType: scope.ownerKey.qualifiedName,
+                typeAliases: context.typeAliases
+            )
+                .filter { !$0.isWildcard }
+                .map(\.name)
+        )
+        NestedDeclarationExtractor.extract(
+            from: sub.accessorBlock,
+            enclosingOwnerKey: scope.ownerKey,
+            enclosingShadows: subShadows,
+            context: context,
+            accumulator: &accumulator
+        )
     }
 }
 
@@ -888,6 +908,7 @@ private enum PropertyMemberExtractor {
                 propertyNames: names.map(\.0),
                 ownerKey: ownerKey,
                 sameTypeMemberNames: sameTypeMemberNames,
+                isLocalOwner: localScope != nil,
                 signature: FunctionSignatureFacts(
                     access: access,
                     isStatic: isStatic,
@@ -908,6 +929,7 @@ private enum PropertyMemberExtractor {
         propertyNames: [String],
         ownerKey: TypeKey,
         sameTypeMemberNames: Set<String>,
+        isLocalOwner: Bool,
         signature: FunctionSignatureFacts,
         context: ExtractionContext,
         members: inout TypeMemberAccumulator,
@@ -920,7 +942,7 @@ private enum PropertyMemberExtractor {
                     ownerType: ownerKey.qualifiedName,
                     isStaticContext: signature.isStatic,
                     sameTypeMemberNames: sameTypeMemberNames,
-                    typeAliases: context.typeAliases
+                    typeAliases: isLocalOwner ? [:] : context.typeAliases
                 ),
                 parameters: [],
                 converter: context.converter
@@ -946,7 +968,8 @@ private enum PropertyMemberExtractor {
                 span: SyntaxHelpers.span(for: binding, context: context),
                 signature: signature,
                 recursionName: nil,
-                sameTypeMemberNames: sameTypeMemberNames
+                sameTypeMemberNames: sameTypeMemberNames,
+                isLocalOwner: isLocalOwner
             )
             let results = CallableFinalizer.finalizeAccessors(
                 descriptor: descriptor,
@@ -979,27 +1002,29 @@ struct CallableDescriptor {
     let signature: FunctionSignatureFacts
     let recursionName: String?
     let sameTypeMemberNames: Set<String>
+    let isLocalOwner: Bool
 
     init(
         name: String,
         ownerKey: TypeKey?,
-        ownerType: String? = nil,
         kind: CallableKind,
         span: SourceSpan,
         byteOffsetRange: Range<Int>? = nil,
         signature: FunctionSignatureFacts,
         recursionName: String?,
-        sameTypeMemberNames: Set<String> = []
+        sameTypeMemberNames: Set<String> = [],
+        isLocalOwner: Bool = false
     ) {
         self.name = name
         self.ownerKey = ownerKey
-        self.ownerType = ownerType ?? (kind == .function ? nil : ownerKey?.qualifiedName)
+        self.ownerType = kind == .function ? nil : ownerKey?.qualifiedName
         self.kind = kind
         self.span = span
         self.byteOffsetRange = byteOffsetRange
         self.signature = signature
         self.recursionName = recursionName
         self.sameTypeMemberNames = sameTypeMemberNames
+        self.isLocalOwner = isLocalOwner
     }
 }
 
@@ -1009,12 +1034,15 @@ enum CallableExtractor {
         ownerKey: TypeKey?,
         defaultAccess: AccessLevel,
         sameTypeMemberNames: Set<String> = [],
+        isLocalOwner: Bool = false,
         context: ExtractionContext
     ) -> (FunctionFacts, UsageScanResult) {
         let name = SyntaxHelpers.normalizedIdentifier(decl.name.text)
         let params = SyntaxHelpers.parameters(
             from: decl.signature.parameterClause,
-            converter: context.converter
+            converter: context.converter,
+            ownerType: ownerKey?.qualifiedName,
+            typeAliases: context.typeAliases
         )
         let signature = FunctionSignatureFacts(
             access: SyntaxHelpers.accessLevel(from: decl.modifiers, defaultAccess: defaultAccess),
@@ -1032,7 +1060,8 @@ enum CallableExtractor {
             byteOffsetRange: offsetRange(of: decl),
             signature: signature,
             recursionName: name,
-            sameTypeMemberNames: sameTypeMemberNames
+            sameTypeMemberNames: sameTypeMemberNames,
+            isLocalOwner: isLocalOwner
         )
         return CallableFinalizer.finalize(descriptor: descriptor, statements: decl.body?.statements, context: context)
     }
@@ -1046,7 +1075,9 @@ enum CallableExtractor {
         let name = SyntaxHelpers.normalizedIdentifier(decl.name.text)
         let params = SyntaxHelpers.parameters(
             from: decl.signature.parameterClause,
-            converter: context.converter
+            converter: context.converter,
+            ownerType: enclosingOwnerKey?.qualifiedName,
+            typeAliases: context.typeAliases
         )
         let signature = FunctionSignatureFacts(
             access: .private,
@@ -1059,7 +1090,6 @@ enum CallableExtractor {
         let descriptor = CallableDescriptor(
             name: name,
             ownerKey: enclosingOwnerKey,
-            ownerType: nil,
             kind: .function,
             span: SyntaxHelpers.span(for: decl, context: context),
             byteOffsetRange: offsetRange(of: decl),
@@ -1085,11 +1115,14 @@ enum CallableExtractor {
         ownerKey: TypeKey,
         defaultAccess: AccessLevel,
         sameTypeMemberNames: Set<String> = [],
+        isLocalOwner: Bool = false,
         context: ExtractionContext
     ) -> (FunctionFacts, UsageScanResult) {
         let params = SyntaxHelpers.parameters(
             from: decl.signature.parameterClause,
-            converter: context.converter
+            converter: context.converter,
+            ownerType: ownerKey.qualifiedName,
+            typeAliases: context.typeAliases
         )
         let signature = FunctionSignatureFacts(
             access: SyntaxHelpers.accessLevel(from: decl.modifiers, defaultAccess: defaultAccess),
@@ -1106,7 +1139,8 @@ enum CallableExtractor {
             span: SyntaxHelpers.span(for: decl, context: context),
             signature: signature,
             recursionName: nil,
-            sameTypeMemberNames: sameTypeMemberNames
+            sameTypeMemberNames: sameTypeMemberNames,
+            isLocalOwner: isLocalOwner
         )
         return CallableFinalizer.finalize(descriptor: descriptor, statements: decl.body?.statements, context: context)
     }
@@ -1115,6 +1149,7 @@ enum CallableExtractor {
         _ decl: DeinitializerDeclSyntax,
         ownerKey: TypeKey,
         sameTypeMemberNames: Set<String> = [],
+        isLocalOwner: Bool = false,
         context: ExtractionContext
     ) -> (FunctionFacts, UsageScanResult) {
         let signature = FunctionSignatureFacts(
@@ -1132,7 +1167,8 @@ enum CallableExtractor {
             span: SyntaxHelpers.span(for: decl, context: context),
             signature: signature,
             recursionName: nil,
-            sameTypeMemberNames: sameTypeMemberNames
+            sameTypeMemberNames: sameTypeMemberNames,
+            isLocalOwner: isLocalOwner
         )
         return CallableFinalizer.finalize(descriptor: descriptor, statements: decl.body?.statements, context: context)
     }
@@ -1142,11 +1178,14 @@ enum CallableExtractor {
         ownerKey: TypeKey,
         defaultAccess: AccessLevel,
         sameTypeMemberNames: Set<String> = [],
+        isLocalOwner: Bool = false,
         context: ExtractionContext
     ) -> [(FunctionFacts, UsageScanResult)] {
         let params = SyntaxHelpers.parameters(
             from: decl.parameterClause,
-            converter: context.converter
+            converter: context.converter,
+            ownerType: ownerKey.qualifiedName,
+            typeAliases: context.typeAliases
         )
         let signature = FunctionSignatureFacts(
             access: SyntaxHelpers.accessLevel(from: decl.modifiers, defaultAccess: defaultAccess),
@@ -1163,7 +1202,8 @@ enum CallableExtractor {
             span: SyntaxHelpers.span(for: decl, context: context),
             signature: signature,
             recursionName: nil,
-            sameTypeMemberNames: sameTypeMemberNames
+            sameTypeMemberNames: sameTypeMemberNames,
+            isLocalOwner: isLocalOwner
         )
         return CallableFinalizer.finalizeAccessors(
             descriptor: descriptor,
@@ -1211,7 +1251,7 @@ enum CallableFinalizer {
                 ownerType: descriptor.ownerKey?.qualifiedName,
                 isStaticContext: descriptor.signature.isStatic,
                 sameTypeMemberNames: descriptor.sameTypeMemberNames,
-                typeAliases: context.typeAliases
+                typeAliases: descriptor.isLocalOwner ? [:] : context.typeAliases
             ),
             controlFlow: controlResult,
             converter: context.converter,
@@ -1258,7 +1298,7 @@ enum CallableFinalizer {
                     ownerType: descriptor.ownerKey?.qualifiedName,
                     isStaticContext: descriptor.signature.isStatic,
                     sameTypeMemberNames: descriptor.sameTypeMemberNames,
-                    typeAliases: context.typeAliases
+                    typeAliases: descriptor.isLocalOwner ? [:] : context.typeAliases
                 ),
                 controlFlow: controlResult,
                 converter: context.converter

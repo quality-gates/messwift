@@ -37,7 +37,8 @@ struct MemberSignatureBuffer {
     mutating func recordCurried(
         name: String,
         signature: CallSignature,
-        literalKind: CurriedLiteralKind?
+        literalKind: CurriedLiteralKind?,
+        includeStaticOneArg: Bool
     ) {
         if let literalKind {
             literalCurried[name, default: []].insert(
@@ -46,9 +47,11 @@ struct MemberSignatureBuffer {
         } else {
             curried[name, default: []].insert(signature)
         }
-        curriedStatic[name, default: []].insert(
-            CallSignature(labels: [.unlabeled], dispatch: .staticOnly)
-        )
+        if includeStaticOneArg {
+            curriedStatic[name, default: []].insert(
+                CallSignature(labels: [.unlabeled()], dispatch: .staticOnly)
+            )
+        }
     }
 
     func toReferences(read: Set<String>, called: Set<String>) -> TypeMemberReferences {
@@ -280,7 +283,8 @@ struct UsageScopeState {
         qualifiedName: String,
         line: Int,
         signature: CallSignature,
-        literalKind: CurriedLiteralKind?
+        literalKind: CurriedLiteralKind?,
+        includeStaticOneArg: Bool = true
     ) {
         appendCall(
             CallFact(
@@ -292,7 +296,12 @@ struct UsageScopeState {
             )
         )
         calledMemberNames.insert(name)
-        memberSignatures.recordCurried(name: name, signature: signature, literalKind: literalKind)
+        memberSignatures.recordCurried(
+            name: name,
+            signature: signature,
+            literalKind: literalKind,
+            includeStaticOneArg: includeStaticOneArg
+        )
     }
 
     mutating func markCall(
@@ -733,7 +742,8 @@ enum UsageScanner {
                     let isSameType = SameTypeInstanceTracker.matchesOwnerType(
                         param.typeName,
                         ownerType: state.ownerType,
-                        sameTypes: state.sameTypes
+                        sameTypes: state.sameTypes,
+                        typeAliases: state.typeAliases
                     )
                     state.sameTypes.set(param.name, isSameType: isSameType)
                 }
@@ -1203,7 +1213,8 @@ enum UsageBranchScanner {
                 let isSameType = SameTypeInstanceTracker.matchesOwnerType(
                     param.type,
                     ownerType: state.ownerType,
-                    sameTypes: state.sameTypes
+                    sameTypes: state.sameTypes,
+                    typeAliases: state.typeAliases
                 )
                 state.sameTypes.set(name, isSameType: isSameType)
             }
@@ -1221,7 +1232,11 @@ enum UsageExprScanner {
                    state.resolve(name) == nil {
                     state.markLabeledMethodRef(
                         name,
-                        signature: CallSignature(labels: explicitLabels, dispatch: state.owner.selfDispatchKind)
+                        signature: CallSignature(
+                            labels: explicitLabels,
+                            dispatch: state.owner.selfDispatchKind,
+                            exactMatch: true
+                        )
                     )
                     return
                 }
@@ -1365,7 +1380,11 @@ enum UsageMemberScanner {
             if let explicitLabels {
                 state.markLabeledMethodRef(
                     name,
-                    signature: CallSignature(labels: explicitLabels, dispatch: state.owner.selfDispatchKind)
+                    signature: CallSignature(
+                        labels: explicitLabels,
+                        dispatch: state.owner.selfDispatchKind,
+                        exactMatch: true
+                    )
                 )
             } else {
                 state.markSelfFieldRead(name)
@@ -1376,7 +1395,7 @@ enum UsageMemberScanner {
             if let explicitLabels {
                 state.markLabeledMethodRef(
                     name,
-                    signature: CallSignature(labels: explicitLabels, dispatch: .any)
+                    signature: CallSignature(labels: explicitLabels, dispatch: .any, exactMatch: true)
                 )
             } else {
                 state.markTypeMemberRead(name)
@@ -1387,7 +1406,7 @@ enum UsageMemberScanner {
             if let explicitLabels {
                 state.markLabeledMethodRef(
                     name,
-                    signature: CallSignature(labels: explicitLabels, dispatch: .instance)
+                    signature: CallSignature(labels: explicitLabels, dispatch: .instance, exactMatch: true)
                 )
             } else {
                 state.markTypeMemberRead(name)
@@ -1427,14 +1446,19 @@ enum UsageMemberScanner {
         if let ref = unwrapped.as(DeclReferenceExprSyntax.self) {
             let raw = ref.baseName.text
             let name = SyntaxHelpers.normalizedIdentifier(raw)
-            let effectiveLabels = CallArgumentExtractor.explicitDeclLabels(from: ref.argumentNames) ?? signature.labels
+            let explicitLabels = CallArgumentExtractor.explicitDeclLabels(from: ref.argumentNames)
+            let callSig = CallSignature(
+                labels: explicitLabels ?? signature.labels,
+                dispatch: state.owner.selfDispatchKind,
+                exactMatch: explicitLabels != nil
+            )
             state.markCall(
                 name: name,
                 qualifiedName: name,
                 line: line,
                 isSelfCall: false,
                 isUnqualified: true,
-                signature: CallSignature(labels: effectiveLabels, dispatch: state.owner.selfDispatchKind),
+                signature: callSig,
                 isEscaped: raw.hasPrefix("`")
             )
             return
@@ -1464,14 +1488,19 @@ enum UsageMemberScanner {
         }
         let name = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
         let qualified = SameTypeInstanceTracker.normalizedQualifiedName(of: ExprSyntax(member))
-        let effectiveLabels = CallArgumentExtractor.explicitDeclLabels(from: member.declName.argumentNames)
-            ?? signature.labels
+        let explicitLabels = CallArgumentExtractor.explicitDeclLabels(from: member.declName.argumentNames)
+        let includeStaticOneArg = explicitLabels == nil || explicitLabels == [.unlabeled()]
         state.markCurriedTypeMemberCall(
             name: name,
             qualifiedName: qualified,
             line: line,
-            signature: CallSignature(labels: effectiveLabels, dispatch: .instance),
-            literalKind: ExprUnwrapper.curriedLiteralKind(for: receiverArg, state: state)
+            signature: CallSignature(
+                labels: explicitLabels ?? signature.labels,
+                dispatch: .instance,
+                exactMatch: explicitLabels != nil
+            ),
+            literalKind: ExprUnwrapper.curriedLiteralKind(for: receiverArg, state: state),
+            includeStaticOneArg: includeStaticOneArg
         )
         UsageExprScanner.scanRead(receiverArg, state: &state)
         return true
@@ -1484,8 +1513,9 @@ enum UsageMemberScanner {
         state: inout UsageScopeState
     ) {
         let name = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
-        let effectiveLabels = CallArgumentExtractor.explicitDeclLabels(from: member.declName.argumentNames)
-            ?? signature.labels
+        let explicitLabels = CallArgumentExtractor.explicitDeclLabels(from: member.declName.argumentNames)
+        let effectiveLabels = explicitLabels ?? signature.labels
+        let exact = explicitLabels != nil
         if let base = member.base, isSelfReference(base, state: state) {
             state.markCall(
                 name: name,
@@ -1493,17 +1523,22 @@ enum UsageMemberScanner {
                 line: line,
                 isSelfCall: true,
                 isUnqualified: false,
-                signature: CallSignature(labels: effectiveLabels, dispatch: state.owner.selfDispatchKind)
+                signature: CallSignature(
+                    labels: effectiveLabels,
+                    dispatch: state.owner.selfDispatchKind,
+                    exactMatch: exact
+                )
             )
             return
         }
         let qualified = SameTypeInstanceTracker.normalizedQualifiedName(of: ExprSyntax(member))
         if let base = member.base, isSelfTypeReference(base, state: state) {
+            let dispatch: CallDispatchKind = exact ? .any : .staticOnly
             state.markTypeMemberCall(
                 name: name,
                 qualifiedName: qualified,
                 line: line,
-                signature: CallSignature(labels: effectiveLabels, dispatch: .staticOnly)
+                signature: CallSignature(labels: effectiveLabels, dispatch: dispatch, exactMatch: exact)
             )
             return
         }
@@ -1512,7 +1547,7 @@ enum UsageMemberScanner {
                 name: name,
                 qualifiedName: qualified,
                 line: line,
-                signature: CallSignature(labels: effectiveLabels, dispatch: .instance)
+                signature: CallSignature(labels: effectiveLabels, dispatch: .instance, exactMatch: exact)
             )
             UsageExprScanner.scanRead(base, state: &state)
             return
@@ -1523,7 +1558,7 @@ enum UsageMemberScanner {
             line: line,
             isSelfCall: false,
             isUnqualified: false,
-            signature: CallSignature(labels: effectiveLabels, dispatch: .any)
+            signature: CallSignature(labels: effectiveLabels, dispatch: .any, exactMatch: exact)
         )
         if let base = member.base {
             UsageExprScanner.scanRead(base, state: &state)

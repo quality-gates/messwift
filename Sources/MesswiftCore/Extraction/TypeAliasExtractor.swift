@@ -10,7 +10,13 @@ enum TypeAliasExtractor {
         "Range", "ClosedRange", "Data", "URL", "Date", "UUID", "Decimal",
     ]
 
-    static func isNonClosureParameterType(_ type: TypeSyntax) -> Bool {
+    private static let stdlibQualifierPrefixes: Set<String> = ["Swift", "Foundation"]
+
+    static func isNonClosureParameterType(
+        _ type: TypeSyntax,
+        ownerType: String? = nil,
+        typeAliases: [String: String] = [:]
+    ) -> Bool {
         let base = unwrappedType(type)
         if base.is(FunctionTypeSyntax.self) {
             return false
@@ -21,8 +27,22 @@ enum TypeAliasExtractor {
         guard let name = namedType(from: base) else {
             return false
         }
-        let leaf = name.split(separator: ".").last.map(String.init) ?? name
-        return nonClosureBuiltinTypes.contains(leaf)
+        if TypeAliasPathResolver.resolvesToFunction(name, ownerType: ownerType, aliases: typeAliases) {
+            return false
+        }
+        let resolved = TypeAliasPathResolver.resolve(name, ownerType: ownerType, aliases: typeAliases)
+        return isKnownNonClosureBuiltinName(resolved)
+    }
+
+    private static func isKnownNonClosureBuiltinName(_ name: String) -> Bool {
+        let parts = name.split(separator: ".").map(String.init)
+        if parts.count == 1 {
+            return nonClosureBuiltinTypes.contains(parts[0])
+        }
+        if parts.count == 2, stdlibQualifierPrefixes.contains(parts[0]) {
+            return nonClosureBuiltinTypes.contains(parts[1])
+        }
+        return false
     }
 
     static func isCallableBinding(_ binding: PatternBindingSyntax) -> Bool {
@@ -67,10 +87,10 @@ enum TypeAliasExtractor {
         }
     }
 
-    private static func typeAliasTarget(from type: TypeSyntax) -> String? {
+    static func typeAliasTarget(from type: TypeSyntax) -> String? {
         let base = unwrappedType(type)
         if base.is(FunctionTypeSyntax.self) {
-            return DeclarationExtractor.functionTypeSentinel
+            return TypeAliasPathResolver.functionTypeSentinel
         }
         return namedType(from: base)
     }

@@ -91,7 +91,9 @@ enum SyntaxHelpers {
 
     static func parameters(
         from clause: FunctionParameterClauseSyntax,
-        converter: SourceLocationConverter
+        converter: SourceLocationConverter,
+        ownerType: String? = nil,
+        typeAliases: [String: String] = [:]
     ) -> [ParameterFacts] {
         clause.parameters.map { param in
             let token = param.secondName ?? param.firstName
@@ -108,7 +110,11 @@ enum SyntaxHelpers {
                 hasDefaultValue: param.defaultValue != nil,
                 isVariadic: param.ellipsis != nil,
                 externalLabel: externalLabel,
-                acceptsClosure: !TypeAliasExtractor.isNonClosureParameterType(param.type)
+                acceptsClosure: !TypeAliasExtractor.isNonClosureParameterType(
+                    param.type,
+                    ownerType: ownerType,
+                    typeAliases: typeAliases
+                )
             )
         }
     }
@@ -205,7 +211,7 @@ enum CallArgumentExtractor {
             if let label = arg.label?.text {
                 labels.append(.named(SyntaxHelpers.normalizedIdentifier(label)))
             } else {
-                labels.append(.unlabeled)
+                labels.append(.unlabeled())
             }
         }
         if call.trailingClosure != nil {
@@ -214,9 +220,9 @@ enum CallArgumentExtractor {
         for extra in call.additionalTrailingClosures {
             let raw = extra.label.text
             if raw == "_" {
-                labels.append(.unlabeled)
+                labels.append(.unlabeled(requiresClosure: true))
             } else {
-                labels.append(.named(SyntaxHelpers.normalizedIdentifier(raw)))
+                labels.append(.named(SyntaxHelpers.normalizedIdentifier(raw), requiresClosure: true))
             }
         }
         return CallSignature(labels: labels, dispatch: dispatch)
@@ -226,7 +232,7 @@ enum CallArgumentExtractor {
         guard let argumentNames else { return nil }
         return argumentNames.arguments.map { arg in
             let raw = arg.name.text
-            return raw == "_" ? .unlabeled : .named(SyntaxHelpers.normalizedIdentifier(raw))
+            return raw == "_" ? .unlabeled() : .named(SyntaxHelpers.normalizedIdentifier(raw))
         }
     }
 

@@ -247,21 +247,11 @@ enum SameTypeInstanceTracker {
         if typeName == "Self" {
             return true
         }
-        let resolved = TypeAliasPathResolver.resolve(typeName, aliases: typeAliases)
-        if isShadowedType(typeName, resolved: resolved, in: sameTypes) {
+        if let sameTypes, sameTypes.isRootTypeShadowed(typeName) {
             return false
         }
+        let resolved = TypeAliasPathResolver.resolve(typeName, ownerType: ownerType, aliases: typeAliases)
         return resolved == ownerType || ownerType.hasSuffix(".\(resolved)")
-    }
-
-    private static func isShadowedType(
-        _ original: String,
-        resolved: String,
-        in sameTypes: SameTypeScopeStack?
-    ) -> Bool {
-        guard let sameTypes else { return false }
-        return sameTypes.isRootTypeShadowed(original)
-            || (resolved != original && sameTypes.isRootTypeShadowed(resolved))
     }
 
     static func matchesOwnerType(
