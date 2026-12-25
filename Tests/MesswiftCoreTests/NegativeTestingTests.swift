@@ -565,8 +565,8 @@ private func makeNegTempDir() throws -> URL {
     struct StringLiteralMixedHost: ExpressibleByStringLiteral {
         init(stringLiteral value: String) { _ = value }
         private static func ping(_ x: Int) -> () -> Int { { x } }
-        private func ping() -> Int { 0 }
-        static let result = StringLiteralMixedHost.ping(1)()
+        private func ping(_ x: Int = 0) -> Int { x }
+        static let result = StringLiteralMixedHost.ping(-1)()
     }
     """
 
@@ -655,12 +655,13 @@ private func makeNegTempDir() throws -> URL {
         struct Local {
             fileprivate func ping() {}
         }
-        let outer = Local()
+        let outer: Local? = Local()
         do {
             struct Local {
                 fileprivate static func ping() {}
             }
-            outer.ping()
+            let copy = outer!
+            copy.ping()
             Local.ping()
         }
     }
@@ -684,6 +685,20 @@ private func makeNegTempDir() throws -> URL {
         }
         _ = Local.self
     }
+
+    struct MethodShadowedLocalHost {
+        private func ping() {}
+
+        func run() {
+            struct MethodShadowedLocalHost {
+                private func ping() {}
+                func trigger() { ping() }
+            }
+            MethodShadowedLocalHost().trigger()
+            let inner = MethodShadowedLocalHost()
+            inner.trigger()
+        }
+    }
     """
 
     let loaded = try RulesetLoader.load(spec: "unusedcode")
@@ -696,19 +711,30 @@ private func makeNegTempDir() throws -> URL {
         "Local.ping@13",
         "Local.pong@27",
         "Local.ping@34",
-        "Local.ping@74",
+        "Local.ping@75",
+        "MethodShadowedLocalHost.ping@94",
     ])
+    let makeField = FieldFacts.init
+    let makeParam = ParameterFacts.init
+    let makeCall = CallFact.init
+    let makeUsage = FunctionUsageFacts.init
+    let makeFunc = FunctionFacts.init
     let makeRefs = TypeMemberReferences.init
     let makeMembers = TypeMembers.init
+    let makeFragment = TypeFragment.init
+    let makeType = TypeFacts.init
+    let makeFileRefs = FileReferenceFacts.init
+    _ = (makeField, makeParam, makeCall, makeFragment)
+
     let span = SourceSpan(file: "Manual.swift", beginLine: 1, endLine: 3, effectiveLines: 3)
     let key = TypeKey(module: "Manual", qualifiedName: "ManualHost")
-    let privateMethod = FunctionFacts(
-        name: "ping",
-        ownerType: "ManualHost",
-        ownerKey: key,
-        kind: .method,
-        span: span,
-        signature: FunctionSignatureFacts(
+    let privateMethod = makeFunc(
+        "ping",
+        "ManualHost",
+        key,
+        .method,
+        span,
+        FunctionSignatureFacts(
             access: .private,
             isStatic: false,
             isOverride: false,
@@ -716,27 +742,41 @@ private func makeNegTempDir() throws -> URL {
             returnCount: 0,
             parameters: []
         ),
-        controlFlow: .empty,
-        usage: FunctionUsageFacts()
+        .empty,
+        makeUsage([], [], [], [], [], nil, [], [])
     )
-    let manualMembers = makeMembers([], [privateMethod], [], [], [], [], [], false, makeRefs([], ["ping"]))
-    let manualType = TypeFacts(
-        key: key,
-        name: "ManualHost",
-        kind: .structDecl,
-        access: .internal,
-        primarySpan: span,
-        allSpans: [span],
-        members: manualMembers
+    let filePrivateMethod = makeFunc(
+        "pong",
+        "ManualHost",
+        key,
+        .method,
+        span,
+        FunctionSignatureFacts(
+            access: .fileprivate,
+            isStatic: false,
+            isOverride: false,
+            hasBody: true,
+            returnCount: 0,
+            parameters: []
+        ),
+        .empty,
+        makeUsage([], [], [], [], [], nil, [], [])
     )
+    let manualFile = FileFacts(
+        path: "Manual.swift",
+        module: "Manual",
+        references: makeFileRefs([], [], [], [], ["ManualHost.ping"])
+    )
+    let manualMembers = makeMembers([], [privateMethod, filePrivateMethod], [], [], [], [], [], false, makeRefs([], []))
+    let manualType = makeType(key, "ManualHost", .structDecl, .internal, span, [span], manualMembers)
     let manualProject = ProjectFacts(
-        files: [],
+        files: [manualFile],
         types: [manualType],
-        allFunctions: [privateMethod],
+        allFunctions: [privateMethod, filePrivateMethod],
         mutatedGlobalsByModule: [:],
         mutatedStaticMembersByModule: [:],
         protocolMethodsByProtocol: [:],
-        referencedMembersByFile: [:]
+        referencedMembersByFile: ["Manual.swift": ["pong"]]
     )
     let unusedMethodRule = try #require(loaded.rules.first { $0.descriptor.name == "UnusedPrivateMethod" })
     if case .project(let evaluate) = unusedMethodRule.evaluator {
@@ -805,7 +845,10 @@ private func makeNegTempDir() throws -> URL {
         }
     }
 
-    enum CatchPairError: Error { case pair(Int, MutableBox) }
+    enum CatchPairError: Error {
+        case single(MutableBox)
+        case pair(Int, MutableBox)
+    }
 
     struct ForCaseAndSwitchPatternHost {
         static var switchCount = 0
@@ -819,6 +862,7 @@ private func makeNegTempDir() throws -> URL {
             value += 1
             return value
         }
+        private static func altNext() -> Int { 1 }
 
         static func scanPatterns(_ box: MutableBox) {
             for case ForCaseAndSwitchPatternHost.target() in [1, 2, 3] {}
@@ -832,6 +876,13 @@ private func makeNegTempDir() throws -> URL {
                 throw CatchPairError.pair(1, box)
             } catch CatchPairError.pair(catchNext(&self.catchCount), let `self`) {
                 _ = self
+            } catch {
+                _ = error
+            }
+            do {
+                throw CatchPairError.single(box)
+            } catch CatchPairError.single(let altNext), CatchPairError.pair(altNext(), let altNext) {
+                _ = altNext
             } catch {
                 _ = error
             }
@@ -878,7 +929,7 @@ private func makeNegTempDir() throws -> URL {
         "UnusedFormalParameter@31:Avoid unused parameters such as 'self'.",
         "UnusedLocalVariable@36:Avoid unused local variables such as 'self'.",
         "UnusedLocalVariable@37:Avoid unused local variables such as '_'.",
-        "UnusedPrivateMethod@100:Avoid unused private methods such as '_'.",
+        "UnusedPrivateMethod@111:Avoid unused private methods such as '_'.",
     ])
 }
 

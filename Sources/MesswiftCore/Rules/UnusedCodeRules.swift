@@ -147,44 +147,8 @@ private struct SiteMatchContext {
     let shadowedRanges: [Range<Int>]
     let checkArity: Bool
     let hasStaticOneArgOverload: Bool
-}
 
-private struct PrivateMethodCallLookup {
-    let typeCallSitesByFile: [String: [String: Set<CallSiteFact>]]
-    let memberSitesByFile: [String: [String: Set<CallSiteFact>]]
-
-    init(files: [FileFacts]) {
-        var typeCalls: [String: [String: Set<CallSiteFact>]] = [:]
-        var memberSites: [String: [String: Set<CallSiteFact>]] = [:]
-        for file in files {
-            for (key, sites) in file.typeQualifiedCallSites {
-                typeCalls[file.path, default: [:]][key, default: []].formUnion(sites)
-            }
-            for (key, sites) in file.referencedMemberSites {
-                memberSites[file.path, default: [:]][key, default: []].formUnion(sites)
-            }
-        }
-        self.typeCallSitesByFile = typeCalls
-        self.memberSitesByFile = memberSites
-    }
-
-    func hasExternalTypeCall(
-        _ qualified: String,
-        inFile file: String,
-        context: SiteMatchContext
-    ) -> Bool {
-        hasMatchingSite(typeCallSitesByFile[file]?[qualified], context: context)
-    }
-
-    func hasExternalMemberRef(
-        _ name: String,
-        inFile file: String,
-        context: SiteMatchContext
-    ) -> Bool {
-        hasMatchingSite(memberSitesByFile[file]?[name], context: context)
-    }
-
-    func shadowedLocalRanges(
+    static func shadowedLocalRanges(
         for type: TypeFacts,
         in allTypes: [TypeFacts]
     ) -> [Range<Int>] {
@@ -204,7 +168,7 @@ private struct PrivateMethodCallLookup {
         }
     }
 
-    func hasStaticOneArgOverload(for method: FunctionFacts, on type: TypeFacts) -> Bool {
+    static func hasStaticOneArgOverload(for method: FunctionFacts, on type: TypeFacts) -> Bool {
         type.methods.contains {
             $0.name == method.name
                 && $0.signature.isStatic
@@ -212,7 +176,7 @@ private struct PrivateMethodCallLookup {
         }
     }
 
-    func allowsCurried(
+    static func allowsCurried(
         literalKind: CurriedLiteralKind?,
         hasStaticOneArgOverload: Bool,
         on type: TypeFacts
@@ -221,6 +185,63 @@ private struct PrivateMethodCallLookup {
             return true
         }
         return literalKind.matchesConformance(in: type.inheritedTypes)
+    }
+}
+
+private struct PrivateMethodCallLookup {
+    let typeCallSitesByFile: [String: [String: Set<CallSiteFact>]]
+    let memberSitesByFile: [String: [String: Set<CallSiteFact>]]
+    let fallbackTypeCallsByFile: [String: Set<String>]
+    let fallbackMembersByFile: [String: Set<String>]
+
+    init(project: ProjectFacts) {
+        var typeCalls: [String: [String: Set<CallSiteFact>]] = [:]
+        var memberSites: [String: [String: Set<CallSiteFact>]] = [:]
+        var fallbackTypeCalls: [String: Set<String>] = [:]
+        var fallbackMembers: [String: Set<String>] = [:]
+        for file in project.files {
+            for (key, sites) in file.typeQualifiedCallSites {
+                typeCalls[file.path, default: [:]][key, default: []].formUnion(sites)
+            }
+            for (key, sites) in file.referencedMemberSites {
+                memberSites[file.path, default: [:]][key, default: []].formUnion(sites)
+            }
+            if file.typeQualifiedCallSites.isEmpty && !file.typeQualifiedCalls.isEmpty {
+                fallbackTypeCalls[file.path, default: []].formUnion(file.typeQualifiedCalls)
+            }
+            if file.referencedMemberSites.isEmpty && !file.referencedMemberNames.isEmpty {
+                fallbackMembers[file.path, default: []].formUnion(file.referencedMemberNames)
+            }
+        }
+        for (path, names) in project.referencedMembersByFile where memberSites[path] == nil {
+            fallbackMembers[path, default: []].formUnion(names)
+        }
+        self.typeCallSitesByFile = typeCalls
+        self.memberSitesByFile = memberSites
+        self.fallbackTypeCallsByFile = fallbackTypeCalls
+        self.fallbackMembersByFile = fallbackMembers
+    }
+
+    func hasExternalTypeCall(
+        _ qualified: String,
+        inFile file: String,
+        context: SiteMatchContext
+    ) -> Bool {
+        if let sites = typeCallSitesByFile[file]?[qualified], !sites.isEmpty {
+            return hasMatchingSite(sites, context: context)
+        }
+        return fallbackTypeCallsByFile[file]?.contains(qualified) == true
+    }
+
+    func hasExternalMemberRef(
+        _ name: String,
+        inFile file: String,
+        context: SiteMatchContext
+    ) -> Bool {
+        if let sites = memberSitesByFile[file]?[name], !sites.isEmpty {
+            return hasMatchingSite(sites, context: context)
+        }
+        return fallbackMembersByFile[file]?.contains(name) == true
     }
 
     private func hasMatchingSite(
@@ -234,10 +255,18 @@ private struct PrivateMethodCallLookup {
     private func siteMatches(_ site: CallSiteFact, context: SiteMatchContext) -> Bool {
         guard siteInScope(site, context: context) else { return false }
         guard context.checkArity else { return true }
-        guard let effectiveArgCount = effectiveArgumentCount(for: site, context: context) else {
-            return true
+        if let curriedCount = site.curriedArgumentCount, !context.method.signature.isStatic {
+            guard SiteMatchContext.allowsCurried(
+                literalKind: site.literalCurriedKind,
+                hasStaticOneArgOverload: context.hasStaticOneArgOverload,
+                on: context.ownerType
+            ) else {
+                return false
+            }
+            return UnusedMethodEvaluator.argumentCountMatches(curriedCount, for: context.method)
         }
-        return UnusedMethodEvaluator.argumentCountMatches(effectiveArgCount, for: context.method)
+        guard let argCount = site.argumentCount else { return true }
+        return UnusedMethodEvaluator.argumentCountMatches(argCount, for: context.method)
     }
 
     private func siteInScope(_ site: CallSiteFact, context: SiteMatchContext) -> Bool {
@@ -267,27 +296,17 @@ private struct PrivateMethodCallLookup {
         }
         return false
     }
-
-    private func effectiveArgumentCount(for site: CallSiteFact, context: SiteMatchContext) -> Int? {
-        let useCurried = !context.method.signature.isStatic
-            && allowsCurried(
-                literalKind: site.literalCurriedKind,
-                hasStaticOneArgOverload: context.hasStaticOneArgOverload,
-                on: context.ownerType
-            )
-        return (useCurried ? site.curriedArgumentCount : nil) ?? site.argumentCount
-    }
 }
 
 enum UnusedMethodEvaluator {
     static func evaluate(project: ProjectFacts, context: RuleContext) -> [Violation] {
-        let lookup = PrivateMethodCallLookup(files: project.files)
+        let lookup = PrivateMethodCallLookup(project: project)
         var violations: [Violation] = []
 
         for type in project.types where type.kind != .protocolDecl {
             let protocolMethods = conformedProtocolMethods(for: type, in: project)
             let shortName = shortTypeName(of: type.name)
-            let shadowedRanges = lookup.shadowedLocalRanges(for: type, in: project.types)
+            let shadowedRanges = SiteMatchContext.shadowedLocalRanges(for: type, in: project.types)
             for (methodIndex, method) in type.methods.enumerated() where isCheckablePrivateMethod(method) {
                 if !isPrivateMethodUsed(
                     method,
@@ -371,15 +390,14 @@ enum UnusedMethodEvaluator {
         lookup: PrivateMethodCallLookup
     ) -> Bool {
         let hasOverloads = type.methods.count(where: { $0.name == method.name }) > 1
-        let hasStaticOneArg = lookup.hasStaticOneArgOverload(for: method, on: type)
+        let hasStaticOneArg = SiteMatchContext.hasStaticOneArgOverload(for: method, on: type)
         if protocolMethods.contains(method.name)
             || isReferencedExternallyInType(
                 method,
                 excludingMethodAt: methodIndex,
                 hasOverloads: hasOverloads,
                 hasStaticOneArg: hasStaticOneArg,
-                on: type,
-                lookup: lookup
+                on: type
             ) {
             return true
         }
@@ -412,16 +430,14 @@ enum UnusedMethodEvaluator {
         excludingMethodAt excludedIndex: Int,
         hasOverloads: Bool,
         hasStaticOneArg: Bool,
-        on type: TypeFacts,
-        lookup: PrivateMethodCallLookup
+        on type: TypeFacts
     ) -> Bool {
         if callableReferencesMethod(
             type.initializerReferences,
             method: method,
             checkArity: hasOverloads,
             hasStaticOneArg: hasStaticOneArg,
-            on: type,
-            lookup: lookup
+            on: type
         ) {
             return true
         }
@@ -431,8 +447,7 @@ enum UnusedMethodEvaluator {
                 method: method,
                 checkArity: hasOverloads,
                 hasStaticOneArg: hasStaticOneArg,
-                on: type,
-                lookup: lookup
+                on: type
             ) {
                 return true
             }
@@ -443,8 +458,7 @@ enum UnusedMethodEvaluator {
                 method: method,
                 checkArity: hasOverloads,
                 hasStaticOneArg: hasStaticOneArg,
-                on: type,
-                lookup: lookup
+                on: type
             )
         }
     }
@@ -454,8 +468,7 @@ enum UnusedMethodEvaluator {
         method: FunctionFacts,
         checkArity: Bool,
         hasStaticOneArg: Bool,
-        on type: TypeFacts,
-        lookup: PrivateMethodCallLookup
+        on type: TypeFacts
     ) -> Bool {
         if refs.readMemberNames.contains(method.name) {
             return true
@@ -472,7 +485,7 @@ enum UnusedMethodEvaluator {
         } else {
             combined.formUnion(refs.curriedMemberArities[method.name] ?? [])
             for item in refs.literalCurriedMemberArities[method.name] ?? [] {
-                if lookup.allowsCurried(
+                if SiteMatchContext.allowsCurried(
                     literalKind: item.literalKind,
                     hasStaticOneArgOverload: hasStaticOneArg,
                     on: type

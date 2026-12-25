@@ -20,20 +20,20 @@ public struct ProtocolKey: Sendable, Hashable {
     }
 }
 
-public struct FieldFlags: OptionSet, Sendable, Hashable {
-    public let rawValue: UInt8
+struct FieldFlags: OptionSet, Sendable, Hashable {
+    let rawValue: UInt8
 
-    public init(rawValue: UInt8) {
+    init(rawValue: UInt8) {
         self.rawValue = rawValue
     }
 
-    public static let isStatic = FieldFlags(rawValue: 1 << 0)
-    public static let isMutable = FieldFlags(rawValue: 1 << 1)
-    public static let isStored = FieldFlags(rawValue: 1 << 2)
-    public static let isCallable = FieldFlags(rawValue: 1 << 3)
-    public static let hasPropertyWrapper = FieldFlags(rawValue: 1 << 4)
+    static let isStatic = FieldFlags(rawValue: 1 << 0)
+    static let isMutable = FieldFlags(rawValue: 1 << 1)
+    static let isStored = FieldFlags(rawValue: 1 << 2)
+    static let isCallable = FieldFlags(rawValue: 1 << 3)
+    static let hasPropertyWrapper = FieldFlags(rawValue: 1 << 4)
 
-    public static func make(
+    static func make(
         isStatic: Bool = false,
         isMutable: Bool = false,
         isStored: Bool = false,
@@ -55,7 +55,7 @@ public struct FieldFacts: Sendable, Hashable {
     public let file: String
     public let line: Int
     public let access: AccessLevel
-    public let flags: FieldFlags
+    let flags: FieldFlags
     public let typeName: String?
 
     public var isStatic: Bool { flags.contains(.isStatic) }
@@ -64,7 +64,7 @@ public struct FieldFacts: Sendable, Hashable {
     public var isCallable: Bool { flags.contains(.isCallable) }
     public var hasPropertyWrapper: Bool { flags.contains(.hasPropertyWrapper) }
 
-    public init(
+    init(
         name: String,
         line: Int,
         access: AccessLevel,
@@ -116,12 +116,22 @@ public struct ParameterFacts: Sendable, Hashable {
     public let hasDefaultValue: Bool
     public let isVariadic: Bool
 
-    public init(
+    public init(name: String, line: Int, isWildcard: Bool, isInOut: Bool) {
+        self.name = name
+        self.line = line
+        self.isWildcard = isWildcard
+        self.isInOut = isInOut
+        self.typeName = nil
+        self.hasDefaultValue = false
+        self.isVariadic = false
+    }
+
+    init(
         name: String,
         line: Int,
         isWildcard: Bool,
         isInOut: Bool,
-        typeName: String? = nil,
+        typeName: String?,
         hasDefaultValue: Bool = false,
         isVariadic: Bool = false
     ) {
@@ -157,13 +167,22 @@ public struct CallFact: Sendable, Hashable {
     public let isShadowed: Bool
     public let argumentCount: Int
 
-    public init(
+    public init(name: String, qualifiedName: String, line: Int, isSelfCall: Bool) {
+        self.name = name
+        self.qualifiedName = qualifiedName
+        self.line = line
+        self.isSelfCall = isSelfCall
+        self.isShadowed = false
+        self.argumentCount = 0
+    }
+
+    init(
         name: String,
         qualifiedName: String,
         line: Int,
         isSelfCall: Bool,
         isShadowed: Bool = false,
-        argumentCount: Int = 0
+        argumentCount: Int
     ) {
         self.name = name
         self.qualifiedName = qualifiedName
@@ -242,8 +261,29 @@ public struct FunctionUsageFacts: Sendable, Hashable {
         selfMethodCalls: Set<String> = [],
         wrappedAccessorField: String? = nil,
         emptyCatchLines: [Int] = [],
+        loopCountHits: [LoopCountHit] = []
+    ) {
+        self.unreadParameters = unreadParameters
+        self.locals = locals
+        self.calls = calls
+        self.selfFieldAccesses = selfFieldAccesses
+        self.selfMethodCalls = selfMethodCalls
+        self.wrappedAccessorField = wrappedAccessorField
+        self.emptyCatchLines = emptyCatchLines
+        self.loopCountHits = loopCountHits
+        self.memberReferences = TypeMemberReferences()
+    }
+
+    init(
+        unreadParameters: [ParameterFacts] = [],
+        locals: [LocalBindingFacts] = [],
+        calls: [CallFact] = [],
+        selfFieldAccesses: Set<String> = [],
+        selfMethodCalls: Set<String> = [],
+        wrappedAccessorField: String? = nil,
+        emptyCatchLines: [Int] = [],
         loopCountHits: [LoopCountHit] = [],
-        memberReferences: TypeMemberReferences = TypeMemberReferences()
+        memberReferences: TypeMemberReferences
     ) {
         self.unreadParameters = unreadParameters
         self.locals = locals
@@ -263,7 +303,7 @@ public struct FunctionFacts: Sendable, Hashable {
     public let ownerKey: TypeKey?
     public let kind: CallableKind
     public let span: SourceSpan
-    public let byteOffsetRange: Range<Int>?
+    let byteOffsetRange: Range<Int>?
     public let signature: FunctionSignatureFacts
     public let controlFlow: ControlNode
     public let usage: FunctionUsageFacts
@@ -276,8 +316,29 @@ public struct FunctionFacts: Sendable, Hashable {
         span: SourceSpan,
         signature: FunctionSignatureFacts,
         controlFlow: ControlNode,
+        usage: FunctionUsageFacts
+    ) {
+        self.name = name
+        self.ownerType = ownerType
+        self.ownerKey = ownerKey
+        self.kind = kind
+        self.span = span
+        self.byteOffsetRange = nil
+        self.signature = signature
+        self.controlFlow = controlFlow
+        self.usage = usage
+    }
+
+    init(
+        name: String,
+        ownerType: String?,
+        ownerKey: TypeKey?,
+        kind: CallableKind,
+        span: SourceSpan,
+        signature: FunctionSignatureFacts,
+        controlFlow: ControlNode,
         usage: FunctionUsageFacts,
-        byteOffsetRange: Range<Int>? = nil
+        byteOffsetRange: Range<Int>?
     ) {
         self.name = name
         self.ownerType = ownerType
@@ -306,6 +367,7 @@ enum CurriedLiteralKind: Sendable, Hashable {
         .float: ["ExpressibleByFloatLiteral"],
         .string: [
             "ExpressibleByStringLiteral",
+            "ExpressibleByStringInterpolation",
             "ExpressibleByExtendedGraphemeClusterLiteral",
             "ExpressibleByUnicodeScalarLiteral",
         ],
@@ -587,29 +649,20 @@ public struct GlobalVarFacts: Sendable, Hashable {
     }
 }
 
-public struct CallSiteFact: Sendable, Hashable {
-    public let offset: Int
-    public let argumentCount: Int?
-    public let curriedArgumentCount: Int?
+struct CallSiteFact: Sendable, Hashable {
+    let offset: Int
+    let argumentCount: Int?
+    let curriedArgumentCount: Int?
     let literalCurriedKind: CurriedLiteralKind?
     let isTypeQualified: Bool
     let receiverOriginOffset: Int?
 
-    public init(offset: Int, argumentCount: Int?, curriedArgumentCount: Int? = nil) {
-        self.offset = offset
-        self.argumentCount = argumentCount
-        self.curriedArgumentCount = curriedArgumentCount
-        self.literalCurriedKind = nil
-        self.isTypeQualified = false
-        self.receiverOriginOffset = nil
-    }
-
     init(
         offset: Int,
         argumentCount: Int?,
-        curriedArgumentCount: Int?,
-        literalCurriedKind: CurriedLiteralKind?,
-        isTypeQualified: Bool,
+        curriedArgumentCount: Int? = nil,
+        literalCurriedKind: CurriedLiteralKind? = nil,
+        isTypeQualified: Bool = false,
         receiverOriginOffset: Int? = nil
     ) {
         self.offset = offset
@@ -627,17 +680,33 @@ public struct FileReferenceFacts: Sendable, Hashable {
     public let referencedMemberNames: Set<String>
     public let referencedPropertyNames: Set<String>
     public let typeQualifiedCalls: Set<String>
-    public let referencedMemberSites: [String: Set<CallSiteFact>]
-    public let typeQualifiedCallSites: [String: Set<CallSiteFact>]
+    let referencedMemberSites: [String: Set<CallSiteFact>]
+    let typeQualifiedCallSites: [String: Set<CallSiteFact>]
 
     public init(
         mutatedIdentifiers: Set<String> = [],
         mutatedQualifiedMembers: Set<String> = [],
         referencedMemberNames: Set<String> = [],
         referencedPropertyNames: Set<String> = [],
+        typeQualifiedCalls: Set<String> = []
+    ) {
+        self.mutatedIdentifiers = mutatedIdentifiers
+        self.mutatedQualifiedMembers = mutatedQualifiedMembers
+        self.referencedMemberNames = referencedMemberNames
+        self.referencedPropertyNames = referencedPropertyNames
+        self.typeQualifiedCalls = typeQualifiedCalls
+        self.referencedMemberSites = [:]
+        self.typeQualifiedCallSites = [:]
+    }
+
+    init(
+        mutatedIdentifiers: Set<String> = [],
+        mutatedQualifiedMembers: Set<String> = [],
+        referencedMemberNames: Set<String> = [],
+        referencedPropertyNames: Set<String> = [],
         typeQualifiedCalls: Set<String> = [],
-        referencedMemberSites: [String: Set<CallSiteFact>] = [:],
-        typeQualifiedCallSites: [String: Set<CallSiteFact>] = [:]
+        referencedMemberSites: [String: Set<CallSiteFact>],
+        typeQualifiedCallSites: [String: Set<CallSiteFact>]
     ) {
         self.mutatedIdentifiers = mutatedIdentifiers
         self.mutatedQualifiedMembers = mutatedQualifiedMembers
@@ -660,8 +729,8 @@ public struct FileFacts: Sendable, Hashable {
     public let referencedMemberNames: Set<String>
     public let referencedPropertyNames: Set<String>
     public let typeQualifiedCalls: Set<String>
-    public let referencedMemberSites: [String: Set<CallSiteFact>]
-    public let typeQualifiedCallSites: [String: Set<CallSiteFact>]
+    let referencedMemberSites: [String: Set<CallSiteFact>]
+    let typeQualifiedCallSites: [String: Set<CallSiteFact>]
     public let typeAliasTargets: [String: String]
     public let privateTypeAliasTargets: [String: String]
 

@@ -262,6 +262,13 @@ private enum FileScopeWalker {
             if SelfShadowScanner.conditionElementBindsEscapedSelf(element) {
                 scope.selfShadowed = true
             }
+            if case .optionalBinding(let binding) = element.condition {
+                SelfShadowScanner.recordBindingOffsets(
+                    from: binding.pattern,
+                    initializer: binding.initializer?.value,
+                    into: &scope
+                )
+            }
         }
     }
 
@@ -405,17 +412,20 @@ private enum ReceiverOriginResolver {
         return nil
     }
 
-    private static func unwrapReceiver(_ expr: ExprSyntax) -> ExprSyntax {
+    static func unwrapReceiver(_ expr: ExprSyntax) -> ExprSyntax {
         var current = ExprUnwrapper.unwrapParentheses(expr)
-        while true {
-            if let opt = current.as(OptionalChainingExprSyntax.self) {
-                current = ExprUnwrapper.unwrapParentheses(opt.expression)
-            } else if let forced = current.as(ForceUnwrapExprSyntax.self) {
-                current = ExprUnwrapper.unwrapParentheses(forced.expression)
-            } else {
-                return current
-            }
+        while let next = unwrapReceiverOnce(current) {
+            current = ExprUnwrapper.unwrapParentheses(next)
         }
+        return current
+    }
+
+    private static func unwrapReceiverOnce(_ expr: ExprSyntax) -> ExprSyntax? {
+        if let opt = expr.as(OptionalChainingExprSyntax.self) { return opt.expression }
+        if let forced = expr.as(ForceUnwrapExprSyntax.self) { return forced.expression }
+        if let tryExpr = expr.as(TryExprSyntax.self) { return tryExpr.expression }
+        if let awaitExpr = expr.as(AwaitExprSyntax.self) { return awaitExpr.expression }
+        return nil
     }
 
     private static func isConstructorReceiver(_ expr: ExprSyntax) -> Bool {
@@ -574,7 +584,7 @@ private enum SelfShadowScanner {
     ) {
         let aliasOffset: Int?
         if let initializer,
-           let ref = ExprUnwrapper.unwrapParentheses(initializer).as(DeclReferenceExprSyntax.self) {
+           let ref = ReceiverOriginResolver.unwrapReceiver(initializer).as(DeclReferenceExprSyntax.self) {
             aliasOffset = scope.localBindingOffsets[SyntaxHelpers.normalizedIdentifier(ref.baseName.text)]
         } else {
             aliasOffset = nil

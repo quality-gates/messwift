@@ -530,13 +530,31 @@ enum UsageScanner {
         state: inout UsageScopeState
     ) {
         for item in statements {
-            if case .decl(let decl) = item.item, let fn = decl.as(FunctionDeclSyntax.self) {
-                state.declareShadow(name: SyntaxHelpers.normalizedIdentifier(fn.name.text))
-            }
+            hoistBlockDecl(item, state: &state)
         }
         for item in statements {
             scanItem(item, state: &state)
         }
+    }
+
+    private static func hoistBlockDecl(_ item: CodeBlockItemSyntax, state: inout UsageScopeState) {
+        guard case .decl(let decl) = item.item else { return }
+        if let fn = decl.as(FunctionDeclSyntax.self) {
+            state.declareShadow(name: SyntaxHelpers.normalizedIdentifier(fn.name.text))
+            return
+        }
+        if let localType = localTypeDeclName(of: decl) {
+            state.sameTypes.shadowType(localType)
+        }
+    }
+
+    private static func localTypeDeclName(of decl: DeclSyntax) -> String? {
+        if let cls = decl.as(ClassDeclSyntax.self) { return SyntaxHelpers.normalizedIdentifier(cls.name.text) }
+        if let str = decl.as(StructDeclSyntax.self) { return SyntaxHelpers.normalizedIdentifier(str.name.text) }
+        if let enm = decl.as(EnumDeclSyntax.self) { return SyntaxHelpers.normalizedIdentifier(enm.name.text) }
+        if let act = decl.as(ActorDeclSyntax.self) { return SyntaxHelpers.normalizedIdentifier(act.name.text) }
+        if let alias = decl.as(TypeAliasDeclSyntax.self) { return SyntaxHelpers.normalizedIdentifier(alias.name.text) }
+        return nil
     }
 
     static func scanAccessorBlock(
@@ -840,10 +858,14 @@ enum UsageControlScanner {
             state.declareShadow(name: "error")
             return
         }
-        var declaredInCatch: Set<String> = []
         for item in items {
             if let pattern = item.pattern {
                 UsageDeclScanner.scanPatternExpressions(pattern, state: &state)
+            }
+        }
+        var declaredInCatch: Set<String> = []
+        for item in items {
+            if let pattern = item.pattern {
                 for (name, line) in PatternNameExtractor.names(from: pattern, converter: state.converter) {
                     if declaredInCatch.insert(name).inserted {
                         state.declareLocal(name: name, line: line, isLoopVariable: false)
@@ -986,9 +1008,11 @@ enum UsageBranchScanner {
         incomingFallthrough: [String: [Int]],
         state: inout UsageScopeState
     ) -> [String: [Int]] {
-        var ownBindings: [String: Int] = [:]
         for item in items {
             UsageDeclScanner.scanPatternExpressions(item.pattern, state: &state)
+        }
+        var ownBindings: [String: Int] = [:]
+        for item in items {
             for (name, line) in PatternNameExtractor.names(from: item.pattern, converter: state.converter) {
                 guard ownBindings[name] == nil else { continue }
                 if let index = state.declareLocalReturningIndex(name: name, line: line, isLoopVariable: false) {
@@ -1198,7 +1222,7 @@ enum UsageMemberScanner {
             state.markSelfFieldRead(name)
             return
         }
-        if isSelfTypeReference(base, ownerType: state.ownerType) {
+        if isSelfTypeReference(base, state: state) {
             state.markTypeMemberRead(name)
             return
         }
@@ -1214,7 +1238,7 @@ enum UsageMemberScanner {
             state.markSelfFieldWrite(SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text))
             return
         }
-        if isSelfTypeReference(base, ownerType: state.ownerType) {
+        if isSelfTypeReference(base, state: state) {
             return
         }
         UsageExprScanner.scanRead(base, state: &state)
@@ -1270,7 +1294,7 @@ enum UsageMemberScanner {
               let receiverArg = singleUnlabeledArgument(of: innerCall),
               let member = unwrapExpr(innerCall.calledExpression).as(MemberAccessExprSyntax.self),
               let base = member.base,
-              isSelfTypeReference(base, ownerType: state.ownerType) else {
+              isSelfTypeReference(base, state: state) else {
             return false
         }
         let name = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
@@ -1316,7 +1340,7 @@ enum UsageMemberScanner {
             return
         }
         let qualified = SameTypeInstanceTracker.normalizedQualifiedName(of: ExprSyntax(member))
-        if let base = member.base, isSelfTypeReference(base, ownerType: state.ownerType) {
+        if let base = member.base, isSelfTypeReference(base, state: state) {
             state.markTypeMemberCall(name: name, qualifiedName: qualified, line: line, argumentCount: argumentCount)
             return
         }
@@ -1359,17 +1383,12 @@ enum UsageMemberScanner {
             && state.resolve("self") == nil
     }
 
-    private static func isSelfTypeReference(_ expr: ExprSyntax, ownerType: String?) -> Bool {
-        guard let ownerType else { return false }
-        let normalized = SameTypeInstanceTracker.normalizedQualifiedName(of: expr)
-        if normalized == "Self" || normalized == ownerType {
-            return true
-        }
-        if let lastDot = ownerType.lastIndex(of: ".") {
-            let shortName = String(ownerType[ownerType.index(after: lastDot)...])
-            return normalized == shortName
-        }
-        return false
+    private static func isSelfTypeReference(_ expr: ExprSyntax, state: UsageScopeState) -> Bool {
+        SameTypeInstanceTracker.matchesOwnerType(
+            SameTypeInstanceTracker.normalizedQualifiedName(of: expr),
+            ownerType: state.ownerType,
+            sameTypes: state.sameTypes
+        )
     }
 }
 
