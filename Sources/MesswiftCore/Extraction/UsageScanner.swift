@@ -110,6 +110,10 @@ struct UsageScopeState {
         scopes[scopes.count - 1][name] = .bindings([index])
     }
 
+    mutating func bindIndices(name: String, indices: [Int]) {
+        scopes[scopes.count - 1][name] = .bindings(indices)
+    }
+
     mutating func declareShadow(name: String) {
         guard name != "_" else { return }
         scopes[scopes.count - 1][name] = .shadowed
@@ -675,16 +679,28 @@ enum UsageBranchScanner {
     }
 
     private static func scanSwitchCaseList(_ cases: SwitchCaseListSyntax, state: inout UsageScopeState) {
+        var incomingFallthrough: [String: [Int]] = [:]
         for element in cases {
             switch element {
             case .switchCase(let switchCase):
                 state.pushScope()
+                let caseBindings: [String: [Int]]
                 if case .case(let label) = switchCase.label {
-                    bindSwitchItems(label.caseItems, state: &state)
+                    caseBindings = bindSwitchItems(
+                        label.caseItems,
+                        incomingFallthrough: incomingFallthrough,
+                        state: &state
+                    )
+                } else {
+                    caseBindings = [:]
                 }
                 UsageScanner.scanStatements(switchCase.statements, state: &state)
                 state.popScope()
+                incomingFallthrough = containsFallthrough(Syntax(switchCase.statements))
+                    ? caseBindings
+                    : [:]
             case .ifConfigDecl(let ifConfig):
+                incomingFallthrough = [:]
                 for clause in ifConfig.clauses {
                     if case .switchCases(let nested) = clause.elements {
                         scanSwitchCaseList(nested, state: &state)
@@ -715,18 +731,41 @@ enum UsageBranchScanner {
         state.popScope()
     }
 
-    private static func bindSwitchItems(_ items: SwitchCaseItemListSyntax, state: inout UsageScopeState) {
-        var declaredInCase: Set<String> = []
+    private static func bindSwitchItems(
+        _ items: SwitchCaseItemListSyntax,
+        incomingFallthrough: [String: [Int]],
+        state: inout UsageScopeState
+    ) -> [String: [Int]] {
+        var declaredInCase: [String: [Int]] = [:]
         for item in items {
             for (name, line) in PatternNameExtractor.names(from: item.pattern, converter: state.converter) {
-                if declaredInCase.insert(name).inserted {
-                    state.declareLocal(name: name, line: line, isLoopVariable: false)
+                guard declaredInCase[name] == nil else { continue }
+                if let index = state.declareLocalReturningIndex(name: name, line: line, isLoopVariable: false) {
+                    let indices = (incomingFallthrough[name] ?? []) + [index]
+                    state.bindIndices(name: name, indices: indices)
+                    declaredInCase[name] = indices
                 }
             }
             if let whereExpr = item.whereClause?.condition {
                 UsageExprScanner.scanRead(whereExpr, state: &state)
             }
         }
+        return declaredInCase
+    }
+
+    private static func containsFallthrough(_ node: Syntax) -> Bool {
+        if node.is(FallThroughStmtSyntax.self) {
+            return true
+        }
+        if node.is(SwitchExprSyntax.self)
+            || node.is(ClosureExprSyntax.self)
+            || node.is(FunctionDeclSyntax.self) {
+            return false
+        }
+        for child in node.children(viewMode: .sourceAccurate) where containsFallthrough(child) {
+            return true
+        }
+        return false
     }
 
     private static func bindClosureParameters(

@@ -1078,3 +1078,88 @@ private func analyzeUnusedMulti(
     ])
     #expect(violations.map(\.beginLine) == [12, 14, 17])
 }
+
+@Test func switchFallthroughTransfersBindingsAcrossCasesAndStillFlagsUnreadChains() throws {
+    let source = """
+    enum Token {
+        case a(String)
+        case b(String)
+        case c(String)
+        case pair(String, Int)
+        case other
+    }
+
+    func directFallthrough(_ token: Token) -> String {
+        switch token {
+        case .a(let text):
+            fallthrough
+        case .b(let text):
+            return text
+        default:
+            return ""
+        }
+    }
+
+    func chainedAndMultiPattern(_ token: Token) -> String {
+        switch token {
+        case .a(let text), .b(let text):
+            fallthrough
+        case .c(let text) where !text.isEmpty:
+            return text
+        default:
+            return ""
+        }
+    }
+
+    func unreadChain(_ token: Token) -> Int {
+        switch token {
+        case .a(let dead):
+            fallthrough
+        case .b(let dead):
+            return 1
+        default:
+            return 0
+        }
+    }
+
+    func fallthroughToDefault(_ token: Token) -> Int {
+        switch token {
+        case .a(let orphaned):
+            fallthrough
+        default:
+            return 0
+        }
+    }
+
+    func nestedSwitchDoesNotLeakFallthrough(_ outer: Token, _ inner: Token) -> Int {
+        switch outer {
+        case .a(let outerDead):
+            switch inner {
+            case .a:
+                fallthrough
+            default:
+                break
+            }
+        case .b(let outerDead):
+            return outerDead.count
+        default:
+            break
+        }
+        return 0
+    }
+    """
+
+    let violations = try analyzeUnusedSingle(source, ruleName: "UnusedLocalVariable")
+    #expect(violations.map(\.description) == [
+        "Avoid unused local variables such as 'dead'.",
+        "Avoid unused local variables such as 'dead'.",
+        "Avoid unused local variables such as 'orphaned'.",
+        "Avoid unused local variables such as 'outerDead'.",
+    ])
+    #expect(violations.map(\.functionName) == [
+        "unreadChain",
+        "unreadChain",
+        "fallthroughToDefault",
+        "nestedSwitchDoesNotLeakFallthrough",
+    ])
+}
