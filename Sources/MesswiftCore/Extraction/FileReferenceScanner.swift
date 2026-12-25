@@ -10,31 +10,61 @@ struct FileReferenceSummary {
     var typeQualifiedCallSites: [String: Set<CallSiteFact>] = [:]
 }
 
+struct FileWalkScope {
+    var enclosingType: String?
+    var selfShadowed = false
+}
+
 enum FileReferenceScanner {
     static func scan(tree: SourceFileSyntax) -> FileReferenceSummary {
         var summary = FileReferenceSummary()
-        walk(Syntax(tree), enclosingType: nil, into: &summary)
+        walk(Syntax(tree), scope: FileWalkScope(), into: &summary)
         return summary
     }
 
     private static func walk(
         _ node: Syntax,
-        enclosingType: String?,
+        scope: FileWalkScope,
         into summary: inout FileReferenceSummary
     ) {
-        let nextOwner = updatedEnclosingType(for: node, current: enclosingType)
-        if handlePureAssignment(node, enclosingType: nextOwner, into: &summary) {
+        if let block = node.as(CodeBlockItemListSyntax.self) {
+            walkBlock(block, scope: scope, into: &summary)
             return
         }
-        inspectNode(node, enclosingType: nextOwner, into: &summary)
+        let nextScope = updatedScope(for: node, current: scope)
+        if handlePureAssignment(node, scope: nextScope, into: &summary) {
+            return
+        }
+        inspectNode(node, scope: nextScope, into: &summary)
         for child in node.children(viewMode: .sourceAccurate) {
-            walk(child, enclosingType: nextOwner, into: &summary)
+            walk(child, scope: nextScope, into: &summary)
+        }
+    }
+
+    private static func walkBlock(
+        _ statements: CodeBlockItemListSyntax,
+        scope: FileWalkScope,
+        into summary: inout FileReferenceSummary
+    ) {
+        var current = scope
+        for item in statements {
+            if case .decl(let decl) = item.item,
+               let fn = decl.as(FunctionDeclSyntax.self),
+               fn.name.text == "`self`" {
+                current.selfShadowed = true
+            }
+        }
+        for item in statements {
+            walk(Syntax(item), scope: current, into: &summary)
+            if SelfShadowScanner.statementShadowsSelf(item) {
+                current.selfShadowed = true
+            }
         }
     }
 
     private static func handlePureAssignment(
         _ node: Syntax,
-        enclosingType: String?,
+        scope: FileWalkScope,
         into summary: inout FileReferenceSummary
     ) -> Bool {
         if let seq = node.as(SequenceExprSyntax.self) {
@@ -42,19 +72,19 @@ enum FileReferenceScanner {
             guard let eqIndex = elements.firstIndex(where: { $0.is(AssignmentExprSyntax.self) }) else {
                 return false
             }
-            FileMutationScanner.inspectMutation(node, enclosingType: enclosingType, into: &summary)
+            FileMutationScanner.inspectMutation(node, scope: scope, into: &summary)
             for index in 0..<eqIndex {
-                walkWriteTarget(Syntax(elements[index]), enclosingType: enclosingType, into: &summary)
+                walkWriteTarget(Syntax(elements[index]), scope: scope, into: &summary)
             }
             for index in (eqIndex + 1)..<elements.count {
-                walk(Syntax(elements[index]), enclosingType: enclosingType, into: &summary)
+                walk(Syntax(elements[index]), scope: scope, into: &summary)
             }
             return true
         }
         if let infix = node.as(InfixOperatorExprSyntax.self), infix.operator.is(AssignmentExprSyntax.self) {
-            FileMutationScanner.inspectMutation(node, enclosingType: enclosingType, into: &summary)
-            walkWriteTarget(Syntax(infix.leftOperand), enclosingType: enclosingType, into: &summary)
-            walk(Syntax(infix.rightOperand), enclosingType: enclosingType, into: &summary)
+            FileMutationScanner.inspectMutation(node, scope: scope, into: &summary)
+            walkWriteTarget(Syntax(infix.leftOperand), scope: scope, into: &summary)
+            walk(Syntax(infix.rightOperand), scope: scope, into: &summary)
             return true
         }
         return false
@@ -62,35 +92,35 @@ enum FileReferenceScanner {
 
     private static func walkWriteTarget(
         _ node: Syntax,
-        enclosingType: String?,
+        scope: FileWalkScope,
         into summary: inout FileReferenceSummary
     ) {
         if let member = node.as(MemberAccessExprSyntax.self) {
             if let base = member.base {
-                walk(Syntax(base), enclosingType: enclosingType, into: &summary)
+                walk(Syntax(base), scope: scope, into: &summary)
             }
             return
         }
         if let tuple = node.as(TupleExprSyntax.self) {
             for elem in tuple.elements {
-                walkWriteTarget(Syntax(elem.expression), enclosingType: enclosingType, into: &summary)
+                walkWriteTarget(Syntax(elem.expression), scope: scope, into: &summary)
             }
             return
         }
         if let opt = node.as(OptionalChainingExprSyntax.self) {
-            walkWriteTarget(Syntax(opt.expression), enclosingType: enclosingType, into: &summary)
+            walkWriteTarget(Syntax(opt.expression), scope: scope, into: &summary)
             return
         }
         if let forced = node.as(ForceUnwrapExprSyntax.self) {
-            walkWriteTarget(Syntax(forced.expression), enclosingType: enclosingType, into: &summary)
+            walkWriteTarget(Syntax(forced.expression), scope: scope, into: &summary)
             return
         }
-        walk(node, enclosingType: enclosingType, into: &summary)
+        walk(node, scope: scope, into: &summary)
     }
 
     private static func inspectNode(
         _ node: Syntax,
-        enclosingType: String?,
+        scope: FileWalkScope,
         into summary: inout FileReferenceSummary
     ) {
         if let member = node.as(MemberAccessExprSyntax.self) {
@@ -122,15 +152,18 @@ enum FileReferenceScanner {
             CallReferenceScanner.recordTypeQualifiedCall(call, into: &summary)
             return
         }
-        FileMutationScanner.inspectMutation(node, enclosingType: enclosingType, into: &summary)
+        FileMutationScanner.inspectMutation(node, scope: scope, into: &summary)
     }
 
-    private static func updatedEnclosingType(for node: Syntax, current: String?) -> String? {
-        guard let name = declaredTypeName(of: node) else { return current }
-        if let current {
-            return "\(current).\(name)"
+    private static func updatedScope(for node: Syntax, current: FileWalkScope) -> FileWalkScope {
+        if let typeName = declaredTypeName(of: node) {
+            let qualified = current.enclosingType.map { "\($0).\(typeName)" } ?? typeName
+            return FileWalkScope(enclosingType: qualified, selfShadowed: false)
         }
-        return name
+        if !current.selfShadowed, SelfShadowScanner.nodeShadowsSelf(node) {
+            return FileWalkScope(enclosingType: current.enclosingType, selfShadowed: true)
+        }
+        return current
     }
 
     private static func declaredTypeName(of node: Syntax) -> String? {
@@ -256,6 +289,85 @@ private enum CallReferenceScanner {
     }
 }
 
+private enum SelfShadowScanner {
+    static func statementShadowsSelf(_ item: CodeBlockItemSyntax) -> Bool {
+        if case .decl(let decl) = item.item, let variable = decl.as(VariableDeclSyntax.self) {
+            return variable.bindings.contains { patternBindsEscapedSelf($0.pattern) }
+        }
+        if case .stmt(let stmt) = item.item, let guardStmt = stmt.as(GuardStmtSyntax.self) {
+            return conditionsBindEscapedSelf(guardStmt.conditions)
+        }
+        return false
+    }
+
+    static func nodeShadowsSelf(_ node: Syntax) -> Bool {
+        if let fn = node.as(FunctionDeclSyntax.self) {
+            return parametersBindEscapedSelf(fn.signature.parameterClause)
+        }
+        if let initDecl = node.as(InitializerDeclSyntax.self) {
+            return parametersBindEscapedSelf(initDecl.signature.parameterClause)
+        }
+        if let sub = node.as(SubscriptDeclSyntax.self) {
+            return parametersBindEscapedSelf(sub.parameterClause)
+        }
+        if let accessor = node.as(AccessorDeclSyntax.self) {
+            return accessor.parameters?.name.text == "`self`"
+        }
+        if let closure = node.as(ClosureExprSyntax.self) {
+            return closureBindsEscapedSelf(closure)
+        }
+        return false
+    }
+
+    private static func parametersBindEscapedSelf(_ clause: FunctionParameterClauseSyntax) -> Bool {
+        clause.parameters.contains { ($0.secondName ?? $0.firstName).text == "`self`" }
+    }
+
+    private static func closureBindsEscapedSelf(_ closure: ClosureExprSyntax) -> Bool {
+        if let capture = closure.signature?.capture {
+            for item in capture.items {
+                if item.name?.text == "`self`"
+                    || item.expression.as(DeclReferenceExprSyntax.self)?.baseName.text == "`self`" {
+                    return true
+                }
+            }
+        }
+        guard let clause = closure.signature?.parameterClause else { return false }
+        switch clause {
+        case .simpleInput(let shorthand):
+            return shorthand.contains { $0.name.text == "`self`" }
+        case .parameterClause(let full):
+            return full.parameters.contains { ($0.secondName ?? $0.firstName).text == "`self`" }
+        }
+    }
+
+    private static func conditionsBindEscapedSelf(_ conditions: ConditionElementListSyntax) -> Bool {
+        conditions.contains { element in
+            switch element.condition {
+            case .optionalBinding(let binding):
+                return patternBindsEscapedSelf(binding.pattern)
+            case .matchingPattern(let matching):
+                return patternBindsEscapedSelf(matching.pattern)
+            default:
+                return false
+            }
+        }
+    }
+
+    private static func patternBindsEscapedSelf(_ pattern: PatternSyntax) -> Bool {
+        if let ident = pattern.as(IdentifierPatternSyntax.self) {
+            return ident.identifier.text == "`self`"
+        }
+        if let tuple = pattern.as(TuplePatternSyntax.self) {
+            return tuple.elements.contains { patternBindsEscapedSelf($0.pattern) }
+        }
+        if let binding = pattern.as(ValueBindingPatternSyntax.self) {
+            return patternBindsEscapedSelf(binding.pattern)
+        }
+        return false
+    }
+}
+
 enum FileMutationScanner {
     private static let compoundAssignmentOps: Set<String> = [
         "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=",
@@ -264,31 +376,31 @@ enum FileMutationScanner {
 
     static func inspectMutation(
         _ node: Syntax,
-        enclosingType: String?,
+        scope: FileWalkScope,
         into summary: inout FileReferenceSummary
     ) {
         if let seq = node.as(SequenceExprSyntax.self) {
-            scanSequenceMutation(seq, enclosingType: enclosingType, into: &summary)
+            scanSequenceMutation(seq, scope: scope, into: &summary)
             return
         }
         if let infix = node.as(InfixOperatorExprSyntax.self), isMutationOperator(infix.operator) {
-            recordMutation(of: infix.leftOperand, enclosingType: enclosingType, into: &summary)
+            recordMutation(of: infix.leftOperand, scope: scope, into: &summary)
             return
         }
         if let inOut = node.as(InOutExprSyntax.self) {
-            recordMutation(of: inOut.expression, enclosingType: enclosingType, into: &summary)
+            recordMutation(of: inOut.expression, scope: scope, into: &summary)
         }
     }
 
     private static func scanSequenceMutation(
         _ seq: SequenceExprSyntax,
-        enclosingType: String?,
+        scope: FileWalkScope,
         into summary: inout FileReferenceSummary
     ) {
         let elements = Array(seq.elements)
         guard let opIndex = elements.firstIndex(where: isMutationOperator) else { return }
         for index in 0..<opIndex {
-            recordMutation(of: elements[index], enclosingType: enclosingType, into: &summary)
+            recordMutation(of: elements[index], scope: scope, into: &summary)
         }
     }
 
@@ -304,7 +416,7 @@ enum FileMutationScanner {
 
     private static func recordMutation(
         of expr: ExprSyntax,
-        enclosingType: String?,
+        scope: FileWalkScope,
         into summary: inout FileReferenceSummary
     ) {
         if let ref = expr.as(DeclReferenceExprSyntax.self) {
@@ -312,22 +424,22 @@ enum FileMutationScanner {
             if raw != "self" {
                 let name = SyntaxHelpers.normalizedIdentifier(raw)
                 summary.mutatedIdentifiers.insert(name)
-                if let enclosingType {
+                if let enclosingType = scope.enclosingType {
                     summary.mutatedQualifiedMembers.insert("\(enclosingType).\(name)")
                 }
             }
             return
         }
         if let member = expr.as(MemberAccessExprSyntax.self) {
-            recordMemberMutation(member, enclosingType: enclosingType, into: &summary)
+            recordMemberMutation(member, scope: scope, into: &summary)
             return
         }
-        recordWrappedMutation(of: expr, enclosingType: enclosingType, into: &summary)
+        recordWrappedMutation(of: expr, scope: scope, into: &summary)
     }
 
     private static func recordMemberMutation(
         _ member: MemberAccessExprSyntax,
-        enclosingType: String?,
+        scope: FileWalkScope,
         into summary: inout FileReferenceSummary
     ) {
         let memberName = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
@@ -337,25 +449,25 @@ enum FileMutationScanner {
             recordDirectBaseMutation(
                 rawBaseName: baseRef.baseName.text,
                 memberName: memberName,
-                enclosingType: enclosingType,
+                scope: scope,
                 into: &summary
             )
             return
         }
         if let nested = base.as(MemberAccessExprSyntax.self) {
             summary.mutatedQualifiedMembers.insert("\(nested.trimmedDescription).\(memberName)")
-            recordMemberMutation(nested, enclosingType: enclosingType, into: &summary)
+            recordMemberMutation(nested, scope: scope, into: &summary)
         }
     }
 
     private static func recordDirectBaseMutation(
         rawBaseName: String,
         memberName: String,
-        enclosingType: String?,
+        scope: FileWalkScope,
         into summary: inout FileReferenceSummary
     ) {
-        if rawBaseName == "Self" || rawBaseName == "self" {
-            if let enclosingType {
+        if rawBaseName == "Self" || (rawBaseName == "self" && !scope.selfShadowed) {
+            if let enclosingType = scope.enclosingType {
                 summary.mutatedQualifiedMembers.insert("\(enclosingType).\(memberName)")
             }
             return
@@ -364,32 +476,32 @@ enum FileMutationScanner {
         summary.mutatedQualifiedMembers.insert("\(baseName).\(memberName)")
         if let first = baseName.first, first.isLowercase {
             summary.mutatedIdentifiers.insert(baseName)
-        } else if let enclosingType {
+        } else if let enclosingType = scope.enclosingType {
             summary.mutatedQualifiedMembers.insert("\(enclosingType).\(baseName).\(memberName)")
         }
     }
 
     private static func recordWrappedMutation(
         of expr: ExprSyntax,
-        enclosingType: String?,
+        scope: FileWalkScope,
         into summary: inout FileReferenceSummary
     ) {
         if let sub = expr.as(SubscriptCallExprSyntax.self) {
-            recordMutation(of: sub.calledExpression, enclosingType: enclosingType, into: &summary)
+            recordMutation(of: sub.calledExpression, scope: scope, into: &summary)
             return
         }
         if let tuple = expr.as(TupleExprSyntax.self) {
             for elem in tuple.elements {
-                recordMutation(of: elem.expression, enclosingType: enclosingType, into: &summary)
+                recordMutation(of: elem.expression, scope: scope, into: &summary)
             }
             return
         }
         if let opt = expr.as(OptionalChainingExprSyntax.self) {
-            recordMutation(of: opt.expression, enclosingType: enclosingType, into: &summary)
+            recordMutation(of: opt.expression, scope: scope, into: &summary)
             return
         }
         if let forced = expr.as(ForceUnwrapExprSyntax.self) {
-            recordMutation(of: forced.expression, enclosingType: enclosingType, into: &summary)
+            recordMutation(of: forced.expression, scope: scope, into: &summary)
         }
     }
 }

@@ -58,6 +58,9 @@ enum NestedDeclarationExtractor {
         context: ExtractionContext,
         accumulator: inout DeclarationAccumulator
     ) {
+        let blockStart = statements.positionAfterSkippingLeadingTrivia.utf8Offset
+        let blockEnd = statements.endPositionBeforeTrailingTrivia.utf8Offset
+        let blockRange = blockStart..<max(blockStart, blockEnd)
         var shadows = enclosingShadows
         for item in statements {
             if case .decl(let decl) = item.item, let fn = decl.as(FunctionDeclSyntax.self) {
@@ -65,17 +68,62 @@ enum NestedDeclarationExtractor {
             }
         }
         for item in statements {
+            if case .decl(let decl) = item.item, let variable = decl.as(VariableDeclSyntax.self) {
+                walkVariableDecl(
+                    variable,
+                    enclosingOwnerKey: enclosingOwnerKey,
+                    blockRange: blockRange,
+                    shadows: &shadows,
+                    context: context,
+                    accumulator: &accumulator
+                )
+                continue
+            }
             walk(
                 Syntax(item),
                 enclosingOwnerKey: enclosingOwnerKey,
+                enclosingBlockRange: blockRange,
                 enclosingShadows: shadows,
                 context: context,
                 accumulator: &accumulator
             )
-            if case .decl(let decl) = item.item, let variable = decl.as(VariableDeclSyntax.self) {
-                NestedShadowCollector.collectVariableShadows(variable, converter: context.converter, into: &shadows)
-            } else if case .stmt(let stmt) = item.item, let guardStmt = stmt.as(GuardStmtSyntax.self) {
+            if case .stmt(let stmt) = item.item, let guardStmt = stmt.as(GuardStmtSyntax.self) {
                 NestedShadowCollector.collectGuardShadows(guardStmt, converter: context.converter, into: &shadows)
+            }
+        }
+    }
+
+    private static func walkVariableDecl(
+        _ variable: VariableDeclSyntax,
+        enclosingOwnerKey: TypeKey?,
+        blockRange: Range<Int>,
+        shadows: inout Set<String>,
+        context: ExtractionContext,
+        accumulator: inout DeclarationAccumulator
+    ) {
+        for binding in variable.bindings {
+            if let initializer = binding.initializer {
+                walk(
+                    Syntax(initializer),
+                    enclosingOwnerKey: enclosingOwnerKey,
+                    enclosingBlockRange: blockRange,
+                    enclosingShadows: shadows,
+                    context: context,
+                    accumulator: &accumulator
+                )
+            }
+            for (name, _) in PatternNameExtractor.names(from: binding.pattern, converter: context.converter) {
+                shadows.insert(name)
+            }
+            if let accessorBlock = binding.accessorBlock {
+                walk(
+                    Syntax(accessorBlock),
+                    enclosingOwnerKey: enclosingOwnerKey,
+                    enclosingBlockRange: blockRange,
+                    enclosingShadows: shadows,
+                    context: context,
+                    accumulator: &accumulator
+                )
             }
         }
     }
@@ -83,6 +131,7 @@ enum NestedDeclarationExtractor {
     private static func walk(
         _ node: Syntax,
         enclosingOwnerKey: TypeKey?,
+        enclosingBlockRange: Range<Int>,
         enclosingShadows: Set<String>,
         context: ExtractionContext,
         accumulator: inout DeclarationAccumulator
@@ -108,11 +157,17 @@ enum NestedDeclarationExtractor {
         if let decl = node.as(DeclSyntax.self),
            let header = TypeHeaderFactory.make(from: decl, parentPrefix: nil, context: context),
            !header.isExtension {
-            let offset = decl.positionAfterSkippingLeadingTrivia.utf8Offset
-            let scopeID = "\(context.path)#local:\(offset)"
+            let start = decl.positionAfterSkippingLeadingTrivia.utf8Offset
+            let end = decl.endPositionBeforeTrailingTrivia.utf8Offset
+            let scopeID = "\(context.path)#local:\(start)"
+            let localScope = LocalTypeScope(
+                declarationRange: start..<max(start, end),
+                enclosingBlockRange: enclosingBlockRange
+            )
             TypeFragmentBuilder.build(
                 header: header,
                 localScopeID: scopeID,
+                localTypeScope: localScope,
                 context: context,
                 accumulator: &accumulator
             )
@@ -121,6 +176,7 @@ enum NestedDeclarationExtractor {
         if walkControlNode(
             node,
             enclosingOwnerKey: enclosingOwnerKey,
+            enclosingBlockRange: enclosingBlockRange,
             enclosingShadows: enclosingShadows,
             context: context,
             accumulator: &accumulator
@@ -134,6 +190,7 @@ enum NestedDeclarationExtractor {
             walk(
                 child,
                 enclosingOwnerKey: enclosingOwnerKey,
+                enclosingBlockRange: enclosingBlockRange,
                 enclosingShadows: nextShadows,
                 context: context,
                 accumulator: &accumulator
@@ -144,6 +201,7 @@ enum NestedDeclarationExtractor {
     private static func walkControlNode(
         _ node: Syntax,
         enclosingOwnerKey: TypeKey?,
+        enclosingBlockRange: Range<Int>,
         enclosingShadows: Set<String>,
         context: ExtractionContext,
         accumulator: inout DeclarationAccumulator
@@ -162,6 +220,7 @@ enum NestedDeclarationExtractor {
             walkIfExpr(
                 ifExpr,
                 enclosingOwnerKey: enclosingOwnerKey,
+                enclosingBlockRange: enclosingBlockRange,
                 enclosingShadows: enclosingShadows,
                 context: context,
                 accumulator: &accumulator
@@ -173,6 +232,7 @@ enum NestedDeclarationExtractor {
             walkConditions(
                 guardStmt.conditions,
                 enclosingOwnerKey: enclosingOwnerKey,
+                enclosingBlockRange: enclosingBlockRange,
                 shadows: &condShadows,
                 context: context,
                 accumulator: &accumulator
@@ -191,6 +251,7 @@ enum NestedDeclarationExtractor {
             walkConditions(
                 whileStmt.conditions,
                 enclosingOwnerKey: enclosingOwnerKey,
+                enclosingBlockRange: enclosingBlockRange,
                 shadows: &condShadows,
                 context: context,
                 accumulator: &accumulator
@@ -204,12 +265,63 @@ enum NestedDeclarationExtractor {
             )
             return true
         }
+        if let forStmt = node.as(ForStmtSyntax.self) {
+            walkForStmt(
+                forStmt,
+                enclosingOwnerKey: enclosingOwnerKey,
+                enclosingBlockRange: enclosingBlockRange,
+                enclosingShadows: enclosingShadows,
+                context: context,
+                accumulator: &accumulator
+            )
+            return true
+        }
         return false
+    }
+
+    private static func walkForStmt(
+        _ forStmt: ForStmtSyntax,
+        enclosingOwnerKey: TypeKey?,
+        enclosingBlockRange: Range<Int>,
+        enclosingShadows: Set<String>,
+        context: ExtractionContext,
+        accumulator: inout DeclarationAccumulator
+    ) {
+        walk(
+            Syntax(forStmt.sequence),
+            enclosingOwnerKey: enclosingOwnerKey,
+            enclosingBlockRange: enclosingBlockRange,
+            enclosingShadows: enclosingShadows,
+            context: context,
+            accumulator: &accumulator
+        )
+        var loopShadows = enclosingShadows
+        for (name, _) in PatternNameExtractor.names(from: forStmt.pattern, converter: context.converter) {
+            loopShadows.insert(name)
+        }
+        if let whereClause = forStmt.whereClause {
+            walk(
+                Syntax(whereClause),
+                enclosingOwnerKey: enclosingOwnerKey,
+                enclosingBlockRange: enclosingBlockRange,
+                enclosingShadows: loopShadows,
+                context: context,
+                accumulator: &accumulator
+            )
+        }
+        walkBlock(
+            forStmt.body.statements,
+            enclosingOwnerKey: enclosingOwnerKey,
+            enclosingShadows: loopShadows,
+            context: context,
+            accumulator: &accumulator
+        )
     }
 
     private static func walkConditions(
         _ conditions: ConditionElementListSyntax,
         enclosingOwnerKey: TypeKey?,
+        enclosingBlockRange: Range<Int>,
         shadows: inout Set<String>,
         context: ExtractionContext,
         accumulator: inout DeclarationAccumulator
@@ -218,6 +330,7 @@ enum NestedDeclarationExtractor {
             walk(
                 Syntax(element),
                 enclosingOwnerKey: enclosingOwnerKey,
+                enclosingBlockRange: enclosingBlockRange,
                 enclosingShadows: shadows,
                 context: context,
                 accumulator: &accumulator
@@ -233,6 +346,7 @@ enum NestedDeclarationExtractor {
     private static func walkIfExpr(
         _ ifExpr: IfExprSyntax,
         enclosingOwnerKey: TypeKey?,
+        enclosingBlockRange: Range<Int>,
         enclosingShadows: Set<String>,
         context: ExtractionContext,
         accumulator: inout DeclarationAccumulator
@@ -241,6 +355,7 @@ enum NestedDeclarationExtractor {
         walkConditions(
             ifExpr.conditions,
             enclosingOwnerKey: enclosingOwnerKey,
+            enclosingBlockRange: enclosingBlockRange,
             shadows: &bodyShadows,
             context: context,
             accumulator: &accumulator
@@ -266,6 +381,7 @@ enum NestedDeclarationExtractor {
             walkIfExpr(
                 elseIf,
                 enclosingOwnerKey: enclosingOwnerKey,
+                enclosingBlockRange: enclosingBlockRange,
                 enclosingShadows: enclosingShadows,
                 context: context,
                 accumulator: &accumulator
@@ -275,18 +391,6 @@ enum NestedDeclarationExtractor {
 }
 
 private enum NestedShadowCollector {
-    static func collectVariableShadows(
-        _ variable: VariableDeclSyntax,
-        converter: SourceLocationConverter,
-        into shadows: inout Set<String>
-    ) {
-        for binding in variable.bindings {
-            for (name, _) in PatternNameExtractor.names(from: binding.pattern, converter: converter) {
-                shadows.insert(name)
-            }
-        }
-    }
-
     static func collectGuardShadows(
         _ guardStmt: GuardStmtSyntax,
         converter: SourceLocationConverter,
@@ -316,10 +420,6 @@ private enum NestedShadowCollector {
         var shadows: Set<String> = []
         if let accessor = node.as(AccessorDeclSyntax.self) {
             shadows.formUnion(accessorParameterShadows(for: accessor))
-        } else if let forStmt = node.as(ForStmtSyntax.self) {
-            for (name, _) in PatternNameExtractor.names(from: forStmt.pattern, converter: converter) {
-                shadows.insert(name)
-            }
         } else if let switchCase = node.as(SwitchCaseSyntax.self) {
             collectSwitchCaseShadows(switchCase, converter: converter, into: &shadows)
         } else if let catchClause = node.as(CatchClauseSyntax.self) {

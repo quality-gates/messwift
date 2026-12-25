@@ -120,3 +120,55 @@ private func analyzeNested(_ source: String, ruleset: String = "codesize,design,
     #expect(!violations.contains { $0.rule == "UnusedPrivateField" && $0.typeName == "Host" })
     #expect(violations.contains { $0.rule == "UnusedFormalParameter" && $0.functionName == "leaf" && $0.description.contains("'unusedLeaf'") })
 }
+
+@Test func nestedFunctionAndLocalTypeThresholdsFollowBelowAtAboveBoundaries() throws {
+    let source = """
+    func thresholdHost(_ x: Int) -> Int {
+        func belowNine(_ a: Int, _ b: Int, _ c: Int, _ d: Int, _ e: Int, _ f: Int, _ g: Int, _ h: Int, _ i: Int) -> Int {
+            if a == 1 { return b }
+            if a == 2 { return c }
+            if a == 3 { return d }
+            if a == 4 { return e }
+            if a == 5 { return f }
+            if a == 6 { return g }
+            if a == 7 { return h }
+            if a == 8 { return i }
+            return a
+        }
+
+        func atTen(_ a: Int, _ b: Int, _ c: Int, _ d: Int, _ e: Int, _ f: Int, _ g: Int, _ h: Int, _ i: Int, _ j: Int) -> Int {
+            if a == 1 { return b }
+            if a == 2 { return c }
+            if a == 3 { return d }
+            if a == 4 { return e }
+            if a == 5 { return f }
+            if a == 6 { return g }
+            if a == 7 { return h }
+            if a == 8 { return i }
+            if a == 9 { return j }
+            return a
+        }
+
+        struct AtFifteen {
+            let f01 = 1; let f02 = 2; let f03 = 3; let f04 = 4; let f05 = 5
+            let f06 = 6; let f07 = 7; let f08 = 8; let f09 = 9; let f10 = 10
+            let f11 = 11; let f12 = 12; let f13 = 13; let f14 = 14; let f15 = 15
+        }
+
+        struct AboveSixteen {
+            let f01 = 1; let f02 = 2; let f03 = 3; let f04 = 4; let f05 = 5
+            let f06 = 6; let f07 = 7; let f08 = 8; let f09 = 9; let f10 = 10
+            let f11 = 11; let f12 = 12; let f13 = 13; let f14 = 14; let f15 = 15
+            let f16 = 16
+        }
+
+        _ = (AtFifteen(), AboveSixteen())
+        return belowNine(x, 0, 0, 0, 0, 0, 0, 0, 0) + atTen(x, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    }
+    """
+
+    let violations = try analyzeNested(source, ruleset: "codesize")
+    #expect(violations.filter { $0.rule == "ExcessiveParameterList" }.map(\.functionName) == ["atTen"])
+    #expect(violations.filter { $0.rule == "CyclomaticComplexity" }.map(\.functionName) == ["atTen"])
+    #expect(violations.filter { $0.rule == "TooManyFields" }.map(\.typeName) == ["AboveSixteen"])
+}

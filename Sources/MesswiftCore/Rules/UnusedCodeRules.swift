@@ -163,36 +163,61 @@ private struct PrivateMethodCallLookup {
         _ qualified: String,
         inFile file: String,
         excluding method: FunctionFacts,
+        within allowedRange: Range<Int>? = nil,
         checkArity: Bool
     ) -> Bool {
-        hasMatchingSite(typeCallSitesByFile[file]?[qualified], excluding: method, checkArity: checkArity)
+        hasMatchingSite(
+            typeCallSitesByFile[file]?[qualified],
+            excluding: method,
+            within: allowedRange,
+            checkArity: checkArity
+        )
     }
 
     func hasExternalMemberRef(
         _ name: String,
         inFile file: String,
         excluding method: FunctionFacts,
+        within allowedRange: Range<Int>? = nil,
         checkArity: Bool
     ) -> Bool {
-        hasMatchingSite(memberSitesByFile[file]?[name], excluding: method, checkArity: checkArity)
+        hasMatchingSite(
+            memberSitesByFile[file]?[name],
+            excluding: method,
+            within: allowedRange,
+            checkArity: checkArity
+        )
     }
 
     private func hasMatchingSite(
         _ sites: Set<CallSiteFact>?,
         excluding method: FunctionFacts,
+        within allowedRange: Range<Int>?,
         checkArity: Bool
     ) -> Bool {
         guard let sites, !sites.isEmpty else { return false }
         return sites.contains { site in
-            if let range = method.byteOffsetRange, range.contains(site.offset) {
-                return false
-            }
-            guard checkArity else { return true }
-            let effectiveArgCount = (!method.signature.isStatic ? site.curriedArgumentCount : nil)
-                ?? site.argumentCount
-            guard let effectiveArgCount else { return true }
-            return UnusedMethodEvaluator.argumentCountMatches(effectiveArgCount, for: method)
+            siteMatches(site, excluding: method, within: allowedRange, checkArity: checkArity)
         }
+    }
+
+    private func siteMatches(
+        _ site: CallSiteFact,
+        excluding method: FunctionFacts,
+        within allowedRange: Range<Int>?,
+        checkArity: Bool
+    ) -> Bool {
+        if let allowedRange, !allowedRange.contains(site.offset) {
+            return false
+        }
+        if let range = method.byteOffsetRange, range.contains(site.offset) {
+            return false
+        }
+        guard checkArity else { return true }
+        let effectiveArgCount = (!method.signature.isStatic ? site.curriedArgumentCount : nil)
+            ?? site.argumentCount
+        guard let effectiveArgCount else { return true }
+        return UnusedMethodEvaluator.argumentCountMatches(effectiveArgCount, for: method)
     }
 }
 
@@ -289,15 +314,22 @@ enum UnusedMethodEvaluator {
             || isReferencedExternallyInType(method, excludingMethodAt: methodIndex, hasOverloads: hasOverloads, on: type) {
             return true
         }
+        let allowedRange = type.localTypeScope.map { localScope in
+            method.signature.access == .fileprivate
+                ? localScope.enclosingBlockRange
+                : localScope.declarationRange
+        }
         if lookup.hasExternalTypeCall(
             "\(type.name).\(method.name)",
             inFile: method.span.file,
             excluding: method,
+            within: allowedRange,
             checkArity: hasOverloads
         ) || lookup.hasExternalTypeCall(
             "\(shortTypeName).\(method.name)",
             inFile: method.span.file,
             excluding: method,
+            within: allowedRange,
             checkArity: hasOverloads
         ) {
             return true
@@ -307,6 +339,7 @@ enum UnusedMethodEvaluator {
                method.name,
                inFile: method.span.file,
                excluding: method,
+               within: allowedRange,
                checkArity: hasOverloads
            ) {
             return true
@@ -320,30 +353,24 @@ enum UnusedMethodEvaluator {
         hasOverloads: Bool,
         on type: TypeFacts
     ) -> Bool {
-        let name = method.name
-        if type.initializerReadMemberNames.contains(name) {
-            return true
-        }
-        if type.initializerCalledMemberNames.contains(name),
-           matchesArity(type.initializerCalledMemberArities[name], for: method, checkArity: hasOverloads) {
+        if callableReferencesMethod(type.initializerReferences, method: method, checkArity: hasOverloads) {
             return true
         }
         for (index, other) in type.methods.enumerated() where index != excludedIndex {
-            if callableReferencesMethod(other.usage, method: method, checkArity: hasOverloads) {
+            if callableReferencesMethod(other.usage.memberReferences, method: method, checkArity: hasOverloads) {
                 return true
             }
         }
         return type.propertyAccessors.contains { accessor in
-            callableReferencesMethod(accessor.usage, method: method, checkArity: hasOverloads)
+            callableReferencesMethod(accessor.usage.memberReferences, method: method, checkArity: hasOverloads)
         }
     }
 
     private static func callableReferencesMethod(
-        _ usage: FunctionUsageFacts,
+        _ refs: TypeMemberReferences,
         method: FunctionFacts,
         checkArity: Bool
     ) -> Bool {
-        let refs = usage.memberReferences
         if refs.readMemberNames.contains(method.name) {
             return true
         }

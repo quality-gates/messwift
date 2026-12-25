@@ -287,6 +287,16 @@ struct UsageScopeState {
         }
     }
 
+    func memberReferences() -> TypeMemberReferences {
+        TypeMemberReferences(
+            readMemberNames: readMemberNames,
+            calledMemberNames: calledMemberNames,
+            calledMemberArities: calledMemberArities,
+            curriedMemberArities: curriedMemberArities,
+            curriedStaticMemberArities: curriedStaticMemberArities
+        )
+    }
+
     func buildResult(
         wrappedField: String?,
         emptyCatchLines: [Int],
@@ -370,13 +380,7 @@ private enum UsageResultBuilder {
             wrappedAccessorField: wrappedField,
             emptyCatchLines: emptyCatchLines,
             loopCountHits: loopCountHits,
-            memberReferences: TypeMemberReferences(
-                readMemberNames: state.readMemberNames,
-                calledMemberNames: state.calledMemberNames,
-                calledMemberArities: state.calledMemberArities,
-                curriedMemberArities: state.curriedMemberArities,
-                curriedStaticMemberArities: state.curriedStaticMemberArities
-            )
+            memberReferences: state.memberReferences()
         )
         return UsageScanResult(
             usage: usage,
@@ -762,7 +766,7 @@ enum UsageControlScanner {
             } else {
                 isSameType = items.count == 1 && (items[0].isSelfKeyword || state.sameTypes.contains(items[0].name))
                 for item in items where !item.isSelfKeyword {
-                    state.markIdentifierRead(item.name)
+                    state.markIdentifierRead(item.name, isEscaped: item.isEscaped)
                 }
             }
             return items.map { ($0.name, $0.line, isSameType, $0.isSelfKeyword) }

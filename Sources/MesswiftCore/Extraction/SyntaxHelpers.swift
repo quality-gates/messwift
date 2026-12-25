@@ -159,6 +159,7 @@ struct PatternBindingName {
     let name: String
     let line: Int
     let isSelfKeyword: Bool
+    let isEscaped: Bool
 }
 
 enum PatternNameExtractor {
@@ -191,7 +192,8 @@ enum PatternNameExtractor {
                     PatternBindingName(
                         name: name,
                         line: SyntaxHelpers.line(of: ident.identifier, converter: converter),
-                        isSelfKeyword: raw == "self"
+                        isSelfKeyword: raw == "self",
+                        isEscaped: raw.hasPrefix("`")
                     )
                 )
             }

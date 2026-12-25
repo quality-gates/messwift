@@ -291,34 +291,72 @@ public struct FunctionFacts: Sendable, Hashable {
     }
 }
 
+public struct LocalTypeScope: Sendable, Hashable {
+    public let declarationRange: Range<Int>
+    public let enclosingBlockRange: Range<Int>
+
+    public init(declarationRange: Range<Int>, enclosingBlockRange: Range<Int>) {
+        self.declarationRange = declarationRange
+        self.enclosingBlockRange = enclosingBlockRange
+    }
+}
+
 public struct TypeMemberReferences: Sendable, Hashable {
     public let readMemberNames: Set<String>
     public let calledMemberNames: Set<String>
     public let calledMemberArities: [String: Set<Int>]
     public let curriedMemberArities: [String: Set<Int>]
     public let curriedStaticMemberArities: [String: Set<Int>]
-    public let initializerReadMemberNames: Set<String>
-    public let initializerCalledMemberNames: Set<String>
-    public let initializerCalledMemberArities: [String: Set<Int>]
 
     public init(
         readMemberNames: Set<String> = [],
         calledMemberNames: Set<String> = [],
         calledMemberArities: [String: Set<Int>] = [:],
         curriedMemberArities: [String: Set<Int>] = [:],
-        curriedStaticMemberArities: [String: Set<Int>] = [:],
-        initializerReadMemberNames: Set<String> = [],
-        initializerCalledMemberNames: Set<String> = [],
-        initializerCalledMemberArities: [String: Set<Int>] = [:]
+        curriedStaticMemberArities: [String: Set<Int>] = [:]
     ) {
         self.readMemberNames = readMemberNames
         self.calledMemberNames = calledMemberNames
         self.calledMemberArities = calledMemberArities
         self.curriedMemberArities = curriedMemberArities
         self.curriedStaticMemberArities = curriedStaticMemberArities
-        self.initializerReadMemberNames = initializerReadMemberNames
-        self.initializerCalledMemberNames = initializerCalledMemberNames
-        self.initializerCalledMemberArities = initializerCalledMemberArities
+    }
+
+    public func merging(_ other: TypeMemberReferences) -> TypeMemberReferences {
+        TypeMemberReferences(
+            readMemberNames: readMemberNames.union(other.readMemberNames),
+            calledMemberNames: calledMemberNames.union(other.calledMemberNames),
+            calledMemberArities: Self.mergeArities(calledMemberArities, other.calledMemberArities),
+            curriedMemberArities: Self.mergeArities(curriedMemberArities, other.curriedMemberArities),
+            curriedStaticMemberArities: Self.mergeArities(curriedStaticMemberArities, other.curriedStaticMemberArities)
+        )
+    }
+
+    private static func mergeArities(
+        _ lhs: [String: Set<Int>],
+        _ rhs: [String: Set<Int>]
+    ) -> [String: Set<Int>] {
+        var merged = lhs
+        for (name, arities) in rhs {
+            merged[name, default: []].formUnion(arities)
+        }
+        return merged
+    }
+}
+
+public struct TypeReferenceSummary: Sendable, Hashable {
+    public let readMemberNames: Set<String>
+    public let calledMemberNames: Set<String>
+    public let initializerReferences: TypeMemberReferences
+
+    public init(
+        readMemberNames: Set<String> = [],
+        calledMemberNames: Set<String> = [],
+        initializerReferences: TypeMemberReferences = TypeMemberReferences()
+    ) {
+        self.readMemberNames = readMemberNames
+        self.calledMemberNames = calledMemberNames
+        self.initializerReferences = initializerReferences
     }
 }
 
@@ -333,9 +371,7 @@ public struct TypeMembers: Sendable, Hashable {
     public let conformsToSynthesizedProtocol: Bool
     public let readMemberNames: Set<String>
     public let calledMemberNames: Set<String>
-    public let initializerReadMemberNames: Set<String>
-    public let initializerCalledMemberNames: Set<String>
-    public let initializerCalledMemberArities: [String: Set<Int>]
+    public let initializerReferences: TypeMemberReferences
 
     public init(
         fields: [FieldFacts] = [],
@@ -346,7 +382,7 @@ public struct TypeMembers: Sendable, Hashable {
         inheritedTypes: Set<String> = [],
         genericParameterNames: Set<String> = [],
         conformsToSynthesizedProtocol: Bool = false,
-        references: TypeMemberReferences = TypeMemberReferences()
+        references: TypeReferenceSummary = TypeReferenceSummary()
     ) {
         self.fields = fields
         self.methods = methods
@@ -358,9 +394,7 @@ public struct TypeMembers: Sendable, Hashable {
         self.conformsToSynthesizedProtocol = conformsToSynthesizedProtocol
         self.readMemberNames = references.readMemberNames
         self.calledMemberNames = references.calledMemberNames
-        self.initializerReadMemberNames = references.initializerReadMemberNames
-        self.initializerCalledMemberNames = references.initializerCalledMemberNames
-        self.initializerCalledMemberArities = references.initializerCalledMemberArities
+        self.initializerReferences = references.initializerReferences
     }
 }
 
@@ -371,6 +405,7 @@ public struct TypeFragment: Sendable, Hashable {
     public let isExtension: Bool
     public let access: AccessLevel
     public let span: SourceSpan
+    public let localTypeScope: LocalTypeScope?
     private let members: TypeMembers
 
     public var fields: [FieldFacts] { members.fields }
@@ -383,9 +418,7 @@ public struct TypeFragment: Sendable, Hashable {
     public var conformsToSynthesizedProtocol: Bool { members.conformsToSynthesizedProtocol }
     public var readMemberNames: Set<String> { members.readMemberNames }
     public var calledMemberNames: Set<String> { members.calledMemberNames }
-    public var initializerReadMemberNames: Set<String> { members.initializerReadMemberNames }
-    public var initializerCalledMemberNames: Set<String> { members.initializerCalledMemberNames }
-    public var initializerCalledMemberArities: [String: Set<Int>] { members.initializerCalledMemberArities }
+    public var initializerReferences: TypeMemberReferences { members.initializerReferences }
 
     public init(
         key: TypeKey,
@@ -394,7 +427,8 @@ public struct TypeFragment: Sendable, Hashable {
         isExtension: Bool,
         access: AccessLevel,
         span: SourceSpan,
-        members: TypeMembers = TypeMembers()
+        members: TypeMembers = TypeMembers(),
+        localTypeScope: LocalTypeScope? = nil
     ) {
         self.key = key
         self.name = name
@@ -402,6 +436,7 @@ public struct TypeFragment: Sendable, Hashable {
         self.isExtension = isExtension
         self.access = access
         self.span = span
+        self.localTypeScope = localTypeScope
         self.members = members
     }
 }
@@ -413,6 +448,7 @@ public struct TypeFacts: Sendable, Hashable {
     public let access: AccessLevel
     public let primarySpan: SourceSpan
     public let allSpans: [SourceSpan]
+    public let localTypeScope: LocalTypeScope?
     private let members: TypeMembers
 
     public var fields: [FieldFacts] { members.fields }
@@ -425,9 +461,7 @@ public struct TypeFacts: Sendable, Hashable {
     public var conformsToSynthesizedProtocol: Bool { members.conformsToSynthesizedProtocol }
     public var readMemberNames: Set<String> { members.readMemberNames }
     public var calledMemberNames: Set<String> { members.calledMemberNames }
-    public var initializerReadMemberNames: Set<String> { members.initializerReadMemberNames }
-    public var initializerCalledMemberNames: Set<String> { members.initializerCalledMemberNames }
-    public var initializerCalledMemberArities: [String: Set<Int>] { members.initializerCalledMemberArities }
+    public var initializerReferences: TypeMemberReferences { members.initializerReferences }
 
     public init(
         key: TypeKey,
@@ -436,7 +470,8 @@ public struct TypeFacts: Sendable, Hashable {
         access: AccessLevel,
         primarySpan: SourceSpan,
         allSpans: [SourceSpan],
-        members: TypeMembers = TypeMembers()
+        members: TypeMembers = TypeMembers(),
+        localTypeScope: LocalTypeScope? = nil
     ) {
         self.key = key
         self.name = name
@@ -444,6 +479,7 @@ public struct TypeFacts: Sendable, Hashable {
         self.access = access
         self.primarySpan = primarySpan
         self.allSpans = allSpans
+        self.localTypeScope = localTypeScope
         self.members = members
     }
 }

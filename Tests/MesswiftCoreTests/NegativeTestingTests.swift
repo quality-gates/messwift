@@ -327,9 +327,20 @@ private func makeNegTempDir() throws -> URL {
                 inTypeSetter()
             }
         }
+
+        var print: (Int) -> Void {
+            get { { _ in } }
+            set {
+                _ = newValue
+                func inOwnPropertySetter() { print(1) }
+                inOwnPropertySetter()
+            }
+        }
     }
 
-    func localSetterHost() {
+    func localSetterAndBindingOrderHost(_ cb: @escaping (Int) -> Void) {
+        let print = cb, chained = { func inSecondBinding() { print(1) }; inSecondBinding(); return 0 }()
+        _ = chained
         var hook: (Int) -> Void {
             get { { _ in } }
             set(print) {
@@ -339,6 +350,26 @@ private func makeNegTempDir() throws -> URL {
         }
         hook = { _ in }
         _ = hook
+    }
+
+    func localComputedSelfShadow(_ cb: @escaping (Int) -> Void) {
+        var print: (Int) -> Void {
+            get { cb }
+            set {
+                _ = newValue
+                func inLocalOwnSetter() { print(1) }
+                inLocalOwnSetter()
+            }
+        }
+        print = cb
+        _ = print
+    }
+
+    func forSequencePrints(_ cb: @escaping (Int) -> Void) {
+        for print in ({ func inForSeq() { print(1) }; inForSeq(); return [cb] }()) {
+            func inForBody() { print(2) }
+            inForBody()
+        }
     }
 
     private struct PrivateLogger {
@@ -359,8 +390,12 @@ private func makeNegTempDir() throws -> URL {
         rules: loaded.rules
     )
     #expect(report.errors.isEmpty)
-    #expect(report.violations.map(\.rule) == ["DevelopmentCodeFragment", "DevelopmentCodeFragment"])
-    #expect(report.violations.map(\.beginLine) == [5, 18])
+    #expect(report.violations.map(\.rule) == [
+        "DevelopmentCodeFragment",
+        "DevelopmentCodeFragment",
+        "DevelopmentCodeFragment",
+    ])
+    #expect(report.violations.map(\.beginLine) == [5, 18, 78])
 
     let unshadowedSetterSource = """
     struct UnshadowedSetterHost {
@@ -485,6 +520,16 @@ private func makeNegTempDir() throws -> URL {
             Self.make(1)()
         }
     }
+
+    struct InitializerCurriedTarget {
+        private static func ping() -> () -> Int { { 0 } }
+        private static func ping(_ x: Int) -> () -> Int { { x } }
+        static let staticValue = InitializerCurriedTarget.ping(1)()
+
+        private func inst() -> Int { 0 }
+        private func inst(_ x: Int) -> Int { x }
+        let instValue = Self.inst(InitializerCurriedTarget())()
+    }
     """
 
     let loaded = try RulesetLoader.load(spec: "unusedcode")
@@ -498,6 +543,54 @@ private func makeNegTempDir() throws -> URL {
         "FileCurriedTarget.make@5",
         "IntraCurriedTarget.ping@16",
         "IntraCurriedTarget.make@18",
+        "InitializerCurriedTarget.ping@28",
+        "InitializerCurriedTarget.inst@33",
+    ])
+}
+
+@Test func siblingLocalTypesDoNotSuppressEachOthersUnusedPrivateMethods() throws {
+    let source = """
+    func firstSibling() {
+        struct Local {
+            private static func ping() {}
+            struct Inner {
+                func run() { Local.ping() }
+            }
+        }
+        Local.Inner().run()
+    }
+
+    func secondSibling() {
+        struct Local {
+            private static func ping() {}
+        }
+        _ = Local.self
+    }
+
+    func thirdSibling() {
+        struct Local {
+            fileprivate static func pong() {}
+        }
+        Local.pong()
+    }
+
+    func fourthSibling() {
+        struct Local {
+            fileprivate static func pong() {}
+        }
+        _ = Local.self
+    }
+    """
+
+    let loaded = try RulesetLoader.load(spec: "unusedcode")
+    let report = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/SiblingLocalTypes.swift", source: source)],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.map { "\($0.typeName).\($0.methodName)@\($0.beginLine)" } == [
+        "Local.ping@13",
+        "Local.pong@27",
     ])
 }
 
@@ -512,6 +605,10 @@ private func makeNegTempDir() throws -> URL {
 
         static func touchEscapedSelf(_ `self`: inout MutableBox) {
             `self`.count = 1
+        }
+
+        static func touchUnescapedShadowedSelf(_ `self`: inout MutableBox) {
+            self.count = 1
         }
 
         func readShadowedSelf(_ `self`: Int) -> Int {
@@ -532,6 +629,14 @@ private func makeNegTempDir() throws -> URL {
                 guard let self else { return 0 }
                 return self.live
             }
+        }
+    }
+
+    struct EscapedOptionalShorthandHost {
+        private let `_`: Int? = 2
+        func read() -> Int {
+            guard let `_` else { return 0 }
+            return `_`
         }
     }
 
@@ -559,11 +664,11 @@ private func makeNegTempDir() throws -> URL {
     #expect(report.violations.filter { $0.rule == "GlobalVariable" }.isEmpty)
     #expect(report.violations.map { "\($0.rule)@\($0.beginLine):\($0.description)" } == [
         "UnusedPrivateField@6:Avoid unused private fields such as '_'.",
-        "UnusedFormalParameter@16:Avoid unused parameters such as '_'.",
-        "UnusedFormalParameter@16:Avoid unused parameters such as 'self'.",
-        "UnusedLocalVariable@21:Avoid unused local variables such as 'self'.",
-        "UnusedLocalVariable@22:Avoid unused local variables such as '_'.",
-        "UnusedPrivateMethod@34:Avoid unused private methods such as '_'.",
+        "UnusedFormalParameter@20:Avoid unused parameters such as '_'.",
+        "UnusedFormalParameter@20:Avoid unused parameters such as 'self'.",
+        "UnusedLocalVariable@25:Avoid unused local variables such as 'self'.",
+        "UnusedLocalVariable@26:Avoid unused local variables such as '_'.",
+        "UnusedPrivateMethod@46:Avoid unused private methods such as '_'.",
     ])
 }
 

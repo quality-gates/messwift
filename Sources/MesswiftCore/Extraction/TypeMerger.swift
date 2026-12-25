@@ -165,9 +165,7 @@ public enum TypeMerger {
         var genericParameterNames = inheritedGenerics
         var readMemberNames: Set<String> = []
         var calledMemberNames: Set<String> = []
-        var initializerReadMemberNames: Set<String> = []
-        var initializerCalledMemberNames: Set<String> = []
-        var initializerCalledMemberArities: [String: Set<Int>] = [:]
+        var initializerReferences = TypeMemberReferences()
         var synthesized = false
 
         for fragment in fragments {
@@ -180,11 +178,7 @@ public enum TypeMerger {
             genericParameterNames.formUnion(fragment.genericParameterNames)
             readMemberNames.formUnion(fragment.readMemberNames)
             calledMemberNames.formUnion(fragment.calledMemberNames)
-            initializerReadMemberNames.formUnion(fragment.initializerReadMemberNames)
-            initializerCalledMemberNames.formUnion(fragment.initializerCalledMemberNames)
-            for (name, arities) in fragment.initializerCalledMemberArities {
-                initializerCalledMemberArities[name, default: []].formUnion(arities)
-            }
+            initializerReferences = initializerReferences.merging(fragment.initializerReferences)
             synthesized = synthesized || fragment.conformsToSynthesizedProtocol
         }
 
@@ -220,14 +214,13 @@ public enum TypeMerger {
                 inheritedTypes: inheritedTypes,
                 genericParameterNames: genericParameterNames,
                 conformsToSynthesizedProtocol: synthesized,
-                references: TypeMemberReferences(
+                references: TypeReferenceSummary(
                     readMemberNames: readMemberNames,
                     calledMemberNames: calledMemberNames,
-                    initializerReadMemberNames: initializerReadMemberNames,
-                    initializerCalledMemberNames: initializerCalledMemberNames,
-                    initializerCalledMemberArities: initializerCalledMemberArities
+                    initializerReferences: initializerReferences
                 )
-            )
+            ),
+            localTypeScope: primary.localTypeScope
         )
     }
 

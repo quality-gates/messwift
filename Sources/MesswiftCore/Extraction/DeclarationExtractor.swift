@@ -309,9 +309,7 @@ struct TypeMemberAccumulator {
     var subscriptAccessLevels: [AccessLevel] = []
     var readMemberNames: Set<String> = []
     var calledMemberNames: Set<String> = []
-    var initializerReadMemberNames: Set<String> = []
-    var initializerCalledMemberNames: Set<String> = []
-    var initializerCalledMemberArities: [String: Set<Int>] = [:]
+    var initializerReferences = TypeMemberReferences()
 }
 
 enum TypeFragmentBuilder {
@@ -320,12 +318,14 @@ enum TypeFragmentBuilder {
         let defaultAccess: AccessLevel
         let genericParams: Set<String>
         let localScopeID: String?
+        let localTypeScope: LocalTypeScope?
     }
 
     static func build(
         header: TypeHeader,
         enclosingGenericParams: Set<String> = [],
         localScopeID: String? = nil,
+        localTypeScope: LocalTypeScope? = nil,
         context: ExtractionContext,
         accumulator: inout DeclarationAccumulator
     ) {
@@ -355,7 +355,8 @@ enum TypeFragmentBuilder {
             ownerKey: key,
             defaultAccess: defaultAccess,
             genericParams: genericParameterNames,
-            localScopeID: localScopeID
+            localScopeID: localScopeID,
+            localTypeScope: localTypeScope
         )
 
         var members = TypeMemberAccumulator()
@@ -383,14 +384,13 @@ enum TypeFragmentBuilder {
                 inheritedTypes: inherited,
                 genericParameterNames: genericParameterNames,
                 conformsToSynthesizedProtocol: synthesized,
-                references: TypeMemberReferences(
+                references: TypeReferenceSummary(
                     readMemberNames: members.readMemberNames,
                     calledMemberNames: members.calledMemberNames,
-                    initializerReadMemberNames: members.initializerReadMemberNames,
-                    initializerCalledMemberNames: members.initializerCalledMemberNames,
-                    initializerCalledMemberArities: members.initializerCalledMemberArities
+                    initializerReferences: members.initializerReferences
                 )
-            )
+            ),
+            localTypeScope: localTypeScope
         )
         accumulator.typeFragments.append(fragment)
     }
@@ -444,17 +444,26 @@ enum TypeFragmentBuilder {
             parentPrefix: scope.ownerKey.qualifiedName,
             context: context
         ) {
+            let nestedLocalScope: LocalTypeScope? = scope.localTypeScope.map { parentScope in
+                let start = decl.positionAfterSkippingLeadingTrivia.utf8Offset
+                let end = decl.endPositionBeforeTrailingTrivia.utf8Offset
+                return LocalTypeScope(
+                    declarationRange: start..<max(start, end),
+                    enclosingBlockRange: parentScope.enclosingBlockRange
+                )
+            }
             build(
                 header: nested,
                 enclosingGenericParams: scope.genericParams,
                 localScopeID: scope.localScopeID,
+                localTypeScope: nestedLocalScope,
                 context: context,
                 accumulator: &accumulator
             )
             return
         }
         if let variable = decl.as(VariableDeclSyntax.self) {
-            extractProperty(
+            PropertyMemberExtractor.extract(
                 variable,
                 ownerKey: scope.ownerKey,
                 defaultAccess: scope.defaultAccess,
@@ -481,127 +490,6 @@ enum TypeFragmentBuilder {
             members: &members,
             accumulator: &accumulator
         )
-    }
-
-    private static func extractProperty(
-        _ variable: VariableDeclSyntax,
-        ownerKey: TypeKey,
-        defaultAccess: AccessLevel,
-        context: ExtractionContext,
-        members: inout TypeMemberAccumulator,
-        accumulator: inout DeclarationAccumulator
-    ) {
-        let isMutable = variable.bindingSpecifier.tokenKind == .keyword(.var)
-        let isStatic = SyntaxHelpers.isStatic(variable.modifiers)
-        let isOverride = SyntaxHelpers.isOverride(variable.modifiers)
-        let hasPropertyWrapper = SyntaxHelpers.hasPropertyWrapperAttribute(variable.attributes)
-        let access = SyntaxHelpers.accessLevel(from: variable.modifiers, defaultAccess: defaultAccess)
-
-        for binding in variable.bindings {
-            let isStored = DeclarationExtractor.isStoredBinding(binding)
-            let isCallable = isStored && TypeAliasExtractor.isCallableBinding(binding)
-            let typeName = isStored
-                ? binding.typeAnnotation.flatMap { TypeAliasExtractor.namedType(from: $0.type) }
-                : nil
-            let flags = FieldFlags.make(
-                isStatic: isStatic,
-                isMutable: isMutable,
-                isStored: isStored,
-                isCallable: isCallable,
-                hasPropertyWrapper: hasPropertyWrapper
-            )
-            let names = PatternNameExtractor.names(from: binding.pattern, converter: context.converter)
-            for (name, line) in names {
-                members.fields.append(
-                    FieldFacts(
-                        name: name,
-                        line: line,
-                        access: access,
-                        flags: flags,
-                        file: context.path,
-                        typeName: typeName
-                    )
-                )
-                if isStatic && isMutable && isStored {
-                    accumulator.globals.append(
-                        GlobalVarFacts(
-                            name: name,
-                            ownerType: ownerKey.qualifiedName,
-                            line: line,
-                            isStatic: true
-                        )
-                    )
-                }
-            }
-            scanPropertyBinding(
-                binding,
-                propertyName: names.first?.0 ?? "_",
-                ownerKey: ownerKey,
-                signature: FunctionSignatureFacts(
-                    access: access,
-                    isStatic: isStatic,
-                    isOverride: isOverride,
-                    hasBody: true,
-                    returnCount: 0,
-                    parameters: []
-                ),
-                context: context,
-                members: &members,
-                accumulator: &accumulator
-            )
-        }
-    }
-
-    private static func scanPropertyBinding(
-        _ binding: PatternBindingSyntax,
-        propertyName: String,
-        ownerKey: TypeKey,
-        signature: FunctionSignatureFacts,
-        context: ExtractionContext,
-        members: inout TypeMemberAccumulator,
-        accumulator: inout DeclarationAccumulator
-    ) {
-        if let initializer = binding.initializer?.value {
-            var state = UsageScopeState(
-                ownerType: ownerKey.qualifiedName,
-                parameters: [],
-                converter: context.converter
-            )
-            UsageExprScanner.scanRead(initializer, state: &state)
-            members.readMemberNames.formUnion(state.readMemberNames)
-            members.calledMemberNames.formUnion(state.calledMemberNames)
-            members.initializerReadMemberNames.formUnion(state.readMemberNames)
-            members.initializerCalledMemberNames.formUnion(state.calledMemberNames)
-            for (name, arities) in state.calledMemberArities {
-                members.initializerCalledMemberArities[name, default: []].formUnion(arities)
-            }
-        }
-        if let accessorBlock = binding.accessorBlock, CallableFinalizer.hasAccessorBody(accessorBlock) {
-            let descriptor = CallableDescriptor(
-                name: propertyName,
-                ownerKey: ownerKey,
-                kind: .accessor,
-                span: SyntaxHelpers.span(for: binding, context: context),
-                signature: signature,
-                recursionName: nil
-            )
-            let results = CallableFinalizer.finalizeAccessors(
-                descriptor: descriptor,
-                accessorBlock: accessorBlock,
-                context: context
-            )
-            for (facts, usageResult) in results {
-                members.propertyAccessors.append(facts)
-                members.readMemberNames.formUnion(usageResult.readMemberNames)
-                members.calledMemberNames.formUnion(usageResult.calledMemberNames)
-            }
-            NestedDeclarationExtractor.extract(
-                from: accessorBlock,
-                enclosingOwnerKey: ownerKey,
-                context: context,
-                accumulator: &accumulator
-            )
-        }
     }
 
     private static func extractCallableMember(
@@ -692,6 +580,126 @@ enum TypeFragmentBuilder {
             members.methods.append(facts)
             members.readMemberNames.formUnion(usageResult.readMemberNames)
             members.calledMemberNames.formUnion(usageResult.calledMemberNames)
+        }
+    }
+}
+
+private enum PropertyMemberExtractor {
+    static func extract(
+        _ variable: VariableDeclSyntax,
+        ownerKey: TypeKey,
+        defaultAccess: AccessLevel,
+        context: ExtractionContext,
+        members: inout TypeMemberAccumulator,
+        accumulator: inout DeclarationAccumulator
+    ) {
+        let isMutable = variable.bindingSpecifier.tokenKind == .keyword(.var)
+        let isStatic = SyntaxHelpers.isStatic(variable.modifiers)
+        let isOverride = SyntaxHelpers.isOverride(variable.modifiers)
+        let hasPropertyWrapper = SyntaxHelpers.hasPropertyWrapperAttribute(variable.attributes)
+        let access = SyntaxHelpers.accessLevel(from: variable.modifiers, defaultAccess: defaultAccess)
+
+        for binding in variable.bindings {
+            let isStored = DeclarationExtractor.isStoredBinding(binding)
+            let isCallable = TypeAliasExtractor.isCallableBinding(binding)
+            let typeName = binding.typeAnnotation.flatMap { TypeAliasExtractor.namedType(from: $0.type) }
+            let flags = FieldFlags.make(
+                isStatic: isStatic,
+                isMutable: isMutable,
+                isStored: isStored,
+                isCallable: isCallable,
+                hasPropertyWrapper: hasPropertyWrapper
+            )
+            let names = PatternNameExtractor.names(from: binding.pattern, converter: context.converter)
+            for (name, line) in names {
+                members.fields.append(
+                    FieldFacts(
+                        name: name,
+                        line: line,
+                        access: access,
+                        flags: flags,
+                        file: context.path,
+                        typeName: typeName
+                    )
+                )
+                if isStatic && isMutable && isStored {
+                    accumulator.globals.append(
+                        GlobalVarFacts(
+                            name: name,
+                            ownerType: ownerKey.qualifiedName,
+                            line: line,
+                            isStatic: true
+                        )
+                    )
+                }
+            }
+            scanPropertyBinding(
+                binding,
+                propertyNames: names.map(\.0),
+                ownerKey: ownerKey,
+                signature: FunctionSignatureFacts(
+                    access: access,
+                    isStatic: isStatic,
+                    isOverride: isOverride,
+                    hasBody: true,
+                    returnCount: 0,
+                    parameters: []
+                ),
+                context: context,
+                members: &members,
+                accumulator: &accumulator
+            )
+        }
+    }
+
+    private static func scanPropertyBinding(
+        _ binding: PatternBindingSyntax,
+        propertyNames: [String],
+        ownerKey: TypeKey,
+        signature: FunctionSignatureFacts,
+        context: ExtractionContext,
+        members: inout TypeMemberAccumulator,
+        accumulator: inout DeclarationAccumulator
+    ) {
+        let propertyName = propertyNames.first ?? "_"
+        if let initializer = binding.initializer?.value {
+            var state = UsageScopeState(
+                ownerType: ownerKey.qualifiedName,
+                parameters: [],
+                converter: context.converter
+            )
+            UsageExprScanner.scanRead(initializer, state: &state)
+            let refs = state.memberReferences()
+            members.readMemberNames.formUnion(refs.readMemberNames)
+            members.calledMemberNames.formUnion(refs.calledMemberNames)
+            members.initializerReferences = members.initializerReferences.merging(refs)
+        }
+        if let accessorBlock = binding.accessorBlock, CallableFinalizer.hasAccessorBody(accessorBlock) {
+            let descriptor = CallableDescriptor(
+                name: propertyName,
+                ownerKey: ownerKey,
+                kind: .accessor,
+                span: SyntaxHelpers.span(for: binding, context: context),
+                signature: signature,
+                recursionName: nil
+            )
+            let results = CallableFinalizer.finalizeAccessors(
+                descriptor: descriptor,
+                accessorBlock: accessorBlock,
+                context: context
+            )
+            for (facts, usageResult) in results {
+                members.propertyAccessors.append(facts)
+                members.readMemberNames.formUnion(usageResult.readMemberNames)
+                members.calledMemberNames.formUnion(usageResult.calledMemberNames)
+            }
+            NestedDeclarationExtractor.extract(
+                from: accessorBlock,
+                enclosingOwnerKey: ownerKey,
+                enclosingShadows: Set(propertyNames),
+                context: context,
+                accumulator: &accumulator
+            )
         }
     }
 }
