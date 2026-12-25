@@ -584,7 +584,8 @@ private enum BlockLocalScopeHoister {
 enum ReceiverTypeExtractor {
     static func fieldType(_ binding: PatternBindingSyntax) -> String? {
         if let type = binding.typeAnnotation?.type { return typeName(from: type) }
-        guard let call = binding.initializer?.value.as(FunctionCallExprSyntax.self) else { return nil }
+        guard let value = binding.initializer?.value,
+              let call = ReceiverOriginResolver.unwrapReceiver(value).as(FunctionCallExprSyntax.self) else { return nil }
         return constructedTypePrefix(of: call.calledExpression)
     }
 
@@ -1001,7 +1002,8 @@ private enum ReceiverOriginResolver {
 
 private enum CallDispatchResolver {
     static func receiverHint(_ base: ExprSyntax?, scope: FileWalkScope) -> ReceiverHint? {
-        guard let base else { return .implicitMember }
+        guard let expression = base else { return .implicitMember }
+        let base = ReceiverOriginResolver.unwrapReceiver(expression)
         guard let owner = scope.enclosingType else { return nil }
         if let ref = base.as(DeclReferenceExprSyntax.self) {
             let name = SyntaxHelpers.normalizedIdentifier(ref.baseName.text)

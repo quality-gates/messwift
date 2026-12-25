@@ -594,6 +594,7 @@ private struct InheritedCallIndex {
     func hasCaller(of method: FunctionFacts, on owner: TypeFacts, ownership: TypeOwnershipResolver) -> Bool {
         (callersByFile[method.span.file]?[method.name] ?? []).contains { caller in
             let isNested = caller.type.name.hasPrefix("\(owner.name).")
+            if isNested && caller.type.methods.contains(where: { $0.name == method.name }) { return false }
             guard caller.type.key != owner.key,
                   (isNested && method.signature.isStatic)
                     || (method.signature.access == .fileprivate
@@ -612,10 +613,14 @@ private struct InheritedCallIndex {
 }
 
 private struct PrivateFieldSiteLookup {
+    private let localTypesByFile: [String: [TypeFacts]]
     private let sitesByFile: [String: [String: Set<CallSiteFact>]]
     private let ownership: TypeOwnershipResolver
 
     init(project: ProjectFacts) {
+        self.localTypesByFile = Dictionary(grouping: project.types.filter { $0.localTypeScope != nil }) {
+            $0.primarySpan.file
+        }
         self.sitesByFile = Dictionary(
             project.files.map { ($0.path, $0.referencedMemberSites) },
             uniquingKeysWith: { first, _ in first }
@@ -627,10 +632,12 @@ private struct PrivateFieldSiteLookup {
         guard let sites = sitesByFile[file]?[name], let ranges = owner.declarationRangesByFile[file] else {
             return false
         }
+        let shadows = SiteMatchContext.shadowedLocalRanges(for: owner, inFile: file, in: localTypesByFile[file] ?? [])
         return sites.contains { site in
             (field.isCallable || site.callSignature == nil)
                 && (field.isStatic || site.receiverHint != .implicitMember)
                 && ranges.contains { $0.contains(site.offset) }
+                && !ShadowedRangeFilter.isExcluded(site, shadowedRanges: shadows)
                 && !ReceiverCompatibilityChecker.isMismatchedExplicitReceiver(
                     site,
                     file: file,

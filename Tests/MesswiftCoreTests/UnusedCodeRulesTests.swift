@@ -1324,8 +1324,12 @@ private func analyzeUnusedMulti(
         private func unknown() {}
         let other: Other
         let items: [Int]
+        let maybe: Other?
         func read() -> Int {
-            items.count + other.count + self.other.helper() + other[keyPath: \Other.value]
+            items.count + (other).count + (self.other).helper() + other[keyPath: \Other.value]
+        }
+        func optional() -> Int {
+            (maybe?.count ?? 0) + (self.maybe?.helper() ?? 0)
         }
         func status() -> Status { .unknown }
     }
@@ -1334,4 +1338,26 @@ private func analyzeUnusedMulti(
     let methods = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateMethod")
     #expect(fields.map(\.beginLine) == [4, 5])
     #expect(methods.map(\.methodName) == ["helper", "unknown"])
+}
+
+@Test func shadowedNamesDoNotRescueUnusedOuterMembers() throws {
+    let source = """
+    struct Outer {
+        private let value = 1
+        private static func helper() { helper() }
+        struct Inner {
+            func helper() {}
+            func run() { self.helper() }
+        }
+        func read() -> Int {
+            struct Outer { let value = 0 }
+            let local = Outer()
+            return local.value
+        }
+    }
+    """
+    let fields = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateField")
+    let methods = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateMethod")
+    #expect(fields.map(\.beginLine) == [2])
+    #expect(methods.map(\.beginLine) == [3])
 }
