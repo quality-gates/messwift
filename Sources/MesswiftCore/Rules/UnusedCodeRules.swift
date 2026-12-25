@@ -302,9 +302,15 @@ private struct TypeOwnershipResolver {
         }
     }
 
-    func shadows(_ name: String, in type: TypeFacts) -> Bool {
+    func shadows(_ name: String, in type: TypeFacts, file: String) -> Bool {
         func declaresMember(_ candidate: TypeFacts) -> Bool {
-            candidate.methods.contains { $0.name == name } || candidate.fields.contains { $0.name == name }
+            func visible(_ access: AccessLevel, _ declarationFile: String) -> Bool {
+                guard access.isPrivateSurface else { return true }
+                guard file == declarationFile else { return false }
+                return access == .fileprivate || type.key == candidate.key || type.name.hasPrefix("\(candidate.name).")
+            }
+            return candidate.methods.contains { $0.name == name && visible($0.signature.access, $0.span.file) }
+                || candidate.fields.contains { $0.name == name && visible($0.access, $0.file) }
         }
         return declaresMember(type) || hasAncestor(of: type, module: type.key.module) { ancestor, _ in
             ancestor.map(declaresMember) ?? false
@@ -608,7 +614,7 @@ private struct InheritedCallIndex {
     func hasCaller(of method: FunctionFacts, on owner: TypeFacts, ownership: TypeOwnershipResolver) -> Bool {
         (callersByFile[method.span.file]?[method.name] ?? []).contains { caller in
             let isNested = caller.type.name.hasPrefix("\(owner.name).")
-            if isNested && ownership.shadows(method.name, in: caller.type) { return false }
+            if isNested && ownership.shadows(method.name, in: caller.type, file: method.span.file) { return false }
             guard caller.type.key != owner.key,
                   (isNested && method.signature.isStatic)
                     || (method.signature.access == .fileprivate

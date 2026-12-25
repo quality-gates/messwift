@@ -1447,3 +1447,29 @@ private func analyzeUnusedMulti(
     ], ruleName: "UnusedPrivateMethod")
     #expect(results.isEmpty)
 }
+
+@Test func onlyVisibleInheritedNamesShadowOuterStaticCalls() throws {
+    func unused(_ member: String, call: String, separateFile: Bool = false) throws -> [String] {
+        let base = "class Base { \(member); func invoke() { h() } }"
+        let outer = """
+        class Mid: Base {}
+        struct Outer {
+            private static func h(_ x: Int) { _ = x }
+            class Inner: Mid { func go() { \(call) } }
+        }
+        """
+        var sources = [(path: "Sources/Demo/Outer.swift", source: outer)]
+        if separateFile {
+            sources.append((path: "Sources/Demo/Base.swift", source: base))
+        } else {
+            sources[0].source = base + "\n" + outer
+        }
+        return try analyzeUnusedMulti(sources, ruleName: "UnusedPrivateMethod").map(\.typeName)
+    }
+    for member in ["func h() {}", "let h: () -> Void = {}"] {
+        #expect(try unused("private " + member, call: "h(1)").isEmpty)
+        #expect(try unused("fileprivate " + member, call: "h(1)", separateFile: true).isEmpty)
+        #expect(try unused("fileprivate " + member, call: "h()") == ["Outer"])
+        #expect(try unused(member, call: "h()", separateFile: true) == ["Outer"])
+    }
+}
