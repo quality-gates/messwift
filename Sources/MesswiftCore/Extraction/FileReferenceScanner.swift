@@ -10,10 +10,15 @@ struct FileReferenceSummary {
     var typeQualifiedCallSites: [String: Set<CallSiteFact>] = [:]
 }
 
+struct ReceiverTypeBinding: Sendable, Hashable {
+    let typeRoot: String
+    let originOffset: Int
+}
+
 struct FileWalkScope {
     var enclosingType: String?
     var selfShadowed = false
-    var localBindingOffsets: [String: Int] = [:]
+    var localTypeBindings: [String: ReceiverTypeBinding] = [:]
 }
 
 enum FileReferenceScanner {
@@ -137,13 +142,13 @@ enum FileReferenceScanner {
     private static func updatedScope(for node: Syntax, current: FileWalkScope) -> FileWalkScope {
         if let typeName = declaredTypeName(of: node) {
             let qualified = current.enclosingType.map { "\($0).\(typeName)" } ?? typeName
-            return FileWalkScope(enclosingType: qualified, selfShadowed: false, localBindingOffsets: [:])
+            return FileWalkScope(enclosingType: qualified, selfShadowed: false, localTypeBindings: [:])
         }
         var next = current
         if !next.selfShadowed, SelfShadowScanner.nodeShadowsSelf(node) {
             next.selfShadowed = true
         }
-        ReceiverOriginResolver.recordNodeBindingOffsets(from: node, into: &next.localBindingOffsets)
+        ReceiverOriginResolver.recordNodeBindings(from: node, into: &next.localTypeBindings)
         return next
     }
 
@@ -204,8 +209,11 @@ private enum FileScopeWalker {
                 continue
             }
             FileReferenceScanner.walk(Syntax(item), scope: current, into: &summary)
-            if guardItemShadowsSelf(item) {
-                current.selfShadowed = true
+            if case .stmt(let stmt) = item.item, let guardStmt = stmt.as(GuardStmtSyntax.self) {
+                if SelfShadowScanner.conditionsBindEscapedSelf(guardStmt.conditions) {
+                    current.selfShadowed = true
+                }
+                ReceiverOriginResolver.recordGuardBindings(guardStmt, into: &current)
             }
         }
     }
@@ -217,13 +225,6 @@ private enum FileScopeWalker {
             }
             return false
         }
-    }
-
-    private static func guardItemShadowsSelf(_ item: CodeBlockItemSyntax) -> Bool {
-        guard case .stmt(let stmt) = item.item, let guardStmt = stmt.as(GuardStmtSyntax.self) else {
-            return false
-        }
-        return SelfShadowScanner.conditionsBindEscapedSelf(guardStmt.conditions)
     }
 
     private static func walkVariableDecl(
@@ -239,8 +240,9 @@ private enum FileScopeWalker {
             if SelfShadowScanner.patternBindsEscapedSelf(binding.pattern) {
                 scope.selfShadowed = true
             }
-            ReceiverOriginResolver.recordBindingOffsets(
+            ReceiverOriginResolver.recordBinding(
                 from: binding.pattern,
+                typeAnnotation: binding.typeAnnotation?.type,
                 initializer: binding.initializer?.value,
                 into: &scope
             )
@@ -260,13 +262,19 @@ private enum FileScopeWalker {
             if SelfShadowScanner.conditionElementBindsEscapedSelf(element) {
                 scope.selfShadowed = true
             }
-            if case .optionalBinding(let binding) = element.condition {
-                ReceiverOriginResolver.recordBindingOffsets(
+            switch element.condition {
+            case .optionalBinding(let binding):
+                ReceiverOriginResolver.recordBinding(
                     from: binding.pattern,
+                    typeAnnotation: binding.typeAnnotation?.type,
                     initializer: binding.initializer?.value,
                     preserveExistingOnShorthand: binding.initializer == nil,
                     into: &scope
                 )
+            case .matchingPattern(let matching):
+                PatternBindingTracker.clearPatternBindings(from: matching.pattern, into: &scope.localTypeBindings)
+            default:
+                break
             }
         }
     }
@@ -302,7 +310,11 @@ private enum FileScopeWalker {
         if SelfShadowScanner.closureBindsEscapedSelf(closure) {
             bodyScope.selfShadowed = true
         }
-        ReceiverOriginResolver.recordClosureBindingOffsets(from: closure, into: &bodyScope.localBindingOffsets)
+        ReceiverOriginResolver.recordClosureBindings(
+            from: closure,
+            outerScope: scope,
+            into: &bodyScope.localTypeBindings
+        )
         walkBlock(closure.statements, scope: bodyScope, into: &summary)
     }
 }
@@ -343,7 +355,7 @@ private enum FileClauseScopeWalker {
         if SelfShadowScanner.patternBindsEscapedSelf(forStmt.pattern) {
             loopScope.selfShadowed = true
         }
-        ReceiverOriginResolver.recordBindingOffsets(from: forStmt.pattern, initializer: nil, into: &loopScope)
+        PatternBindingTracker.clearPatternBindings(from: forStmt.pattern, into: &loopScope.localTypeBindings)
         if let whereClause = forStmt.whereClause {
             FileReferenceScanner.walk(Syntax(whereClause), scope: loopScope, into: &summary)
         }
@@ -364,6 +376,8 @@ private enum FileClauseScopeWalker {
                     itemScope.selfShadowed = true
                     caseScope.selfShadowed = true
                 }
+                PatternBindingTracker.clearPatternBindings(from: item.pattern, into: &itemScope.localTypeBindings)
+                PatternBindingTracker.clearPatternBindings(from: item.pattern, into: &caseScope.localTypeBindings)
                 if let whereClause = item.whereClause {
                     FileReferenceScanner.walk(Syntax(whereClause), scope: itemScope, into: &summary)
                 }
@@ -378,6 +392,9 @@ private enum FileClauseScopeWalker {
         into summary: inout FileReferenceSummary
     ) {
         var catchScope = scope
+        if catchClause.catchItems.isEmpty {
+            catchScope.localTypeBindings.removeValue(forKey: "error")
+        }
         for item in catchClause.catchItems {
             var itemScope = scope
             if let pattern = item.pattern {
@@ -386,6 +403,11 @@ private enum FileClauseScopeWalker {
                     itemScope.selfShadowed = true
                     catchScope.selfShadowed = true
                 }
+                PatternBindingTracker.clearPatternBindings(from: pattern, into: &itemScope.localTypeBindings)
+                PatternBindingTracker.clearPatternBindings(from: pattern, into: &catchScope.localTypeBindings)
+            } else {
+                itemScope.localTypeBindings.removeValue(forKey: "error")
+                catchScope.localTypeBindings.removeValue(forKey: "error")
             }
             if let whereClause = item.whereClause {
                 FileReferenceScanner.walk(Syntax(whereClause), scope: itemScope, into: &summary)
@@ -395,22 +417,222 @@ private enum FileClauseScopeWalker {
     }
 }
 
+private enum ReceiverTypeExtractor {
+    static func rootTypeName(of qualified: String) -> String {
+        guard let dot = qualified.firstIndex(of: ".") else { return qualified }
+        return String(qualified[..<dot])
+    }
+
+    static func typeRoot(from type: TypeSyntax) -> String? {
+        if let opt = type.as(OptionalTypeSyntax.self) {
+            return typeRoot(from: opt.wrappedType)
+        }
+        if let iuo = type.as(ImplicitlyUnwrappedOptionalTypeSyntax.self) {
+            return typeRoot(from: iuo.wrappedType)
+        }
+        if let attr = type.as(AttributedTypeSyntax.self) {
+            return typeRoot(from: attr.baseType)
+        }
+        if let tuple = type.as(TupleTypeSyntax.self),
+           tuple.elements.count == 1,
+           let only = tuple.elements.first,
+           only.firstName == nil {
+            return typeRoot(from: only.type)
+        }
+        return namedTypeRoot(from: type)
+    }
+
+    private static func namedTypeRoot(from type: TypeSyntax) -> String? {
+        if let ident = type.as(IdentifierTypeSyntax.self) {
+            let name = SyntaxHelpers.normalizedIdentifier(ident.name.text)
+            if name == "Optional",
+               let arg = singleGenericTypeArgument(of: ident.genericArgumentClause) {
+                return typeRoot(from: arg)
+            }
+            return name
+        }
+        if let member = type.as(MemberTypeSyntax.self) {
+            let baseRoot = namedTypeRoot(from: member.baseType)
+            let leaf = SyntaxHelpers.normalizedIdentifier(member.name.text)
+            if baseRoot == "Swift",
+               leaf == "Optional",
+               let arg = singleGenericTypeArgument(of: member.genericArgumentClause) {
+                return typeRoot(from: arg)
+            }
+            return baseRoot
+        }
+        return nil
+    }
+
+    private static func singleGenericTypeArgument(
+        of clause: GenericArgumentClauseSyntax?
+    ) -> TypeSyntax? {
+        guard let clause, clause.arguments.count == 1,
+              let only = clause.arguments.first else {
+            return nil
+        }
+        return only.argument
+    }
+
+    static func bindingFromExpression(
+        _ expr: ExprSyntax,
+        offset: Int,
+        scope: FileWalkScope
+    ) -> ReceiverTypeBinding? {
+        let unwrapped = ReceiverOriginResolver.unwrapReceiver(expr)
+        if let ref = unwrapped.as(DeclReferenceExprSyntax.self) {
+            return scope.localTypeBindings[SyntaxHelpers.normalizedIdentifier(ref.baseName.text)]
+        }
+        if let call = unwrapped.as(FunctionCallExprSyntax.self),
+           let prefix = constructedTypePrefix(of: call.calledExpression) {
+            return ReceiverTypeBinding(typeRoot: rootTypeName(of: prefix), originOffset: offset)
+        }
+        if let castRoot = castTargetTypeRoot(of: unwrapped) {
+            return ReceiverTypeBinding(typeRoot: castRoot, originOffset: offset)
+        }
+        return nil
+    }
+
+    private static func constructedTypePrefix(of expr: ExprSyntax) -> String? {
+        let unwrapped = ExprUnwrapper.unwrapParentheses(expr)
+        if let prefix = CallReferenceScanner.qualifiedTypePrefix(of: unwrapped) {
+            return prefix
+        }
+        if let member = unwrapped.as(MemberAccessExprSyntax.self),
+           SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text) == "init",
+           let base = member.base {
+            return CallReferenceScanner.qualifiedTypePrefix(of: base)
+        }
+        return nil
+    }
+
+    private static func castTargetTypeRoot(of expr: ExprSyntax) -> String? {
+        if let asExpr = expr.as(AsExprSyntax.self) {
+            return typeRoot(from: asExpr.type)
+        }
+        if let seq = expr.as(SequenceExprSyntax.self) {
+            let elements = Array(seq.elements)
+            if elements.count >= 2,
+               elements[elements.count - 2].is(UnresolvedAsExprSyntax.self),
+               let typeExpr = elements.last?.as(TypeExprSyntax.self) {
+                return typeRoot(from: typeExpr.type)
+            }
+        }
+        return nil
+    }
+}
+
+private enum PatternBindingTracker {
+    static func recordParameterClause(
+        _ clause: FunctionParameterClauseSyntax,
+        into bindings: inout [String: ReceiverTypeBinding]
+    ) {
+        for param in clause.parameters {
+            recordTypedToken(param.secondName ?? param.firstName, type: param.type, into: &bindings)
+        }
+    }
+
+    static func recordTypedToken(
+        _ token: TokenSyntax,
+        type: TypeSyntax?,
+        into bindings: inout [String: ReceiverTypeBinding]
+    ) {
+        let raw = token.text
+        guard raw != "_" else { return }
+        let name = SyntaxHelpers.normalizedIdentifier(raw)
+        if let type, let root = ReceiverTypeExtractor.typeRoot(from: type) {
+            let offset = token.positionAfterSkippingLeadingTrivia.utf8Offset
+            bindings[name] = ReceiverTypeBinding(typeRoot: root, originOffset: offset)
+        } else {
+            bindings.removeValue(forKey: name)
+        }
+    }
+
+    static func clearToken(
+        _ token: TokenSyntax,
+        from bindings: inout [String: ReceiverTypeBinding]
+    ) {
+        let raw = token.text
+        guard raw != "_" else { return }
+        bindings.removeValue(forKey: SyntaxHelpers.normalizedIdentifier(raw))
+    }
+
+    static func clearPatternBindings(
+        from pattern: PatternSyntax,
+        into bindings: inout [String: ReceiverTypeBinding]
+    ) {
+        applyBinding(nil, to: pattern, preserveExisting: false, into: &bindings)
+    }
+
+    static func applyBinding(
+        _ resolved: ReceiverTypeBinding?,
+        to pattern: PatternSyntax,
+        preserveExisting: Bool,
+        into bindings: inout [String: ReceiverTypeBinding]
+    ) {
+        if let ident = pattern.as(IdentifierPatternSyntax.self) {
+            applyIdentifierBinding(
+                resolved,
+                ident: ident,
+                preserveExisting: preserveExisting,
+                into: &bindings
+            )
+            return
+        }
+        if let tuple = pattern.as(TuplePatternSyntax.self) {
+            for element in tuple.elements {
+                applyBinding(nil, to: element.pattern, preserveExisting: false, into: &bindings)
+            }
+            return
+        }
+        if let valueBinding = pattern.as(ValueBindingPatternSyntax.self) {
+            applyBinding(resolved, to: valueBinding.pattern, preserveExisting: preserveExisting, into: &bindings)
+        } else if let exprPattern = pattern.as(ExpressionPatternSyntax.self) {
+            clearNestedPatterns(in: Syntax(exprPattern.expression), into: &bindings)
+        }
+    }
+
+    private static func applyIdentifierBinding(
+        _ resolved: ReceiverTypeBinding?,
+        ident: IdentifierPatternSyntax,
+        preserveExisting: Bool,
+        into bindings: inout [String: ReceiverTypeBinding]
+    ) {
+        let raw = ident.identifier.text
+        guard raw != "_" else { return }
+        let name = SyntaxHelpers.normalizedIdentifier(raw)
+        if preserveExisting, bindings[name] != nil {
+            return
+        }
+        if let resolved {
+            bindings[name] = resolved
+        } else {
+            bindings.removeValue(forKey: name)
+        }
+    }
+
+    private static func clearNestedPatterns(
+        in node: Syntax,
+        into bindings: inout [String: ReceiverTypeBinding]
+    ) {
+        if let patternExpr = node.as(PatternExprSyntax.self) {
+            applyBinding(nil, to: patternExpr.pattern, preserveExisting: false, into: &bindings)
+            return
+        }
+        for child in node.children(viewMode: .sourceAccurate) {
+            clearNestedPatterns(in: child, into: &bindings)
+        }
+    }
+}
+
 private enum ReceiverOriginResolver {
-    static func originOffset(
+    static func resolveReceiver(
         for base: ExprSyntax?,
         offset: Int,
         scope: FileWalkScope
-    ) -> Int? {
+    ) -> ReceiverTypeBinding? {
         guard let base else { return nil }
-        let unwrapped = unwrapReceiver(base)
-        if let ref = unwrapped.as(DeclReferenceExprSyntax.self) {
-            return scope.localBindingOffsets[SyntaxHelpers.normalizedIdentifier(ref.baseName.text)]
-        }
-        if let call = unwrapped.as(FunctionCallExprSyntax.self),
-           isConstructorReceiver(call.calledExpression) {
-            return offset
-        }
-        return nil
+        return ReceiverTypeExtractor.bindingFromExpression(base, offset: offset, scope: scope)
     }
 
     static func unwrapReceiver(_ expr: ExprSyntax) -> ExprSyntax {
@@ -429,121 +651,112 @@ private enum ReceiverOriginResolver {
         return nil
     }
 
-    private static func isConstructorReceiver(_ expr: ExprSyntax) -> Bool {
-        let unwrapped = ExprUnwrapper.unwrapParentheses(expr)
-        if CallReferenceScanner.qualifiedTypePrefix(of: unwrapped) != nil {
-            return true
-        }
-        if let member = unwrapped.as(MemberAccessExprSyntax.self),
-           SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text) == "init",
-           let base = member.base {
-            return CallReferenceScanner.qualifiedTypePrefix(of: base) != nil
-        }
-        return false
-    }
-    static func recordBindingOffsets(
+    static func recordBinding(
         from pattern: PatternSyntax,
+        typeAnnotation: TypeSyntax?,
         initializer: ExprSyntax?,
         preserveExistingOnShorthand: Bool = false,
         into scope: inout FileWalkScope
     ) {
-        let aliasOffset: Int?
-        if let initializer,
-           let ref = unwrapReceiver(initializer).as(DeclReferenceExprSyntax.self) {
-            aliasOffset = scope.localBindingOffsets[SyntaxHelpers.normalizedIdentifier(ref.baseName.text)]
+        let offset = pattern.positionAfterSkippingLeadingTrivia.utf8Offset
+        let resolved: ReceiverTypeBinding?
+        if let typeAnnotation, let root = ReceiverTypeExtractor.typeRoot(from: typeAnnotation) {
+            resolved = ReceiverTypeBinding(typeRoot: root, originOffset: offset)
+        } else if let initializer {
+            resolved = ReceiverTypeExtractor.bindingFromExpression(initializer, offset: offset, scope: scope)
         } else {
-            aliasOffset = nil
+            resolved = nil
         }
-        collectBindingOffsets(
-            from: pattern,
-            overrideOffset: aliasOffset,
+        PatternBindingTracker.applyBinding(
+            resolved,
+            to: pattern,
             preserveExisting: preserveExistingOnShorthand,
-            into: &scope.localBindingOffsets
+            into: &scope.localTypeBindings
         )
     }
 
-    static func recordNodeBindingOffsets(
-        from node: Syntax,
-        into offsets: inout [String: Int]
+    static func recordGuardBindings(
+        _ guardStmt: GuardStmtSyntax,
+        into scope: inout FileWalkScope
     ) {
-        if let fn = node.as(FunctionDeclSyntax.self) {
-            recordParameterClauseOffsets(fn.signature.parameterClause, into: &offsets)
-        } else if let initDecl = node.as(InitializerDeclSyntax.self) {
-            recordParameterClauseOffsets(initDecl.signature.parameterClause, into: &offsets)
-        } else if let sub = node.as(SubscriptDeclSyntax.self) {
-            recordParameterClauseOffsets(sub.parameterClause, into: &offsets)
-        } else if let accessor = node.as(AccessorDeclSyntax.self), let param = accessor.parameters?.name {
-            recordTokenOffset(param, into: &offsets)
+        for element in guardStmt.conditions {
+            switch element.condition {
+            case .optionalBinding(let binding):
+                recordBinding(
+                    from: binding.pattern,
+                    typeAnnotation: binding.typeAnnotation?.type,
+                    initializer: binding.initializer?.value,
+                    preserveExistingOnShorthand: binding.initializer == nil,
+                    into: &scope
+                )
+            case .matchingPattern(let matching):
+                PatternBindingTracker.clearPatternBindings(from: matching.pattern, into: &scope.localTypeBindings)
+            default:
+                break
+            }
         }
     }
 
-    static func recordClosureBindingOffsets(
-        from closure: ClosureExprSyntax,
-        into offsets: inout [String: Int]
+    static func recordNodeBindings(
+        from node: Syntax,
+        into bindings: inout [String: ReceiverTypeBinding]
     ) {
+        if let fn = node.as(FunctionDeclSyntax.self) {
+            PatternBindingTracker.recordParameterClause(fn.signature.parameterClause, into: &bindings)
+        } else if let initDecl = node.as(InitializerDeclSyntax.self) {
+            PatternBindingTracker.recordParameterClause(initDecl.signature.parameterClause, into: &bindings)
+        } else if let sub = node.as(SubscriptDeclSyntax.self) {
+            PatternBindingTracker.recordParameterClause(sub.parameterClause, into: &bindings)
+        } else if let accessor = node.as(AccessorDeclSyntax.self), let param = accessor.parameters?.name {
+            PatternBindingTracker.clearToken(param, from: &bindings)
+        }
+    }
+
+    static func recordClosureBindings(
+        from closure: ClosureExprSyntax,
+        outerScope: FileWalkScope,
+        into bindings: inout [String: ReceiverTypeBinding]
+    ) {
+        if let capture = closure.signature?.capture {
+            recordCaptureBindings(capture, outerScope: outerScope, into: &bindings)
+        }
         guard let clause = closure.signature?.parameterClause else { return }
         switch clause {
         case .simpleInput(let shorthand):
             for param in shorthand {
-                recordTokenOffset(param.name, into: &offsets)
+                PatternBindingTracker.clearToken(param.name, from: &bindings)
             }
         case .parameterClause(let full):
             for param in full.parameters {
-                recordTokenOffset(param.secondName ?? param.firstName, into: &offsets)
-            }
-        }
-    }
-
-    private static func recordParameterClauseOffsets(
-        _ clause: FunctionParameterClauseSyntax,
-        into offsets: inout [String: Int]
-    ) {
-        for param in clause.parameters {
-            recordTokenOffset(param.secondName ?? param.firstName, into: &offsets)
-        }
-    }
-
-    private static func recordTokenOffset(_ token: TokenSyntax, into offsets: inout [String: Int]) {
-        let raw = token.text
-        guard raw != "_" else { return }
-        offsets[SyntaxHelpers.normalizedIdentifier(raw)] = token.positionAfterSkippingLeadingTrivia.utf8Offset
-    }
-
-    private static func collectBindingOffsets(
-        from pattern: PatternSyntax,
-        overrideOffset: Int?,
-        preserveExisting: Bool,
-        into offsets: inout [String: Int]
-    ) {
-        if let ident = pattern.as(IdentifierPatternSyntax.self) {
-            let raw = ident.identifier.text
-            if raw != "_" {
-                let name = SyntaxHelpers.normalizedIdentifier(raw)
-                if preserveExisting, offsets[name] != nil {
-                    return
-                }
-                offsets[name] = overrideOffset ?? ident.identifier.positionAfterSkippingLeadingTrivia.utf8Offset
-            }
-            return
-        }
-        if let tuple = pattern.as(TuplePatternSyntax.self) {
-            for element in tuple.elements {
-                collectBindingOffsets(
-                    from: element.pattern,
-                    overrideOffset: nil,
-                    preserveExisting: preserveExisting,
-                    into: &offsets
+                PatternBindingTracker.recordTypedToken(
+                    param.secondName ?? param.firstName,
+                    type: param.type,
+                    into: &bindings
                 )
             }
-            return
         }
-        if let binding = pattern.as(ValueBindingPatternSyntax.self) {
-            collectBindingOffsets(
-                from: binding.pattern,
-                overrideOffset: overrideOffset,
-                preserveExisting: preserveExisting,
-                into: &offsets
-            )
+    }
+
+    private static func recordCaptureBindings(
+        _ capture: ClosureCaptureClauseSyntax,
+        outerScope: FileWalkScope,
+        into bindings: inout [String: ReceiverTypeBinding]
+    ) {
+        for item in capture.items {
+            guard let nameToken = item.name else { continue }
+            let raw = nameToken.text
+            guard raw != "_" else { continue }
+            let name = SyntaxHelpers.normalizedIdentifier(raw)
+            let offset = nameToken.positionAfterSkippingLeadingTrivia.utf8Offset
+            if let resolved = ReceiverTypeExtractor.bindingFromExpression(
+                item.expression,
+                offset: offset,
+                scope: outerScope
+            ) {
+                bindings[name] = resolved
+            } else {
+                bindings.removeValue(forKey: name)
+            }
         }
     }
 }
@@ -554,29 +767,31 @@ private enum CallReferenceScanner {
         offset: Int,
         scope: FileWalkScope
     ) -> CallSiteFact {
-        let isTypeQualified = member.base.flatMap(qualifiedTypePrefix(of:)) != nil
-        let receiverOrigin = isTypeQualified
-            ? nil
-            : ReceiverOriginResolver.originOffset(for: member.base, offset: offset, scope: scope)
+        let typeQualification = member.base.flatMap(qualifiedTypePrefix(of:))
+        let receiverBinding = typeQualification == nil
+            ? ReceiverOriginResolver.resolveReceiver(for: member.base, offset: offset, scope: scope)
+            : nil
         guard let innerCall = enclosingDirectCall(of: Syntax(member)) else {
             return CallSiteFact(
                 offset: offset,
                 argumentCount: nil,
                 curriedArgumentCount: nil,
                 literalCurriedKind: nil,
-                isTypeQualified: isTypeQualified,
-                receiverOriginOffset: receiverOrigin
+                typeQualification: typeQualification,
+                receiverTypeRoot: receiverBinding?.typeRoot,
+                receiverOriginOffset: receiverBinding?.originOffset
             )
         }
         let argCount = callArgumentCount(innerCall)
-        let curried = isTypeQualified ? enclosingCurriedCallInfo(for: innerCall) : nil
+        let curried = typeQualification != nil ? enclosingCurriedCallInfo(for: innerCall) : nil
         return CallSiteFact(
             offset: offset,
             argumentCount: argCount,
             curriedArgumentCount: curried?.argumentCount,
             literalCurriedKind: curried?.literalKind,
-            isTypeQualified: isTypeQualified,
-            receiverOriginOffset: receiverOrigin
+            typeQualification: typeQualification,
+            receiverTypeRoot: receiverBinding?.typeRoot,
+            receiverOriginOffset: receiverBinding?.originOffset
         )
     }
 
@@ -659,7 +874,7 @@ private enum CallReferenceScanner {
                 argumentCount: callArgumentCount(call),
                 curriedArgumentCount: curried?.argumentCount,
                 literalCurriedKind: curried?.literalKind,
-                isTypeQualified: true
+                typeQualification: typePrefix
             )
         )
     }

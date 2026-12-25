@@ -1,5 +1,38 @@
 import SwiftSyntax
 
+private struct LocalBlockRanges {
+    let enclosing: Range<Int>
+    let shadow: Range<Int>
+    let excludedSiblings: [Range<Int>]
+
+    static func resolve(
+        for statements: CodeBlockItemListSyntax,
+        inherited: LocalBlockRanges?
+    ) -> LocalBlockRanges {
+        let blockStart = statements.positionAfterSkippingLeadingTrivia.utf8Offset
+        let blockEnd = statements.endPositionBeforeTrailingTrivia.utf8Offset
+        let ownRange = blockStart..<max(blockStart, blockEnd)
+        if let inherited, let clause = statements.parent?.as(IfConfigClauseSyntax.self) {
+            return LocalBlockRanges(
+                enclosing: inherited.enclosing,
+                shadow: ownRange,
+                excludedSiblings: inherited.excludedSiblings + siblingClauseRanges(of: clause)
+            )
+        }
+        return LocalBlockRanges(enclosing: ownRange, shadow: ownRange, excludedSiblings: [])
+    }
+
+    private static func siblingClauseRanges(of clause: IfConfigClauseSyntax) -> [Range<Int>] {
+        guard let clauses = clause.parent?.as(IfConfigClauseListSyntax.self) else { return [] }
+        return clauses.compactMap { sibling in
+            guard sibling.id != clause.id else { return nil }
+            let start = sibling.positionAfterSkippingLeadingTrivia.utf8Offset
+            let end = sibling.endPositionBeforeTrailingTrivia.utf8Offset
+            return start..<max(start, end)
+        }
+    }
+}
+
 enum NestedDeclarationExtractor {
     static func extract(
         from statements: CodeBlockItemListSyntax?,
@@ -54,19 +87,19 @@ enum NestedDeclarationExtractor {
     private static func walkBlock(
         _ statements: CodeBlockItemListSyntax,
         enclosingOwnerKey: TypeKey?,
-        inheritedBlockRange: Range<Int>? = nil,
+        inheritedBlockRanges: LocalBlockRanges? = nil,
         enclosingShadows: Set<String>,
         context: ExtractionContext,
         accumulator: inout DeclarationAccumulator
     ) {
-        let blockRange = resolveBlockRange(for: statements, inherited: inheritedBlockRange)
+        let blockRanges = LocalBlockRanges.resolve(for: statements, inherited: inheritedBlockRanges)
         var shadows = enclosingShadows.union(hoistedFunctionShadows(in: statements))
         for item in statements {
             if case .decl(let decl) = item.item, let variable = decl.as(VariableDeclSyntax.self) {
                 walkVariableDecl(
                     variable,
                     enclosingOwnerKey: enclosingOwnerKey,
-                    blockRange: blockRange,
+                    blockRanges: blockRanges,
                     shadows: &shadows,
                     context: context,
                     accumulator: &accumulator
@@ -76,7 +109,7 @@ enum NestedDeclarationExtractor {
             walk(
                 Syntax(item),
                 enclosingOwnerKey: enclosingOwnerKey,
-                enclosingBlockRange: blockRange,
+                blockRanges: blockRanges,
                 enclosingShadows: shadows,
                 context: context,
                 accumulator: &accumulator
@@ -85,18 +118,6 @@ enum NestedDeclarationExtractor {
                 NestedShadowCollector.collectGuardShadows(guardStmt, converter: context.converter, into: &shadows)
             }
         }
-    }
-
-    private static func resolveBlockRange(
-        for statements: CodeBlockItemListSyntax,
-        inherited: Range<Int>?
-    ) -> Range<Int> {
-        if let inherited, statements.parent?.is(IfConfigClauseSyntax.self) == true {
-            return inherited
-        }
-        let blockStart = statements.positionAfterSkippingLeadingTrivia.utf8Offset
-        let blockEnd = statements.endPositionBeforeTrailingTrivia.utf8Offset
-        return blockStart..<max(blockStart, blockEnd)
     }
 
     private static func hoistedFunctionShadows(in statements: CodeBlockItemListSyntax) -> Set<String> {
@@ -112,7 +133,7 @@ enum NestedDeclarationExtractor {
     private static func walkVariableDecl(
         _ variable: VariableDeclSyntax,
         enclosingOwnerKey: TypeKey?,
-        blockRange: Range<Int>,
+        blockRanges: LocalBlockRanges,
         shadows: inout Set<String>,
         context: ExtractionContext,
         accumulator: inout DeclarationAccumulator
@@ -120,7 +141,7 @@ enum NestedDeclarationExtractor {
         walk(
             Syntax(variable.attributes),
             enclosingOwnerKey: enclosingOwnerKey,
-            enclosingBlockRange: blockRange,
+            blockRanges: blockRanges,
             enclosingShadows: shadows,
             context: context,
             accumulator: &accumulator
@@ -130,7 +151,7 @@ enum NestedDeclarationExtractor {
                 walk(
                     Syntax(initializer),
                     enclosingOwnerKey: enclosingOwnerKey,
-                    enclosingBlockRange: blockRange,
+                    blockRanges: blockRanges,
                     enclosingShadows: shadows,
                     context: context,
                     accumulator: &accumulator
@@ -143,7 +164,7 @@ enum NestedDeclarationExtractor {
                 walk(
                     Syntax(accessorBlock),
                     enclosingOwnerKey: enclosingOwnerKey,
-                    enclosingBlockRange: blockRange,
+                    blockRanges: blockRanges,
                     enclosingShadows: shadows,
                     context: context,
                     accumulator: &accumulator
@@ -155,7 +176,7 @@ enum NestedDeclarationExtractor {
     private static func walk(
         _ node: Syntax,
         enclosingOwnerKey: TypeKey?,
-        enclosingBlockRange: Range<Int>,
+        blockRanges: LocalBlockRanges,
         enclosingShadows: Set<String>,
         context: ExtractionContext,
         accumulator: inout DeclarationAccumulator
@@ -186,7 +207,9 @@ enum NestedDeclarationExtractor {
             let scopeID = "\(context.path)#local:\(start)"
             let localScope = LocalTypeScope(
                 declarationRange: start..<max(start, end),
-                enclosingBlockRange: enclosingBlockRange
+                enclosingBlockRange: blockRanges.enclosing,
+                shadowRange: blockRanges.shadow,
+                excludedSiblingRanges: blockRanges.excludedSiblings
             )
             TypeFragmentBuilder.build(
                 header: header,
@@ -200,7 +223,7 @@ enum NestedDeclarationExtractor {
         if walkControlNode(
             node,
             enclosingOwnerKey: enclosingOwnerKey,
-            enclosingBlockRange: enclosingBlockRange,
+            blockRanges: blockRanges,
             enclosingShadows: enclosingShadows,
             context: context,
             accumulator: &accumulator
@@ -214,7 +237,7 @@ enum NestedDeclarationExtractor {
             walk(
                 child,
                 enclosingOwnerKey: enclosingOwnerKey,
-                enclosingBlockRange: enclosingBlockRange,
+                blockRanges: blockRanges,
                 enclosingShadows: nextShadows,
                 context: context,
                 accumulator: &accumulator
@@ -225,7 +248,7 @@ enum NestedDeclarationExtractor {
     private static func walkControlNode(
         _ node: Syntax,
         enclosingOwnerKey: TypeKey?,
-        enclosingBlockRange: Range<Int>,
+        blockRanges: LocalBlockRanges,
         enclosingShadows: Set<String>,
         context: ExtractionContext,
         accumulator: inout DeclarationAccumulator
@@ -234,7 +257,7 @@ enum NestedDeclarationExtractor {
             walkBlock(
                 block,
                 enclosingOwnerKey: enclosingOwnerKey,
-                inheritedBlockRange: enclosingBlockRange,
+                inheritedBlockRanges: blockRanges,
                 enclosingShadows: enclosingShadows,
                 context: context,
                 accumulator: &accumulator
@@ -245,7 +268,7 @@ enum NestedDeclarationExtractor {
             walkIfExpr(
                 ifExpr,
                 enclosingOwnerKey: enclosingOwnerKey,
-                enclosingBlockRange: enclosingBlockRange,
+                blockRanges: blockRanges,
                 enclosingShadows: enclosingShadows,
                 context: context,
                 accumulator: &accumulator
@@ -257,7 +280,7 @@ enum NestedDeclarationExtractor {
             walkConditions(
                 guardStmt.conditions,
                 enclosingOwnerKey: enclosingOwnerKey,
-                enclosingBlockRange: enclosingBlockRange,
+                blockRanges: blockRanges,
                 shadows: &condShadows,
                 context: context,
                 accumulator: &accumulator
@@ -276,7 +299,7 @@ enum NestedDeclarationExtractor {
             walkConditions(
                 whileStmt.conditions,
                 enclosingOwnerKey: enclosingOwnerKey,
-                enclosingBlockRange: enclosingBlockRange,
+                blockRanges: blockRanges,
                 shadows: &condShadows,
                 context: context,
                 accumulator: &accumulator
@@ -294,7 +317,7 @@ enum NestedDeclarationExtractor {
             walkForStmt(
                 forStmt,
                 enclosingOwnerKey: enclosingOwnerKey,
-                enclosingBlockRange: enclosingBlockRange,
+                blockRanges: blockRanges,
                 enclosingShadows: enclosingShadows,
                 context: context,
                 accumulator: &accumulator
@@ -307,7 +330,7 @@ enum NestedDeclarationExtractor {
     private static func walkForStmt(
         _ forStmt: ForStmtSyntax,
         enclosingOwnerKey: TypeKey?,
-        enclosingBlockRange: Range<Int>,
+        blockRanges: LocalBlockRanges,
         enclosingShadows: Set<String>,
         context: ExtractionContext,
         accumulator: inout DeclarationAccumulator
@@ -315,7 +338,7 @@ enum NestedDeclarationExtractor {
         walk(
             Syntax(forStmt.sequence),
             enclosingOwnerKey: enclosingOwnerKey,
-            enclosingBlockRange: enclosingBlockRange,
+            blockRanges: blockRanges,
             enclosingShadows: enclosingShadows,
             context: context,
             accumulator: &accumulator
@@ -328,7 +351,7 @@ enum NestedDeclarationExtractor {
             walk(
                 Syntax(whereClause),
                 enclosingOwnerKey: enclosingOwnerKey,
-                enclosingBlockRange: enclosingBlockRange,
+                blockRanges: blockRanges,
                 enclosingShadows: loopShadows,
                 context: context,
                 accumulator: &accumulator
@@ -346,7 +369,7 @@ enum NestedDeclarationExtractor {
     private static func walkConditions(
         _ conditions: ConditionElementListSyntax,
         enclosingOwnerKey: TypeKey?,
-        enclosingBlockRange: Range<Int>,
+        blockRanges: LocalBlockRanges,
         shadows: inout Set<String>,
         context: ExtractionContext,
         accumulator: inout DeclarationAccumulator
@@ -355,7 +378,7 @@ enum NestedDeclarationExtractor {
             walk(
                 Syntax(element),
                 enclosingOwnerKey: enclosingOwnerKey,
-                enclosingBlockRange: enclosingBlockRange,
+                blockRanges: blockRanges,
                 enclosingShadows: shadows,
                 context: context,
                 accumulator: &accumulator
@@ -371,7 +394,7 @@ enum NestedDeclarationExtractor {
     private static func walkIfExpr(
         _ ifExpr: IfExprSyntax,
         enclosingOwnerKey: TypeKey?,
-        enclosingBlockRange: Range<Int>,
+        blockRanges: LocalBlockRanges,
         enclosingShadows: Set<String>,
         context: ExtractionContext,
         accumulator: inout DeclarationAccumulator
@@ -380,7 +403,7 @@ enum NestedDeclarationExtractor {
         walkConditions(
             ifExpr.conditions,
             enclosingOwnerKey: enclosingOwnerKey,
-            enclosingBlockRange: enclosingBlockRange,
+            blockRanges: blockRanges,
             shadows: &bodyShadows,
             context: context,
             accumulator: &accumulator
@@ -406,7 +429,7 @@ enum NestedDeclarationExtractor {
             walkIfExpr(
                 elseIf,
                 enclosingOwnerKey: enclosingOwnerKey,
-                enclosingBlockRange: enclosingBlockRange,
+                blockRanges: blockRanges,
                 enclosingShadows: enclosingShadows,
                 context: context,
                 accumulator: &accumulator

@@ -140,35 +140,44 @@ enum UnusedFieldEvaluator {
     }
 }
 
+private struct ShadowedLocalRange {
+    let range: Range<Int>
+    let typeName: String
+}
+
 private struct SiteMatchContext {
     let method: FunctionFacts
     let ownerType: TypeFacts
     let allowedRange: Range<Int>?
-    let shadowedRanges: [Range<Int>]
+    let excludedRanges: [Range<Int>]
+    let shadowedRanges: [ShadowedLocalRange]
     let checkArity: Bool
     let hasStaticOneArgOverload: Bool
 
     static func shadowedLocalRanges(
         for type: TypeFacts,
+        inFile file: String,
         in allTypes: [TypeFacts]
-    ) -> [Range<Int>] {
-        let shortName = type.name.split(separator: ".").last.map(String.init) ?? type.name
-        let outerRange = type.localTypeScope?.enclosingBlockRange
+    ) -> [ShadowedLocalRange] {
+        let components = Set(type.name.split(separator: ".").map(String.init))
+        let outerRange = type.primarySpan.file == file ? type.localTypeScope?.enclosingBlockRange : nil
         return allTypes.compactMap { other in
             guard other.key != type.key,
-                  other.name == type.name || other.name == shortName,
-                  other.primarySpan.file == type.primarySpan.file,
-                  let inner = other.localTypeScope?.enclosingBlockRange,
-                  isAllowedShadowRange(inner, inside: outerRange) else {
+                  components.contains(other.name),
+                  other.primarySpan.file == file,
+                  let otherScope = other.localTypeScope,
+                  isAllowedShadowRange(otherScope, inside: outerRange) else {
                 return nil
             }
-            return inner
+            return ShadowedLocalRange(range: otherScope.shadowRange, typeName: other.name)
         }
     }
 
-    private static func isAllowedShadowRange(_ inner: Range<Int>, inside outer: Range<Int>?) -> Bool {
+    private static func isAllowedShadowRange(_ inner: LocalTypeScope, inside outer: Range<Int>?) -> Bool {
         guard let outer else { return true }
-        return inner != outer && inner.lowerBound >= outer.lowerBound && inner.upperBound <= outer.upperBound
+        return inner.enclosingBlockRange != outer
+            && inner.shadowRange.lowerBound >= outer.lowerBound
+            && inner.shadowRange.upperBound <= outer.upperBound
     }
 
     static func hasStaticOneArgOverload(for method: FunctionFacts, on type: TypeFacts) -> Bool {
@@ -276,6 +285,9 @@ private struct PrivateMethodCallLookup {
         if let allowedRange = context.allowedRange, !allowedRange.contains(site.offset) {
             return false
         }
+        if context.excludedRanges.contains(where: { $0.contains(site.offset) }) {
+            return false
+        }
         if isExcludedByShadowedRange(site, shadowedRanges: context.shadowedRanges) {
             return false
         }
@@ -287,17 +299,26 @@ private struct PrivateMethodCallLookup {
 
     private func isExcludedByShadowedRange(
         _ site: CallSiteFact,
-        shadowedRanges: [Range<Int>]
+        shadowedRanges: [ShadowedLocalRange]
     ) -> Bool {
-        for shadowed in shadowedRanges where shadowed.contains(site.offset) {
-            if site.isTypeQualified {
-                return true
-            }
-            if let origin = site.receiverOriginOffset, shadowed.contains(origin) {
+        for shadowed in shadowedRanges where shadowed.range.contains(site.offset) {
+            if let qualified = site.typeQualification {
+                if rootTypeName(of: qualified) == shadowed.typeName {
+                    return true
+                }
+            } else if let receiverRoot = site.receiverTypeRoot,
+                      let origin = site.receiverOriginOffset,
+                      receiverRoot == shadowed.typeName,
+                      shadowed.range.contains(origin) {
                 return true
             }
         }
         return false
+    }
+
+    private func rootTypeName(of qualified: String) -> String {
+        guard let dot = qualified.firstIndex(of: ".") else { return qualified }
+        return String(qualified[..<dot])
     }
 }
 
@@ -309,8 +330,17 @@ enum UnusedMethodEvaluator {
         for type in project.types where type.kind != .protocolDecl {
             let protocolMethods = conformedProtocolMethods(for: type, in: project)
             let shortName = shortTypeName(of: type.name)
-            let shadowedRanges = SiteMatchContext.shadowedLocalRanges(for: type, in: project.types)
+            var shadowedRangesByFile: [String: [ShadowedLocalRange]] = [:]
             for (methodIndex, method) in type.methods.enumerated() where isCheckablePrivateMethod(method) {
+                let shadowedRanges = shadowedRangesByFile[method.span.file] ?? {
+                    let computed = SiteMatchContext.shadowedLocalRanges(
+                        for: type,
+                        inFile: method.span.file,
+                        in: project.types
+                    )
+                    shadowedRangesByFile[method.span.file] = computed
+                    return computed
+                }()
                 if !isPrivateMethodUsed(
                     method,
                     at: methodIndex,
@@ -388,7 +418,7 @@ enum UnusedMethodEvaluator {
         at methodIndex: Int,
         on type: TypeFacts,
         shortTypeName: String,
-        shadowedRanges: [Range<Int>],
+        shadowedRanges: [ShadowedLocalRange],
         protocolMethods: Set<String>,
         lookup: PrivateMethodCallLookup
     ) -> Bool {
@@ -413,6 +443,7 @@ enum UnusedMethodEvaluator {
             method: method,
             ownerType: type,
             allowedRange: allowedRange,
+            excludedRanges: type.localTypeScope?.excludedSiblingRanges ?? [],
             shadowedRanges: shadowedRanges,
             checkArity: hasOverloads,
             hasStaticOneArgOverload: hasStaticOneArg

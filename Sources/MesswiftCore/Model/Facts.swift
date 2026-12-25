@@ -397,6 +397,20 @@ struct LiteralCurriedArity: Sendable, Hashable {
 struct LocalTypeScope: Sendable, Hashable {
     let declarationRange: Range<Int>
     let enclosingBlockRange: Range<Int>
+    let shadowRange: Range<Int>
+    let excludedSiblingRanges: [Range<Int>]
+
+    init(
+        declarationRange: Range<Int>,
+        enclosingBlockRange: Range<Int>,
+        shadowRange: Range<Int>? = nil,
+        excludedSiblingRanges: [Range<Int>] = []
+    ) {
+        self.declarationRange = declarationRange
+        self.enclosingBlockRange = enclosingBlockRange
+        self.shadowRange = shadowRange ?? enclosingBlockRange
+        self.excludedSiblingRanges = excludedSiblingRanges
+    }
 }
 
 public struct TypeMemberReferences: Sendable, Hashable {
@@ -659,7 +673,8 @@ struct CallSiteFact: Sendable, Hashable {
     let argumentCount: Int?
     let curriedArgumentCount: Int?
     let literalCurriedKind: CurriedLiteralKind?
-    let isTypeQualified: Bool
+    let typeQualification: String?
+    let receiverTypeRoot: String?
     let receiverOriginOffset: Int?
 
     init(
@@ -667,14 +682,16 @@ struct CallSiteFact: Sendable, Hashable {
         argumentCount: Int?,
         curriedArgumentCount: Int? = nil,
         literalCurriedKind: CurriedLiteralKind? = nil,
-        isTypeQualified: Bool = false,
+        typeQualification: String? = nil,
+        receiverTypeRoot: String? = nil,
         receiverOriginOffset: Int? = nil
     ) {
         self.offset = offset
         self.argumentCount = argumentCount
         self.curriedArgumentCount = curriedArgumentCount
         self.literalCurriedKind = literalCurriedKind
-        self.isTypeQualified = isTypeQualified
+        self.typeQualification = typeQualification
+        self.receiverTypeRoot = receiverTypeRoot
         self.receiverOriginOffset = receiverOriginOffset
     }
 }

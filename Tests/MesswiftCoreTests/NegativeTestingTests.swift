@@ -1140,3 +1140,146 @@ private func makeNegTempDir() throws -> URL {
         "CountInLoopExpression",
     ])
 }
+
+@Test func localTypeShadowingHandlesIfConfigBranchesStoredUnwrapsLoopsAndQualifiedCalls() throws {
+    let source = """
+    struct IfLocal {
+        fileprivate static func usedInElse() {}
+        fileprivate static func onlyInDebug() {}
+    }
+
+    func exerciseIfConfigShadow() {
+        #if DEBUG
+        struct IfLocal {
+            fileprivate static func onlyInDebug() {}
+            fileprivate static func unusedInDebug() {}
+        }
+        IfLocal.onlyInDebug()
+        #else
+        IfLocal.usedInElse()
+        #endif
+    }
+
+    struct PropLocal {
+        fileprivate func viaIfLet() {}
+        fileprivate func viaGuardLet() {}
+        fileprivate func innerOnly() {}
+    }
+
+    struct PropHost {
+        let outer: PropLocal?
+
+        func run() {
+            struct PropLocal {
+                fileprivate func innerOnly() {}
+            }
+            if let outer {
+                outer.viaIfLet()
+            }
+            guard let outer else { return }
+            outer.viaGuardLet()
+            let inner: PropLocal? = PropLocal()
+            if let inner {
+                inner.innerOnly()
+            }
+        }
+    }
+
+    struct SeqLocal {
+        fileprivate func viaClosure() {}
+        fileprivate func viaLoop() {}
+        fileprivate func typedInnerOnly() {}
+    }
+
+    func exerciseLoopsAndClosures(_ values: [SeqLocal]) {
+        struct SeqLocal {
+            fileprivate func typedInnerOnly() {}
+        }
+        values.forEach { item in
+            item.viaClosure()
+        }
+        for item in values {
+            item.viaLoop()
+        }
+        let invoke: (SeqLocal) -> Void = { (inner: SeqLocal) in
+            inner.typedInnerOnly()
+        }
+        invoke(SeqLocal())
+    }
+
+    struct OuterContainer {
+        struct Inner {
+            fileprivate static func qualifiedStatic() {}
+            fileprivate static func shadowedStatic() {}
+            fileprivate func qualifiedInstance() {}
+        }
+    }
+
+    func exerciseExplicitQualification() {
+        struct Inner {
+            fileprivate static func shadowedStatic() {}
+        }
+        OuterContainer.Inner.qualifiedStatic()
+        OuterContainer.Inner().qualifiedInstance()
+        Inner.shadowedStatic()
+    }
+    """
+
+    let loaded = try RulesetLoader.load(spec: "unusedcode")
+    let report = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/ShadowEdgeCases.swift", source: source)],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.map { "\($0.typeName).\($0.methodName)@\($0.beginLine)" } == [
+        "IfLocal.onlyInDebug@3",
+        "IfLocal.unusedInDebug@10",
+        "PropLocal.innerOnly@21",
+        "SeqLocal.typedInnerOnly@46",
+        "OuterContainer.Inner.shadowedStatic@68",
+    ])
+}
+
+@Test func crossFileExtensionShadowingUsesMethodFileRanges() throws {
+    let fileA = """
+    struct CrossLocal {}
+
+    func unrelatedLocalInFileA() {
+        struct CrossLocal {
+            fileprivate static func usedInB() {}
+        }
+        CrossLocal.usedInB()
+    }
+    """
+
+    let fileB = """
+    extension CrossLocal {
+        fileprivate static func usedInB() {}
+        fileprivate static func shadowedInB() {}
+    }
+
+    func callExtensionMethod() {
+        CrossLocal.usedInB()
+    }
+
+    func shadowInFileB() {
+        struct CrossLocal {
+            fileprivate static func shadowedInB() {}
+        }
+        CrossLocal.shadowedInB()
+    }
+    """
+
+    let loaded = try RulesetLoader.load(spec: "unusedcode")
+    let report = Analyzer.analyze(
+        sources: [
+            (path: "Sources/Neg/CrossLocalA.swift", source: fileA),
+            (path: "Sources/Neg/CrossLocalB.swift", source: fileB),
+        ],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.map { "\($0.file):\($0.typeName).\($0.methodName)@\($0.beginLine)" } == [
+        "Sources/Neg/CrossLocalB.swift:CrossLocal.shadowedInB@3",
+    ])
+}
