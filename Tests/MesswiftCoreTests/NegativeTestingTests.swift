@@ -9,11 +9,10 @@ private func makeNegTempDir() throws -> URL {
     return dir
 }
 
-@Test func cliRejectsMalformedInputsHandlesNonUTF8AndSymlinkLoopsAndAppliesReferencedExcludePatterns() throws {
+@Test func cliReturnsProcessingErrorForNonUTF8SwiftAcrossFormats() throws {
     let dir = try makeNegTempDir()
     defer { try? FileManager.default.removeItem(at: dir) }
 
-    // 1. Non-UTF8 .swift file produces clean exit 3 across text, json, and sarif
     let badUTF8 = dir.appendingPathComponent("BadUTF8.swift")
     try Data([0x66, 0x75, 0x6E, 0x63, 0x20, 0x66, 0x28, 0x29, 0x20, 0x7B, 0xFF, 0xFE, 0x7D, 0x0A]).write(to: badUTF8)
     for format in ["text", "json", "sarif"] {
@@ -21,18 +20,27 @@ private func makeNegTempDir() throws -> URL {
         #expect(result.exitCode == CLIExitCode.processingError)
         #expect(!result.stdout.isEmpty)
     }
+}
 
-    // 2. UTF-8 BOM file parses and flags violation cleanly
+@Test func cliParsesUTF8BOMFileAndReportsViolations() throws {
+    let dir = try makeNegTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
     let bomFile = dir.appendingPathComponent("BOM.swift")
     var bomBytes = Data([0xEF, 0xBB, 0xBF])
     bomBytes.append(Data("func f() { print(1) }\n".utf8))
     try bomBytes.write(to: bomFile)
+
     let bomResult = CommandLineTool.execute(arguments: [bomFile.path, "text", "design"])
     let bomOut = try #require(String(data: bomResult.stdout, encoding: .utf8))
     #expect(bomResult.exitCode == CLIExitCode.violation)
     #expect(bomOut.contains("DevelopmentCodeFragment"))
+}
 
-    // 3. Symlink loop and broken symlink terminate cleanly without hanging or crashing
+@Test func cliTerminatesCleanlyOnSymlinkLoopsAndDanglingSymlinks() throws {
+    let dir = try makeNegTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
     let loopRoot = dir.appendingPathComponent("loop-root", isDirectory: true)
     let subDir = loopRoot.appendingPathComponent("sub", isDirectory: true)
     try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
@@ -42,17 +50,29 @@ private func makeNegTempDir() throws -> URL {
         at: subDir.appendingPathComponent("dangling.swift"),
         withDestinationURL: dir.appendingPathComponent("does-not-exist.swift")
     )
+
     let loopResult = CommandLineTool.execute(arguments: [loopRoot.path, "text", "swift"])
     #expect(loopResult.exitCode == CLIExitCode.success)
+}
 
-    // 4. --reportfile pointing to an existing directory fails cleanly with exit 1
+@Test func cliFailsCleanlyWhenReportFileTargetsExistingDirectory() throws {
+    let dir = try makeNegTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let sample = dir.appendingPathComponent("Sample.swift")
+    try Data("func f() { print(1) }\n".utf8).write(to: sample)
     let existingDir = dir.appendingPathComponent("existing-dir", isDirectory: true)
     try FileManager.default.createDirectory(at: existingDir, withIntermediateDirectories: true)
-    let dirReportResult = CommandLineTool.execute(arguments: [bomFile.path, "json", "design", "--reportfile", existingDir.path])
-    #expect(dirReportResult.exitCode == CLIExitCode.error)
-    #expect(!dirReportResult.stderr.isEmpty)
 
-    // 5. Referenced XML ruleset <exclude-pattern> and glob metacharacter directory end-to-end
+    let result = CommandLineTool.execute(arguments: [sample.path, "json", "design", "--reportfile", existingDir.path])
+    #expect(result.exitCode == CLIExitCode.error)
+    #expect(!result.stderr.isEmpty)
+}
+
+@Test func cliAppliesReferencedExcludePatternsWithGlobMetacharactersEndToEnd() throws {
+    let dir = try makeNegTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
     let xmlRoot = dir.appendingPathComponent("xml-root", isDirectory: true)
     let genDir = xmlRoot.appendingPathComponent("weird[1](a)+dir", isDirectory: true)
     try FileManager.default.createDirectory(at: genDir, withIntermediateDirectories: true)
@@ -81,15 +101,28 @@ private func makeNegTempDir() throws -> URL {
     #expect(xmlResult.exitCode == CLIExitCode.success)
     #expect(xmlResult.stdout.isEmpty)
 
-    // 6. Invalid CLI flags, values, and missing paths fail cleanly with exit 1
+    let topLevelSingle = CommandLineTool.execute(
+        arguments: [xmlRoot.path, "text", "\(innerXML.path)/DevelopmentCodeFragment"]
+    )
+    #expect(topLevelSingle.exitCode == CLIExitCode.success)
+    #expect(topLevelSingle.stdout.isEmpty)
+}
+
+@Test func cliRejectsInvalidFlagsPrioritiesFormatsAndMissingPaths() throws {
+    let dir = try makeNegTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let sample = dir.appendingPathComponent("Sample.swift")
+    try Data("func ok() {}\n".utf8).write(to: sample)
+
     let badInvocations: [[String]] = [
         [],
-        [bomFile.path, "text"],
-        [bomFile.path, "unknownfmt", "design"],
-        [bomFile.path, "text", "design", "--unknown-flag"],
-        [bomFile.path, "text", "design", "--minimumpriority", "-1"],
-        [bomFile.path, "text", "design", "--maximumpriority", "abc"],
-        [bomFile.path, "text", "design", "--reportfile"],
+        [sample.path, "text"],
+        [sample.path, "unknownfmt", "design"],
+        [sample.path, "text", "design", "--unknown-flag"],
+        [sample.path, "text", "design", "--minimumpriority", "-1"],
+        [sample.path, "text", "design", "--maximumpriority", "abc"],
+        [sample.path, "text", "design", "--reportfile"],
         [dir.appendingPathComponent("no-such-file.swift").path, "text", "design"],
     ]
     for args in badInvocations {
@@ -102,13 +135,19 @@ private func makeNegTempDir() throws -> URL {
 @Test func negativeSwiftInteractionsPreventFalsePositivesAndFalseNegatives() throws {
     let source = """
     @propertyWrapper
-    struct Wrap<T> {
+    struct _Box<T> {
         var wrappedValue: T
         var projectedValue: T { wrappedValue }
     }
 
+    @propertyWrapper
+    struct customWrapper<T> {
+        var wrappedValue: T
+    }
+
     struct Combined {
-        @Wrap private var `default` = 1
+        @_Box private var `default` = 1
+        @customWrapper private var lowerWrapped = 2
         private let peerVal: Int
         private var writeOnlyPeer: Int = 0
         private func `return`() -> Int { self.default }
@@ -124,7 +163,7 @@ private func makeNegTempDir() throws -> URL {
         }
 
         func readWrapped() -> Int {
-            (self).$default
+            (self).$default + _lowerWrapped.wrappedValue
         }
     }
     """
@@ -140,4 +179,119 @@ private func makeNegTempDir() throws -> URL {
         "Avoid unused private fields such as 'writeOnlyPeer'.",
         "Avoid unused private methods such as 'deadSelfOnly'.",
     ])
+}
+
+@Test func codexReviewEdgeCasesAllResolveCleanly() throws {
+    let source = """
+    struct Logger {
+        func print(_ s: Int) { _ = s }
+        func run() {
+            func inner() { print(1) }
+            inner()
+        }
+    }
+
+    func capturedInNested(print: (Int) -> Void, exit: (Int) -> Void) {
+        func inner() {
+            print(1)
+            exit(0)
+        }
+        inner()
+    }
+
+    func forwardNestedPrint() {
+        print(1)
+        func print(_ n: Int) { _ = n }
+    }
+
+    func guardInNestedDoesNotMarkOuterRead(_ x: Int, _ y: Int?) {
+        func inner() {
+            guard let x = y else { return }
+            _ = x
+        }
+        inner()
+    }
+
+    struct ShadowedSameType {
+        private let dead = 0
+        private let used = 1
+        func closureShadows(_ other: ShadowedSameType, _ fn: (Int) -> Int, _ fn2: (ShadowedSameType) -> Int) -> Int {
+            _ = other
+            let a = fn(0)
+            let closure: (Int) -> Int = { other in other.dead }
+            let typed: (ShadowedSameType) -> Int = { (peer: ShadowedSameType) in peer.used }
+            return a + closure(1) + fn2(self) + typed(self)
+        }
+    }
+
+    struct TypedNestedPeer {
+        private let token = 0
+        func run() -> Int {
+            func f(_ other: TypedNestedPeer) -> Int { other.token }
+            return f(self)
+        }
+    }
+
+    struct SingleLineCaller { fileprivate func ping() {} }; func invokeOnSameLine(_ s: SingleLineCaller) { s.ping() }
+
+    struct OverloadRec {
+        func loop() -> Int { 1 }
+        private func loop(_ n: Int) -> Int { n <= 0 ? 0 : loop(n - 1) }
+        func entry() -> Int { loop() }
+    }
+
+    enum SwitchTok { case a(Int), b(Int) }
+    func fallthroughWhereOnly(_ t: SwitchTok) -> Int {
+        switch t {
+        case .a(let val):
+            fallthrough
+        case .b(let val) where val > 0:
+            return 1
+        default:
+            return 0
+        }
+    }
+
+    func firstOneLine() { struct Local { private let x = 0 } }; func secondOneLine() { struct Local { let x = 0; func read() -> Int { x } } }
+
+    indirect enum `enum` { case leaf(`enum`) }
+
+    struct `struct` {
+        private static let secret = 1
+        func read() -> Int { `struct`.secret }
+    }
+
+    func parenNestedCount(_ c: [Int]) -> Int {
+        var i = 0
+        while (c.count.count)() > i { i += 1 }
+        return i
+    }
+    """
+
+    let loaded = try RulesetLoader.load(spec: "design,unusedcode")
+    let report = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/EdgeCases.swift", source: source)],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+
+    let byRule = Dictionary(grouping: report.violations, by: \.rule)
+    #expect(byRule["DevelopmentCodeFragment"] == nil)
+    #expect(byRule["ExitExpression"] == nil)
+    #expect(byRule["CouplingBetweenObjects"] == nil)
+
+    #expect((byRule["UnusedFormalParameter"] ?? []).map(\.description) == [
+        "Avoid unused parameters such as 'x'.",
+    ])
+    #expect((byRule["UnusedPrivateField"] ?? []).map(\.description) == [
+        "Avoid unused private fields such as 'dead'.",
+        "Avoid unused private fields such as 'x'.",
+    ])
+    #expect((byRule["UnusedPrivateMethod"] ?? []).map(\.description) == [
+        "Avoid unused private methods such as 'loop'.",
+    ])
+    #expect((byRule["UnusedLocalVariable"] ?? []).map(\.description) == [
+        "Avoid unused local variables such as 'val'.",
+    ])
+    #expect((byRule["CountInLoopExpression"] ?? []).count == 2)
 }

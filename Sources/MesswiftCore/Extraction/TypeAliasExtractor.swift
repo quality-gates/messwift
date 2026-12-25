@@ -14,13 +14,14 @@ enum TypeAliasExtractor {
     static func namedType(from type: TypeSyntax) -> String? {
         let base = unwrappedType(type)
         if let ident = base.as(IdentifierTypeSyntax.self) {
-            return ident.name.text
+            return SyntaxHelpers.normalizedIdentifier(ident.name.text)
         }
         if let member = base.as(MemberTypeSyntax.self) {
+            let leaf = SyntaxHelpers.normalizedIdentifier(member.name.text)
             guard let prefix = namedType(from: member.baseType) else {
-                return member.name.text
+                return leaf
             }
-            return "\(prefix).\(member.name.text)"
+            return "\(prefix).\(leaf)"
         }
         return nil
     }
@@ -32,7 +33,8 @@ enum TypeAliasExtractor {
         accumulator: inout DeclarationAccumulator
     ) {
         guard let target = typeAliasTarget(from: alias.initializer.value) else { return }
-        let key = ownerKey.map { "\($0.qualifiedName).\(alias.name.text)" } ?? alias.name.text
+        let aliasName = SyntaxHelpers.normalizedIdentifier(alias.name.text)
+        let key = ownerKey.map { "\($0.qualifiedName).\(aliasName)" } ?? aliasName
         let access = SyntaxHelpers.accessLevel(from: alias.modifiers, defaultAccess: defaultAccess)
         if ownerKey?.privateFile != nil || access.isPrivateSurface {
             accumulator.privateTypeAliasTargets[key] = target

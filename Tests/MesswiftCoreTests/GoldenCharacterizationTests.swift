@@ -77,15 +77,16 @@ private func canonicalCharacterizationReport() -> AnalysisReport {
 
 private func assertMatchesGolden(actual: Data, fileName: String) throws {
     let url = goldenDirectory().appendingPathComponent(fileName)
-    let actualText = try #require(String(data: actual, encoding: .utf8))
     if ProcessInfo.processInfo.environment["UPDATE_GOLDEN"] == "1" {
         try FileManager.default.createDirectory(at: goldenDirectory(), withIntermediateDirectories: true)
         try actual.write(to: url)
         return
     }
     let expectedData = try Data(contentsOf: url)
-    let expectedText = try #require(String(data: expectedData, encoding: .utf8))
-    #expect(actualText == expectedText, "Golden mismatch for \(fileName)")
+    #expect(
+        actual == expectedData,
+        "Golden byte mismatch for \(fileName):\nactual=\(String(decoding: actual, as: UTF8.self))\nexpected=\(String(decoding: expectedData, as: UTF8.self))"
+    )
 }
 
 @Test func allNineReportRenderersMatchGoldenSnapshotsByteForByte() throws {

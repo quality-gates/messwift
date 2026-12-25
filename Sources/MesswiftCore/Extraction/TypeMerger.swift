@@ -233,7 +233,8 @@ public enum TypeMerger {
                 span: method.span,
                 signature: method.signature,
                 controlFlow: method.controlFlow,
-                usage: method.usage
+                usage: method.usage,
+                byteOffsetRange: method.byteOffsetRange
             )
         }
     }

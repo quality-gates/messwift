@@ -28,8 +28,6 @@ enum ScopeEntry: Equatable {
 }
 
 struct UsageScopeState {
-    private static let nonMemberNames: Set<String> = ["self", "Self", "super", "_"]
-
     let ownerType: String?
     let converter: SourceLocationConverter
     var scopes: [[String: ScopeEntry]]
@@ -45,7 +43,8 @@ struct UsageScopeState {
     init(
         ownerType: String?,
         parameters: [ParameterFacts],
-        converter: SourceLocationConverter
+        converter: SourceLocationConverter,
+        outerShadows: Set<String> = []
     ) {
         self.ownerType = ownerType
         self.converter = converter
@@ -58,6 +57,9 @@ struct UsageScopeState {
         self.readMemberNames = []
         self.calledMemberNames = []
 
+        for shadowed in outerShadows where shadowed != "_" {
+            scopes[0][shadowed] = .shadowed
+        }
         for param in parameters where !param.isWildcard {
             let index = bindings.count
             bindings.append(
@@ -125,11 +127,12 @@ struct UsageScopeState {
     mutating func declareShadow(name: String) {
         guard name != "_" else { return }
         scopes[scopes.count - 1][name] = .shadowed
+        sameTypes.set(name, isSameType: false)
     }
 
     mutating func markIdentifierRead(_ name: String) {
         if let entry = resolve(name) {
-            markEntryRead(entry, inOutOnly: false)
+            UsageScopeHelpers.markEntryRead(entry, inOutOnly: false, bindings: &bindings)
             if !entry.fallsThroughToMember { return }
         }
         guard isCandidateSelfMember(name) else { return }
@@ -139,7 +142,7 @@ struct UsageScopeState {
 
     mutating func markIdentifierWrite(_ name: String) {
         if let entry = resolve(name) {
-            markEntryRead(entry, inOutOnly: true)
+            UsageScopeHelpers.markEntryRead(entry, inOutOnly: true, bindings: &bindings)
             if !entry.fallsThroughToMember { return }
         }
         guard isCandidateSelfMember(name) else { return }
@@ -200,7 +203,7 @@ struct UsageScopeState {
             return
         }
         if isUnqualified, let entry = resolve(name) {
-            markEntryRead(entry, inOutOnly: false)
+            UsageScopeHelpers.markEntryRead(entry, inOutOnly: false, bindings: &bindings)
             if !entry.fallsThroughToMember {
                 appendCall(
                     CallFact(
@@ -250,13 +253,6 @@ struct UsageScopeState {
         )
     }
 
-    private mutating func markEntryRead(_ entry: ScopeEntry, inOutOnly: Bool) {
-        guard case .bindings(let indices, _) = entry else { return }
-        for index in indices where !inOutOnly || bindings[index].isInOut {
-            bindings[index].isRead = true
-        }
-    }
-
     func resolve(_ name: String) -> ScopeEntry? {
         for scope in scopes.reversed() {
             if let entry = scope[name] {
@@ -267,14 +263,29 @@ struct UsageScopeState {
     }
 
     private func isCandidateSelfMember(_ name: String) -> Bool {
-        ownerType != nil && Self.isCandidateMember(name)
+        ownerType != nil && UsageScopeHelpers.isCandidateMember(name)
     }
+}
 
-    private static func isCandidateMember(_ name: String) -> Bool {
+private enum UsageScopeHelpers {
+    private static let nonMemberNames: Set<String> = ["self", "Self", "super", "_"]
+
+    static func isCandidateMember(_ name: String) -> Bool {
         guard let first = name.first, !nonMemberNames.contains(name) else {
             return false
         }
         return !first.isUppercase
+    }
+
+    static func markEntryRead(
+        _ entry: ScopeEntry,
+        inOutOnly: Bool,
+        bindings: inout [UsageBinding]
+    ) {
+        guard case .bindings(let indices, _) = entry else { return }
+        for index in indices where !inOutOnly || bindings[index].isInOut {
+            bindings[index].isRead = true
+        }
     }
 }
 
@@ -401,12 +412,14 @@ enum UsageScanner {
         ownerType: String?,
         isStatic: Bool,
         controlFlow: ControlFlowResult,
-        converter: SourceLocationConverter
+        converter: SourceLocationConverter,
+        outerShadows: Set<String> = []
     ) -> UsageScanResult {
         var state = UsageScopeState(
             ownerType: ownerType,
             parameters: parameters,
-            converter: converter
+            converter: converter,
+            outerShadows: outerShadows
         )
         state.pushScope()
         scanStatements(statements, state: &state)
@@ -449,6 +462,11 @@ enum UsageScanner {
         _ statements: CodeBlockItemListSyntax,
         state: inout UsageScopeState
     ) {
+        for item in statements {
+            if case .decl(let decl) = item.item, let fn = decl.as(FunctionDeclSyntax.self) {
+                state.declareShadow(name: SyntaxHelpers.normalizedIdentifier(fn.name.text))
+            }
+        }
         for item in statements {
             scanItem(item, state: &state)
         }
@@ -525,6 +543,11 @@ enum UsageScanner {
                 state.pushScope()
                 for param in SyntaxHelpers.parameters(from: localFunc.signature.parameterClause, converter: state.converter) {
                     state.declareShadow(name: param.name)
+                    let isSameType = SameTypeInstanceTracker.matchesOwnerType(
+                        param.typeName,
+                        ownerType: state.ownerType
+                    )
+                    state.sameTypes.set(param.name, isSameType: isSameType)
                 }
                 scanStatements(body.statements, state: &state)
                 state.popScope()
@@ -597,7 +620,11 @@ enum UsageControlScanner {
             UsageScanner.scanStatements(guardStmt.body.statements, state: &state)
             state.popScope()
             for entry in bound {
-                state.bindExisting(name: entry.name, index: entry.index)
+                if let index = entry.index {
+                    state.bindExisting(name: entry.name, index: index)
+                } else {
+                    state.declareShadow(name: entry.name)
+                }
                 state.sameTypes.set(entry.name, isSameType: entry.isSameType)
             }
             return
@@ -626,12 +653,17 @@ enum UsageControlScanner {
     private static func scanConditionsCollectingIndices(
         _ conditions: ConditionElementListSyntax,
         state: inout UsageScopeState
-    ) -> [(name: String, index: Int, isSameType: Bool)] {
-        var collected: [(name: String, index: Int, isSameType: Bool)] = []
+    ) -> [(name: String, index: Int?, isSameType: Bool)] {
+        var collected: [(name: String, index: Int?, isSameType: Bool)] = []
         for element in conditions {
             for binding in scanConditionElement(element, state: &state) {
-                if let index = state.declareLocalReturningIndex(name: binding.name, line: binding.line, isLoopVariable: false) {
-                    state.sameTypes.set(binding.name, isSameType: binding.isSameType)
+                let index = state.declareLocalReturningIndex(
+                    name: binding.name,
+                    line: binding.line,
+                    isLoopVariable: false
+                )
+                state.sameTypes.set(binding.name, isSameType: binding.isSameType)
+                if binding.name != "_" {
                     collected.append((binding.name, index, binding.isSameType))
                 }
             }
@@ -822,19 +854,23 @@ enum UsageBranchScanner {
         incomingFallthrough: [String: [Int]],
         state: inout UsageScopeState
     ) -> [String: [Int]] {
-        var declaredInCase: [String: [Int]] = [:]
+        var ownBindings: [String: Int] = [:]
         for item in items {
             for (name, line) in PatternNameExtractor.names(from: item.pattern, converter: state.converter) {
-                guard declaredInCase[name] == nil else { continue }
+                guard ownBindings[name] == nil else { continue }
                 if let index = state.declareLocalReturningIndex(name: name, line: line, isLoopVariable: false) {
-                    let indices = (incomingFallthrough[name] ?? []) + [index]
-                    state.bindIndices(name: name, indices: indices)
-                    declaredInCase[name] = indices
+                    ownBindings[name] = index
                 }
             }
             if let whereExpr = item.whereClause?.condition {
                 UsageExprScanner.scanRead(whereExpr, state: &state)
             }
+        }
+        var declaredInCase: [String: [Int]] = [:]
+        for (name, index) in ownBindings {
+            let indices = (incomingFallthrough[name] ?? []) + [index]
+            state.bindIndices(name: name, indices: indices)
+            declaredInCase[name] = indices
         }
         return declaredInCase
     }
@@ -868,6 +904,11 @@ enum UsageBranchScanner {
             for param in full.parameters {
                 let name = SyntaxHelpers.normalizedIdentifier((param.secondName ?? param.firstName).text)
                 state.declareShadow(name: name)
+                let isSameType = SameTypeInstanceTracker.matchesOwnerType(
+                    param.type,
+                    ownerType: state.ownerType
+                )
+                state.sameTypes.set(name, isSameType: isSameType)
             }
         }
     }
@@ -1148,13 +1189,13 @@ enum UsageMemberScanner {
 
     private static func isSelfTypeReference(_ expr: ExprSyntax, ownerType: String?) -> Bool {
         guard let ownerType else { return false }
-        let trimmed = ExprUnwrapper.unwrapParentheses(expr).trimmedDescription
-        if trimmed == "Self" || trimmed == ownerType {
+        let normalized = SameTypeInstanceTracker.normalizedQualifiedName(of: expr)
+        if normalized == "Self" || normalized == ownerType {
             return true
         }
         if let lastDot = ownerType.lastIndex(of: ".") {
             let shortName = String(ownerType[ownerType.index(after: lastDot)...])
-            return trimmed == shortName
+            return normalized == shortName
         }
         return false
     }

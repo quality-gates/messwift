@@ -79,6 +79,32 @@ public struct FieldFacts: Sendable, Hashable {
         self.flags = flags
         self.typeName = typeName
     }
+
+    public init(
+        name: String,
+        line: Int,
+        access: AccessLevel,
+        isStatic: Bool,
+        isMutable: Bool,
+        isStored: Bool,
+        file: String = "",
+        isCallable: Bool = false,
+        typeName: String? = nil
+    ) {
+        self.init(
+            name: name,
+            line: line,
+            access: access,
+            flags: FieldFlags.make(
+                isStatic: isStatic,
+                isMutable: isMutable,
+                isStored: isStored,
+                isCallable: isCallable
+            ),
+            file: file,
+            typeName: typeName
+        )
+    }
 }
 
 public struct ParameterFacts: Sendable, Hashable {
@@ -87,13 +113,25 @@ public struct ParameterFacts: Sendable, Hashable {
     public let isWildcard: Bool
     public let isInOut: Bool
     public let typeName: String?
+    public let hasDefaultValue: Bool
+    public let isVariadic: Bool
 
-    public init(name: String, line: Int, isWildcard: Bool, isInOut: Bool, typeName: String? = nil) {
+    public init(
+        name: String,
+        line: Int,
+        isWildcard: Bool,
+        isInOut: Bool,
+        typeName: String? = nil,
+        hasDefaultValue: Bool = false,
+        isVariadic: Bool = false
+    ) {
         self.name = name
         self.line = line
         self.isWildcard = isWildcard
         self.isInOut = isInOut
         self.typeName = typeName
+        self.hasDefaultValue = hasDefaultValue
+        self.isVariadic = isVariadic
     }
 }
 
@@ -225,6 +263,7 @@ public struct FunctionFacts: Sendable, Hashable {
     public let ownerKey: TypeKey?
     public let kind: CallableKind
     public let span: SourceSpan
+    public let byteOffsetRange: Range<Int>?
     public let signature: FunctionSignatureFacts
     public let controlFlow: ControlNode
     public let usage: FunctionUsageFacts
@@ -237,13 +276,15 @@ public struct FunctionFacts: Sendable, Hashable {
         span: SourceSpan,
         signature: FunctionSignatureFacts,
         controlFlow: ControlNode,
-        usage: FunctionUsageFacts
+        usage: FunctionUsageFacts,
+        byteOffsetRange: Range<Int>? = nil
     ) {
         self.name = name
         self.ownerType = ownerType
         self.ownerKey = ownerKey
         self.kind = kind
         self.span = span
+        self.byteOffsetRange = byteOffsetRange
         self.signature = signature
         self.controlFlow = controlFlow
         self.usage = usage
@@ -411,8 +452,8 @@ public struct FileReferenceFacts: Sendable, Hashable {
     public let referencedMemberNames: Set<String>
     public let referencedPropertyNames: Set<String>
     public let typeQualifiedCalls: Set<String>
-    public let referencedMemberLines: [String: Set<Int>]
-    public let typeQualifiedCallLines: [String: Set<Int>]
+    public let referencedMemberOffsets: [String: Set<Int>]
+    public let typeQualifiedCallOffsets: [String: Set<Int>]
 
     public init(
         mutatedIdentifiers: Set<String> = [],
@@ -420,16 +461,16 @@ public struct FileReferenceFacts: Sendable, Hashable {
         referencedMemberNames: Set<String> = [],
         referencedPropertyNames: Set<String> = [],
         typeQualifiedCalls: Set<String> = [],
-        referencedMemberLines: [String: Set<Int>] = [:],
-        typeQualifiedCallLines: [String: Set<Int>] = [:]
+        referencedMemberOffsets: [String: Set<Int>] = [:],
+        typeQualifiedCallOffsets: [String: Set<Int>] = [:]
     ) {
         self.mutatedIdentifiers = mutatedIdentifiers
         self.mutatedQualifiedMembers = mutatedQualifiedMembers
         self.referencedMemberNames = referencedMemberNames
         self.referencedPropertyNames = referencedPropertyNames
         self.typeQualifiedCalls = typeQualifiedCalls
-        self.referencedMemberLines = referencedMemberLines
-        self.typeQualifiedCallLines = typeQualifiedCallLines
+        self.referencedMemberOffsets = referencedMemberOffsets
+        self.typeQualifiedCallOffsets = typeQualifiedCallOffsets
     }
 }
 
@@ -444,8 +485,8 @@ public struct FileFacts: Sendable, Hashable {
     public let referencedMemberNames: Set<String>
     public let referencedPropertyNames: Set<String>
     public let typeQualifiedCalls: Set<String>
-    public let referencedMemberLines: [String: Set<Int>]
-    public let typeQualifiedCallLines: [String: Set<Int>]
+    public let referencedMemberOffsets: [String: Set<Int>]
+    public let typeQualifiedCallOffsets: [String: Set<Int>]
     public let typeAliasTargets: [String: String]
     public let privateTypeAliasTargets: [String: String]
 
@@ -469,8 +510,8 @@ public struct FileFacts: Sendable, Hashable {
         self.referencedMemberNames = references.referencedMemberNames
         self.referencedPropertyNames = references.referencedPropertyNames
         self.typeQualifiedCalls = references.typeQualifiedCalls
-        self.referencedMemberLines = references.referencedMemberLines
-        self.typeQualifiedCallLines = references.typeQualifiedCallLines
+        self.referencedMemberOffsets = references.referencedMemberOffsets
+        self.typeQualifiedCallOffsets = references.typeQualifiedCallOffsets
         self.typeAliasTargets = typeAliasTargets
         self.privateTypeAliasTargets = privateTypeAliasTargets
     }

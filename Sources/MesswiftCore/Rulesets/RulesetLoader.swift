@@ -65,18 +65,9 @@ private struct ExpandedRuleset {
     var excludePatterns: [String] = []
     var warnings: [ScopedWarning] = []
 
-    static func deduplicateWarnings(_ items: [ScopedWarning]) -> [ScopedWarning] {
-        var seen: Set<ScopedWarning> = []
-        var result: [ScopedWarning] = []
-        for item in items where seen.insert(item).inserted {
-            result.append(item)
-        }
-        return result
-    }
-
-    static func deduplicatePatterns(_ items: [String]) -> [String] {
-        var seen: Set<String> = []
-        var result: [String] = []
+    static func deduplicate<T: Hashable>(_ items: [T]) -> [T] {
+        var seen: Set<T> = []
+        var result: [T] = []
         for item in items where seen.insert(item).inserted {
             result.append(item)
         }
@@ -133,6 +124,9 @@ private struct RulesetExpander {
 
     mutating func loadTopLevel(_ token: String) throws {
         let target = try RulesetResolver.resolveTarget(token, fromDir: "")
+        let source = try resolver.loadSource(for: target)
+        excludePatterns.append(contentsOf: source.ruleset.excludePatterns)
+
         let filter = RuleFilter(wantRule: target.ruleName, excludes: [])
         let expanded = try expandRuleset(for: target, filter: filter)
         if let wantRule = target.ruleName, !expanded.knownRuleNames.contains(wantRule) {
@@ -149,7 +143,7 @@ private struct RulesetExpander {
         let selection = filter.apply(to: merged)
         return LoadedRuleSet(
             rules: selection.rules,
-            excludePatterns: ExpandedRuleset.deduplicatePatterns(excludePatterns),
+            excludePatterns: ExpandedRuleset.deduplicate(excludePatterns),
             warnings: warnings + selection.warnings
         )
     }
@@ -195,8 +189,8 @@ private struct RulesetExpander {
             candidates: merged,
             knownRuleNames: collected.knownRuleNames,
             reachableRules: collected.reachableRules,
-            excludePatterns: ExpandedRuleset.deduplicatePatterns(collected.excludePatterns),
-            warnings: ExpandedRuleset.deduplicateWarnings(collected.warnings)
+            excludePatterns: ExpandedRuleset.deduplicate(collected.excludePatterns),
+            warnings: ExpandedRuleset.deduplicate(collected.warnings)
         )
     }
 

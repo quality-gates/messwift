@@ -36,16 +36,21 @@ enum SyntaxHelpers {
         "preconcurrency", "propertyWrapper", "resultBuilder", "Sendable",
         "testable", "UIApplicationMain", "unchecked", "unknown", "usableFromInline",
         "warn_unqualified_access",
+        "_alwaysEmitIntoClient", "_backDeploy", "_cdecl", "_disfavoredOverload",
+        "_dynamicReplacement", "_effects", "_exported", "_expose", "_extern",
+        "_hasInitialValue", "_hasStorage", "_implements", "_inline", "_lifetime",
+        "_marker", "_noMetadata", "_nonSendable", "_objcRuntimeName", "_optimize",
+        "_originallyDefinedIn", "_preInverseGenerics", "_projectedValueProperty",
+        "_resultDependsOnSelf", "_section", "_semantics", "_silgen_name",
+        "_specialize", "_spi", "_transparent", "_typeEraser", "_unavailableFromAsync",
+        "_unchecked", "_used",
     ]
 
     static func hasPropertyWrapperAttribute(_ attributes: AttributeListSyntax) -> Bool {
         for element in attributes {
             guard case .attribute(let attr) = element else { continue }
             let leaf = attributeLeafName(attr.attributeName)
-            guard !leaf.isEmpty, !leaf.hasPrefix("_"), !nonWrapperAttributes.contains(leaf) else {
-                continue
-            }
-            if let first = leaf.first, first.isUppercase {
+            if !leaf.isEmpty, !nonWrapperAttributes.contains(leaf) {
                 return true
             }
         }
@@ -118,7 +123,9 @@ enum SyntaxHelpers {
                 line: line(of: token, converter: converter),
                 isWildcard: name == "_",
                 isInOut: isInOut(param.type),
-                typeName: TypeAliasExtractor.namedType(from: param.type)
+                typeName: TypeAliasExtractor.namedType(from: param.type),
+                hasDefaultValue: param.defaultValue != nil,
+                isVariadic: param.ellipsis != nil
             )
         }
     }

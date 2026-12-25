@@ -182,7 +182,7 @@ enum DeclarationExtractor {
     static func extract(tree: SourceFileSyntax, context: ExtractionContext) -> FileFacts {
         var accumulator = DeclarationAccumulator()
         extractStatements(tree.statements, context: context, accumulator: &accumulator)
-        let refs = FileReferenceScanner.scan(tree: tree, converter: context.converter)
+        let refs = FileReferenceScanner.scan(tree: tree)
         return FileFacts(
             path: context.path,
             module: context.module,
@@ -195,8 +195,8 @@ enum DeclarationExtractor {
                 referencedMemberNames: refs.referencedMemberNames,
                 referencedPropertyNames: refs.referencedPropertyNames,
                 typeQualifiedCalls: refs.typeQualifiedCalls,
-                referencedMemberLines: refs.referencedMemberLines,
-                typeQualifiedCallLines: refs.typeQualifiedCallLines
+                referencedMemberOffsets: refs.referencedMemberOffsets,
+                typeQualifiedCallOffsets: refs.typeQualifiedCallOffsets
             ),
             typeAliasTargets: accumulator.typeAliasTargets,
             privateTypeAliasTargets: accumulator.privateTypeAliasTargets
@@ -245,7 +245,13 @@ enum DeclarationExtractor {
                 context: context
             )
             accumulator.freeFunctions.append(facts)
-            NestedDeclarationExtractor.extract(from: fn.body?.statements, context: context, accumulator: &accumulator)
+            let paramShadows = Set(facts.signature.parameters.filter { !$0.isWildcard }.map(\.name))
+            NestedDeclarationExtractor.extract(
+                from: fn.body?.statements,
+                enclosingShadows: paramShadows,
+                context: context,
+                accumulator: &accumulator
+            )
             return
         }
         if let variable = decl.as(VariableDeclSyntax.self) {
@@ -584,7 +590,12 @@ enum TypeFragmentBuilder {
                 members.readMemberNames.formUnion(usageResult.readMemberNames)
                 members.calledMemberNames.formUnion(usageResult.calledMemberNames)
             }
-            NestedDeclarationExtractor.extract(from: accessorBlock, context: context, accumulator: &accumulator)
+            NestedDeclarationExtractor.extract(
+                from: accessorBlock,
+                enclosingOwnerKey: ownerKey,
+                context: context,
+                accumulator: &accumulator
+            )
         }
     }
 
@@ -610,7 +621,18 @@ enum TypeFragmentBuilder {
                 members.readMemberNames.formUnion(usageResult.readMemberNames)
                 members.calledMemberNames.formUnion(usageResult.calledMemberNames)
             }
-            NestedDeclarationExtractor.extract(from: sub.accessorBlock, context: context, accumulator: &accumulator)
+            let subShadows = Set(
+                SyntaxHelpers.parameters(from: sub.parameterClause, converter: context.converter)
+                    .filter { !$0.isWildcard }
+                    .map(\.name)
+            )
+            NestedDeclarationExtractor.extract(
+                from: sub.accessorBlock,
+                enclosingOwnerKey: ownerKey,
+                enclosingShadows: subShadows,
+                context: context,
+                accumulator: &accumulator
+            )
             return
         }
 
@@ -622,7 +644,14 @@ enum TypeFragmentBuilder {
                 defaultAccess: defaultAccess,
                 context: context
             )
-            NestedDeclarationExtractor.extract(from: fn.body?.statements, context: context, accumulator: &accumulator)
+            let shadows = Set(extracted?.0.signature.parameters.filter { !$0.isWildcard }.map(\.name) ?? [])
+            NestedDeclarationExtractor.extract(
+                from: fn.body?.statements,
+                enclosingOwnerKey: ownerKey,
+                enclosingShadows: shadows,
+                context: context,
+                accumulator: &accumulator
+            )
         } else if let initializer = decl.as(InitializerDeclSyntax.self) {
             extracted = CallableExtractor.extractInitializer(
                 initializer,
@@ -630,14 +659,26 @@ enum TypeFragmentBuilder {
                 defaultAccess: defaultAccess,
                 context: context
             )
-            NestedDeclarationExtractor.extract(from: initializer.body?.statements, context: context, accumulator: &accumulator)
+            let shadows = Set(extracted?.0.signature.parameters.filter { !$0.isWildcard }.map(\.name) ?? [])
+            NestedDeclarationExtractor.extract(
+                from: initializer.body?.statements,
+                enclosingOwnerKey: ownerKey,
+                enclosingShadows: shadows,
+                context: context,
+                accumulator: &accumulator
+            )
         } else if let deinitializer = decl.as(DeinitializerDeclSyntax.self) {
             extracted = CallableExtractor.extractDeinitializer(
                 deinitializer,
                 ownerKey: ownerKey,
                 context: context
             )
-            NestedDeclarationExtractor.extract(from: deinitializer.body?.statements, context: context, accumulator: &accumulator)
+            NestedDeclarationExtractor.extract(
+                from: deinitializer.body?.statements,
+                enclosingOwnerKey: ownerKey,
+                context: context,
+                accumulator: &accumulator
+            )
         } else {
             extracted = nil
         }
@@ -652,11 +693,33 @@ enum TypeFragmentBuilder {
 
 struct CallableDescriptor {
     let name: String
+    let ownerType: String?
     let ownerKey: TypeKey?
     let kind: CallableKind
     let span: SourceSpan
+    let byteOffsetRange: Range<Int>?
     let signature: FunctionSignatureFacts
     let recursionName: String?
+
+    init(
+        name: String,
+        ownerKey: TypeKey?,
+        ownerType: String? = nil,
+        kind: CallableKind,
+        span: SourceSpan,
+        byteOffsetRange: Range<Int>? = nil,
+        signature: FunctionSignatureFacts,
+        recursionName: String?
+    ) {
+        self.name = name
+        self.ownerKey = ownerKey
+        self.ownerType = ownerType ?? (kind == .function ? nil : ownerKey?.qualifiedName)
+        self.kind = kind
+        self.span = span
+        self.byteOffsetRange = byteOffsetRange
+        self.signature = signature
+        self.recursionName = recursionName
+    }
 }
 
 enum CallableExtractor {
@@ -684,10 +747,54 @@ enum CallableExtractor {
             ownerKey: ownerKey,
             kind: ownerKey == nil ? .function : .method,
             span: SyntaxHelpers.span(for: decl, context: context),
+            byteOffsetRange: offsetRange(of: decl),
             signature: signature,
             recursionName: name
         )
         return CallableFinalizer.finalize(descriptor: descriptor, statements: decl.body?.statements, context: context)
+    }
+
+    static func extractNestedFunction(
+        _ decl: FunctionDeclSyntax,
+        enclosingOwnerKey: TypeKey?,
+        outerShadows: Set<String>,
+        context: ExtractionContext
+    ) -> (FunctionFacts, UsageScanResult) {
+        let name = SyntaxHelpers.normalizedIdentifier(decl.name.text)
+        let params = SyntaxHelpers.parameters(
+            from: decl.signature.parameterClause,
+            converter: context.converter
+        )
+        let signature = FunctionSignatureFacts(
+            access: .private,
+            isStatic: false,
+            isOverride: false,
+            hasBody: decl.body != nil,
+            returnCount: SyntaxHelpers.returnCount(from: decl.signature.returnClause),
+            parameters: params
+        )
+        let descriptor = CallableDescriptor(
+            name: name,
+            ownerKey: enclosingOwnerKey,
+            ownerType: nil,
+            kind: .function,
+            span: SyntaxHelpers.span(for: decl, context: context),
+            byteOffsetRange: offsetRange(of: decl),
+            signature: signature,
+            recursionName: name
+        )
+        return CallableFinalizer.finalize(
+            descriptor: descriptor,
+            statements: decl.body?.statements,
+            outerShadows: outerShadows,
+            context: context
+        )
+    }
+
+    private static func offsetRange(of node: some SyntaxProtocol) -> Range<Int> {
+        let start = node.positionAfterSkippingLeadingTrivia.utf8Offset
+        let end = max(start, node.endPositionBeforeTrailingTrivia.utf8Offset)
+        return start..<end
     }
 
     static func extractInitializer(
@@ -797,6 +904,7 @@ enum CallableFinalizer {
     static func finalize(
         descriptor: CallableDescriptor,
         statements: CodeBlockItemListSyntax?,
+        outerShadows: Set<String> = [],
         context: ExtractionContext
     ) -> (FunctionFacts, UsageScanResult) {
         guard let statements else {
@@ -813,7 +921,8 @@ enum CallableFinalizer {
             ownerType: descriptor.ownerKey?.qualifiedName,
             isStatic: descriptor.signature.isStatic,
             controlFlow: controlResult,
-            converter: context.converter
+            converter: context.converter,
+            outerShadows: outerShadows
         )
         return makeResult(descriptor: descriptor, controlFlow: controlResult.node, usageResult: usageResult)
     }
@@ -949,13 +1058,14 @@ enum CallableFinalizer {
     ) -> (FunctionFacts, UsageScanResult) {
         let facts = FunctionFacts(
             name: descriptor.name,
-            ownerType: descriptor.ownerKey?.qualifiedName,
+            ownerType: descriptor.ownerType,
             ownerKey: descriptor.ownerKey,
             kind: descriptor.kind,
             span: descriptor.span,
             signature: descriptor.signature,
             controlFlow: controlFlow,
-            usage: usageResult.usage
+            usage: usageResult.usage,
+            byteOffsetRange: descriptor.byteOffsetRange
         )
         return (facts, usageResult)
     }

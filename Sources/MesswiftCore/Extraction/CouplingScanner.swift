@@ -44,7 +44,7 @@ public enum CouplingScanner {
 
     static func collectGenericParamNames(from clause: GenericParameterClauseSyntax?) -> Set<String> {
         guard let clause else { return [] }
-        return Set(clause.parameters.map(\.name.text))
+        return Set(clause.parameters.map { SyntaxHelpers.normalizedIdentifier($0.name.text) })
     }
 
     static func scanTypeCoupling(
@@ -291,17 +291,18 @@ private enum CouplingTypeCollector {
             return
         }
         if let ident = node.as(IdentifierTypeSyntax.self) {
-            recordTypeName(ident.name.text, excluding: excluding, into: &result)
+            recordTypeName(SyntaxHelpers.normalizedIdentifier(ident.name.text), excluding: excluding, into: &result)
             if let args = ident.genericArgumentClause {
                 collectTypes(from: Syntax(args), excluding: excluding, genericParams: genericParams, into: &result)
             }
             return
         }
         if let member = node.as(MemberTypeSyntax.self) {
-            let qualified = qualifiedTypeName(of: TypeSyntax(member)) ?? member.name.text
+            let leaf = SyntaxHelpers.normalizedIdentifier(member.name.text)
+            let qualified = qualifiedTypeName(of: TypeSyntax(member)) ?? leaf
             recordQualifiedTypeName(
                 qualified,
-                leaf: member.name.text,
+                leaf: leaf,
                 excluding: excluding,
                 genericParams: genericParams,
                 into: &result
@@ -364,13 +365,14 @@ private enum CouplingTypeCollector {
 
     static func qualifiedTypeName(of type: TypeSyntax) -> String? {
         if let ident = type.as(IdentifierTypeSyntax.self) {
-            return ident.name.text
+            return SyntaxHelpers.normalizedIdentifier(ident.name.text)
         }
         if let member = type.as(MemberTypeSyntax.self) {
+            let leaf = SyntaxHelpers.normalizedIdentifier(member.name.text)
             if let base = qualifiedTypeName(of: member.baseType) {
-                return "\(base).\(member.name.text)"
+                return "\(base).\(leaf)"
             }
-            return member.name.text
+            return leaf
         }
         return nil
     }
@@ -411,7 +413,7 @@ private enum CouplingExprScanner {
             if let qualified = qualifiedTypeName(of: member) {
                 CouplingTypeCollector.recordQualifiedTypeName(
                     qualified,
-                    leaf: member.declName.baseName.text,
+                    leaf: SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text),
                     excluding: excluding,
                     genericParams: genericParams,
                     into: &result
@@ -424,7 +426,7 @@ private enum CouplingExprScanner {
             return
         }
         if let ref = node.as(DeclReferenceExprSyntax.self) {
-            let name = ref.baseName.text
+            let name = SyntaxHelpers.normalizedIdentifier(ref.baseName.text)
             if isNominalName(name) {
                 CouplingTypeCollector.recordTypeName(name, excluding: excluding, into: &result)
             }
@@ -437,7 +439,7 @@ private enum CouplingExprScanner {
 
     private static func qualifiedTypeName(of member: MemberAccessExprSyntax) -> String? {
         guard let base = member.base else { return nil }
-        let leaf = member.declName.baseName.text
+        let leaf = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
         guard isNominalName(leaf) else { return nil }
         guard let prefix = typePrefix(of: base) else { return nil }
         return "\(prefix).\(leaf)"
@@ -445,7 +447,7 @@ private enum CouplingExprScanner {
 
     private static func typePrefix(of expr: ExprSyntax) -> String? {
         if let ref = expr.as(DeclReferenceExprSyntax.self) {
-            let name = ref.baseName.text
+            let name = SyntaxHelpers.normalizedIdentifier(ref.baseName.text)
             return isNominalName(name) ? name : nil
         }
         if let member = expr.as(MemberAccessExprSyntax.self) {

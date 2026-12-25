@@ -110,7 +110,8 @@ enum ConditionLowerer {
             scanCallLoopCount(call, loopKind: loopKind, converter: converter, into: &hits)
             return
         }
-        if let member = node.as(MemberAccessExprSyntax.self), member.declName.baseName.text == "count" {
+        if let member = node.as(MemberAccessExprSyntax.self),
+           SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text) == "count" {
             let line = SyntaxHelpers.line(of: member.declName, converter: converter)
             hits.append(LoopCountHit(name: member.trimmedDescription, loopKind: loopKind, line: line))
             if let base = member.base {
@@ -129,7 +130,7 @@ enum ConditionLowerer {
         converter: SourceLocationConverter,
         into hits: inout [LoopCountHit]
     ) {
-        let called = call.calledExpression
+        let called = ExprUnwrapper.unwrapParentheses(call.calledExpression)
         let hitName = countCallName(called)
         if let hitName {
             let line = SyntaxHelpers.line(of: called, converter: converter)
@@ -146,11 +147,12 @@ enum ConditionLowerer {
     }
 
     private static func countCallName(_ called: ExprSyntax) -> String? {
-        let unwrapped = ExprUnwrapper.unwrapParentheses(called)
-        if let ref = unwrapped.as(DeclReferenceExprSyntax.self), ref.baseName.text == "count" {
+        if let ref = called.as(DeclReferenceExprSyntax.self),
+           SyntaxHelpers.normalizedIdentifier(ref.baseName.text) == "count" {
             return "count"
         }
-        if let member = unwrapped.as(MemberAccessExprSyntax.self), member.declName.baseName.text == "count" {
+        if let member = called.as(MemberAccessExprSyntax.self),
+           SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text) == "count" {
             return member.trimmedDescription
         }
         return nil

@@ -122,12 +122,26 @@ enum SameTypeInstanceTracker {
             return matchesOwnerType(SyntaxHelpers.normalizedIdentifier(ref.baseName.text), ownerType: ownerType)
         }
         if let member = unwrapped.as(MemberAccessExprSyntax.self) {
-            if member.declName.baseName.text == "init", let base = member.base {
+            let leaf = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
+            if leaf == "init", let base = member.base {
                 return isOwnerConstructorCall(base, ownerType: ownerType)
             }
-            return matchesOwnerType(member.trimmedDescription, ownerType: ownerType)
+            return matchesOwnerType(normalizedQualifiedName(of: ExprSyntax(member)), ownerType: ownerType)
         }
         return false
+    }
+
+    static func normalizedQualifiedName(of expr: ExprSyntax) -> String {
+        let unwrapped = ExprUnwrapper.unwrapParentheses(expr)
+        if let ref = unwrapped.as(DeclReferenceExprSyntax.self) {
+            return SyntaxHelpers.normalizedIdentifier(ref.baseName.text)
+        }
+        if let member = unwrapped.as(MemberAccessExprSyntax.self) {
+            let leaf = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
+            guard let base = member.base else { return leaf }
+            return "\(normalizedQualifiedName(of: base)).\(leaf)"
+        }
+        return unwrapped.trimmedDescription
     }
 
     private static func unwrapExpr(_ expr: ExprSyntax) -> ExprSyntax {
@@ -139,16 +153,12 @@ enum SameTypeInstanceTracker {
     }
 
     private static func unwrapOnce(_ expr: ExprSyntax) -> ExprSyntax? {
+        let deparen = ExprUnwrapper.unwrapParentheses(expr)
+        if deparen.id != expr.id { return deparen }
         if let opt = expr.as(OptionalChainingExprSyntax.self) { return opt.expression }
         if let forced = expr.as(ForceUnwrapExprSyntax.self) { return forced.expression }
         if let tryExpr = expr.as(TryExprSyntax.self) { return tryExpr.expression }
         if let awaitExpr = expr.as(AwaitExprSyntax.self) { return awaitExpr.expression }
-        if let tuple = expr.as(TupleExprSyntax.self),
-           tuple.elements.count == 1,
-           let only = tuple.elements.first,
-           only.label == nil {
-            return only.expression
-        }
         return nil
     }
 }
