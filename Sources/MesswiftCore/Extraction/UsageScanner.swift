@@ -756,7 +756,7 @@ enum UsageScanner {
                         sameTypes: state.sameTypes,
                         typeAliases: state.typeAliases
                     )
-                    state.sameTypes.set(param.name, isSameType: isSameType)
+                    state.sameTypes.set(param.name, isSameType: isSameType, hasDeclaredType: true)
                 }
                 scanStatements(body.statements, state: &state)
                 state.popScope()
@@ -969,9 +969,11 @@ enum UsageControlScanner {
             )
             for (name, line) in PatternNameExtractor.names(from: forStmt.pattern, converter: state.converter) {
                 state.declareLocal(name: name, line: line, isLoopVariable: true)
-                if isSameType {
-                    state.sameTypes.set(name, isSameType: true)
-                }
+                state.sameTypes.set(
+                    name,
+                    isSameType: isSameType,
+                    hasDeclaredType: forStmt.typeAnnotation != nil
+                )
             }
             if let whereExpr = forStmt.whereClause?.condition {
                 UsageExprScanner.scanRead(whereExpr, state: &state)
@@ -1227,7 +1229,7 @@ enum UsageBranchScanner {
                     sameTypes: state.sameTypes,
                     typeAliases: state.typeAliases
                 )
-                state.sameTypes.set(name, isSameType: isSameType)
+                state.sameTypes.set(name, isSameType: isSameType, hasDeclaredType: param.type != nil)
             }
         }
     }

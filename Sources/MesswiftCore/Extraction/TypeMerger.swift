@@ -236,7 +236,8 @@ public enum TypeMerger {
                     readMemberNames: readMemberNames,
                     calledMemberNames: calledMemberNames,
                     initializerReferences: initializerReferences,
-                    localTypeScope: primary.localTypeScope
+                    localTypeScope: primary.localTypeScope,
+                    isDeclaredInScan: !primary.isExtension
                 )
             )
         )

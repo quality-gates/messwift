@@ -641,13 +641,16 @@ struct TypeReferenceSummary: Sendable, Hashable {
     let calledMemberNames: Set<String>
     let initializerReferences: TypeMemberReferences
     let localTypeScope: LocalTypeScope?
+    let isDeclaredInScan: Bool
 
     init(
         readMemberNames: Set<String> = [],
         calledMemberNames: Set<String> = [],
         initializerReferences: TypeMemberReferences = TypeMemberReferences(),
-        localTypeScope: LocalTypeScope? = nil
+        localTypeScope: LocalTypeScope? = nil,
+        isDeclaredInScan: Bool = true
     ) {
+        self.isDeclaredInScan = isDeclaredInScan
         self.readMemberNames = readMemberNames
         self.calledMemberNames = calledMemberNames
         self.initializerReferences = initializerReferences
@@ -668,6 +671,7 @@ public struct TypeMembers: Sendable, Hashable {
     public let calledMemberNames: Set<String>
     let initializerReferences: TypeMemberReferences
     let localTypeScope: LocalTypeScope?
+    let isDeclaredInScan: Bool
 
     public init(
         fields: [FieldFacts] = [],
@@ -720,6 +724,7 @@ public struct TypeMembers: Sendable, Hashable {
         self.calledMemberNames = references.calledMemberNames
         self.initializerReferences = references.initializerReferences
         self.localTypeScope = references.localTypeScope
+        self.isDeclaredInScan = references.isDeclaredInScan
     }
 }
 
@@ -785,6 +790,7 @@ public struct TypeFacts: Sendable, Hashable {
     public var calledMemberNames: Set<String> { members.calledMemberNames }
     var initializerReferences: TypeMemberReferences { members.initializerReferences }
     var localTypeScope: LocalTypeScope? { members.localTypeScope }
+    var isDeclaredInScan: Bool { members.isDeclaredInScan }
 
     public init(
         key: TypeKey,

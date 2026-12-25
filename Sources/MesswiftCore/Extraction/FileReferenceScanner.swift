@@ -602,8 +602,8 @@ private enum ReceiverTypeExtractor {
         if let castName = castTargetTypeName(of: unwrapped, aliases: scope.localBindings.aliases) {
             return ReceiverTypeBinding(typeName: castName, originOffset: offset)
         }
-        if let literalType = primitiveLiteralType(of: unwrapped) {
-            return ReceiverTypeBinding(typeName: literalType, originOffset: offset)
+        if let builtin = primitiveLiteralType(of: unwrapped) ?? ArithmeticTypeInferrer.typeName(of: unwrapped, scope: scope) {
+            return ReceiverTypeBinding(typeName: builtin, originOffset: offset)
         }
         return nil
     }
@@ -615,7 +615,7 @@ private enum ReceiverTypeExtractor {
         .booleanLiteralExpr: "Bool",
     ]
 
-    private static func primitiveLiteralType(of expr: ExprSyntax) -> String? {
+    fileprivate static func primitiveLiteralType(of expr: ExprSyntax) -> String? {
         if let direct = literalTypesBySyntax[expr.kind] {
             return direct
         }
@@ -654,6 +654,48 @@ private enum ReceiverTypeExtractor {
             }
         }
         return nil
+    }
+}
+
+private enum ArithmeticTypeInferrer {
+    private static let operators: Set<String> = ["+", "-", "*", "/", "%"]
+
+    static func typeName(of expr: ExprSyntax, scope: FileWalkScope) -> String? {
+        guard let sequence = expr.as(SequenceExprSyntax.self) else { return nil }
+        var literalTypes: Set<String> = []
+        var operandTypes: Set<String> = []
+        for (index, element) in sequence.elements.enumerated() {
+            if index.isMultiple(of: 2) {
+                let operand = ExprUnwrapper.unwrapParentheses(element)
+                if let literal = ReceiverTypeExtractor.primitiveLiteralType(of: operand) {
+                    literalTypes.insert(literal)
+                } else if let type = operandType(of: operand, scope: scope) {
+                    operandTypes.insert(type)
+                } else {
+                    return nil
+                }
+            } else if !isArithmeticOperator(element) {
+                return nil
+            }
+        }
+        return commonType(literals: literalTypes, operands: operandTypes)
+    }
+
+    private static func isArithmeticOperator(_ expr: ExprSyntax) -> Bool {
+        guard let binary = expr.as(BinaryOperatorExprSyntax.self) else { return false }
+        return operators.contains(binary.operator.text)
+    }
+
+    private static func operandType(of expr: ExprSyntax, scope: FileWalkScope) -> String? {
+        let binding = ReceiverTypeExtractor.bindingFromExpression(expr, offset: 0, scope: scope)
+        return binding.map(\.typeName).flatMap { TypeAliasPathResolver.isKnownBuiltinType($0) ? $0 : nil }
+    }
+
+    private static func commonType(literals: Set<String>, operands: Set<String>) -> String? {
+        if let only = operands.first {
+            return operands.count == 1 ? only : nil
+        }
+        return literals == ["Int", "Double"] ? "Double" : (literals.count == 1 ? literals.first : nil)
     }
 }
 

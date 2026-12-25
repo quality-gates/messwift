@@ -45,6 +45,11 @@ enum SyntaxHelpers {
         }
     }
 
+    static func isLazy(_ binding: PatternBindingSyntax) -> Bool {
+        let variable = binding.parent?.parent?.as(VariableDeclSyntax.self)
+        return variable?.modifiers.contains { $0.name.tokenKind == .keyword(.lazy) } ?? false
+    }
+
     static func isOverride(_ modifiers: DeclModifierListSyntax) -> Bool {
         modifiers.contains { $0.name.tokenKind == .keyword(.override) }
     }

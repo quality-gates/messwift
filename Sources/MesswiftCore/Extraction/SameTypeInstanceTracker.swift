@@ -24,8 +24,9 @@ struct SameTypeScopeStack {
         scopes[scopes.count - 1] = scope
     }
 
-    mutating func set(_ name: String, isSameType: Bool) {
-        scopes[scopes.count - 1][name] = isSameType
+    /// A `self` rebound without a declared type is the owner, as in ``let `self` = box.value``.
+    mutating func set(_ name: String, isSameType: Bool, hasDeclaredType: Bool = false) {
+        scopes[scopes.count - 1][name] = isSameType || (name == "self" && !hasDeclaredType)
     }
 
     func topShadowedTypes() -> Set<String> {
@@ -182,7 +183,11 @@ enum UsageDeclScanner {
                     isSelfKeyword: item.isSelfKeyword,
                     typeName: declaredType
                 )
-                state.sameTypes.set(item.name, isSameType: isSameType)
+                state.sameTypes.set(
+                    item.name,
+                    isSameType: isSameType,
+                    hasDeclaredType: binding.typeAnnotation != nil
+                )
             }
         }
     }

@@ -1015,7 +1015,7 @@ private enum PropertyMemberExtractor {
             var state = UsageScopeState(
                 owner: UsageOwnerContext(
                     ownerType: ownerKey.qualifiedName,
-                    isStaticContext: signature.isStatic,
+                    isStaticContext: signature.isStatic || !SyntaxHelpers.isLazy(binding),
                     sameTypeMemberNames: sameTypeMemberNames,
                     typeAliases: effectiveTypeAliases
                 ),
