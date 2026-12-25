@@ -65,9 +65,6 @@ enum NestedDeclarationExtractor {
             }
         }
         for item in statements {
-            if case .decl(let decl) = item.item, let variable = decl.as(VariableDeclSyntax.self) {
-                NestedShadowCollector.collectVariableShadows(variable, converter: context.converter, into: &shadows)
-            }
             walk(
                 Syntax(item),
                 enclosingOwnerKey: enclosingOwnerKey,
@@ -75,7 +72,9 @@ enum NestedDeclarationExtractor {
                 context: context,
                 accumulator: &accumulator
             )
-            if case .stmt(let stmt) = item.item, let guardStmt = stmt.as(GuardStmtSyntax.self) {
+            if case .decl(let decl) = item.item, let variable = decl.as(VariableDeclSyntax.self) {
+                NestedShadowCollector.collectVariableShadows(variable, converter: context.converter, into: &shadows)
+            } else if case .stmt(let stmt) = item.item, let guardStmt = stmt.as(GuardStmtSyntax.self) {
                 NestedShadowCollector.collectGuardShadows(guardStmt, converter: context.converter, into: &shadows)
             }
         }
@@ -119,24 +118,13 @@ enum NestedDeclarationExtractor {
             )
             return
         }
-        if let block = node.as(CodeBlockItemListSyntax.self) {
-            walkBlock(
-                block,
-                enclosingOwnerKey: enclosingOwnerKey,
-                enclosingShadows: enclosingShadows,
-                context: context,
-                accumulator: &accumulator
-            )
-            return
-        }
-        if let ifExpr = node.as(IfExprSyntax.self) {
-            walkIfExpr(
-                ifExpr,
-                enclosingOwnerKey: enclosingOwnerKey,
-                enclosingShadows: enclosingShadows,
-                context: context,
-                accumulator: &accumulator
-            )
+        if walkControlNode(
+            node,
+            enclosingOwnerKey: enclosingOwnerKey,
+            enclosingShadows: enclosingShadows,
+            context: context,
+            accumulator: &accumulator
+        ) {
             return
         }
         let nextShadows = enclosingShadows.union(
@@ -153,6 +141,95 @@ enum NestedDeclarationExtractor {
         }
     }
 
+    private static func walkControlNode(
+        _ node: Syntax,
+        enclosingOwnerKey: TypeKey?,
+        enclosingShadows: Set<String>,
+        context: ExtractionContext,
+        accumulator: inout DeclarationAccumulator
+    ) -> Bool {
+        if let block = node.as(CodeBlockItemListSyntax.self) {
+            walkBlock(
+                block,
+                enclosingOwnerKey: enclosingOwnerKey,
+                enclosingShadows: enclosingShadows,
+                context: context,
+                accumulator: &accumulator
+            )
+            return true
+        }
+        if let ifExpr = node.as(IfExprSyntax.self) {
+            walkIfExpr(
+                ifExpr,
+                enclosingOwnerKey: enclosingOwnerKey,
+                enclosingShadows: enclosingShadows,
+                context: context,
+                accumulator: &accumulator
+            )
+            return true
+        }
+        if let guardStmt = node.as(GuardStmtSyntax.self) {
+            var condShadows = enclosingShadows
+            walkConditions(
+                guardStmt.conditions,
+                enclosingOwnerKey: enclosingOwnerKey,
+                shadows: &condShadows,
+                context: context,
+                accumulator: &accumulator
+            )
+            walkBlock(
+                guardStmt.body.statements,
+                enclosingOwnerKey: enclosingOwnerKey,
+                enclosingShadows: enclosingShadows,
+                context: context,
+                accumulator: &accumulator
+            )
+            return true
+        }
+        if let whileStmt = node.as(WhileStmtSyntax.self) {
+            var condShadows = enclosingShadows
+            walkConditions(
+                whileStmt.conditions,
+                enclosingOwnerKey: enclosingOwnerKey,
+                shadows: &condShadows,
+                context: context,
+                accumulator: &accumulator
+            )
+            walkBlock(
+                whileStmt.body.statements,
+                enclosingOwnerKey: enclosingOwnerKey,
+                enclosingShadows: condShadows,
+                context: context,
+                accumulator: &accumulator
+            )
+            return true
+        }
+        return false
+    }
+
+    private static func walkConditions(
+        _ conditions: ConditionElementListSyntax,
+        enclosingOwnerKey: TypeKey?,
+        shadows: inout Set<String>,
+        context: ExtractionContext,
+        accumulator: inout DeclarationAccumulator
+    ) {
+        for element in conditions {
+            walk(
+                Syntax(element),
+                enclosingOwnerKey: enclosingOwnerKey,
+                enclosingShadows: shadows,
+                context: context,
+                accumulator: &accumulator
+            )
+            NestedShadowCollector.collectConditionElementShadows(
+                element,
+                converter: context.converter,
+                into: &shadows
+            )
+        }
+    }
+
     private static func walkIfExpr(
         _ ifExpr: IfExprSyntax,
         enclosingOwnerKey: TypeKey?,
@@ -160,15 +237,14 @@ enum NestedDeclarationExtractor {
         context: ExtractionContext,
         accumulator: inout DeclarationAccumulator
     ) {
-        walk(
-            Syntax(ifExpr.conditions),
+        var bodyShadows = enclosingShadows
+        walkConditions(
+            ifExpr.conditions,
             enclosingOwnerKey: enclosingOwnerKey,
-            enclosingShadows: enclosingShadows,
+            shadows: &bodyShadows,
             context: context,
             accumulator: &accumulator
         )
-        var bodyShadows = enclosingShadows
-        NestedShadowCollector.collectConditionShadows(ifExpr.conditions, converter: context.converter, into: &bodyShadows)
         walkBlock(
             ifExpr.body.statements,
             enclosingOwnerKey: enclosingOwnerKey,
@@ -220,8 +296,8 @@ private enum NestedShadowCollector {
     }
 
     static func accessorParameterShadows(for accessor: AccessorDeclSyntax) -> Set<String> {
-        if let param = accessor.parameters?.name.text {
-            return [SyntaxHelpers.normalizedIdentifier(param)]
+        if let raw = accessor.parameters?.name.text {
+            return raw == "_" ? [] : [SyntaxHelpers.normalizedIdentifier(raw)]
         }
         switch accessor.accessorSpecifier.tokenKind {
         case .keyword(.set), .keyword(.willSet):
@@ -238,8 +314,8 @@ private enum NestedShadowCollector {
         converter: SourceLocationConverter
     ) -> Set<String> {
         var shadows: Set<String> = []
-        if let whileStmt = node.as(WhileStmtSyntax.self) {
-            collectConditionShadows(whileStmt.conditions, converter: converter, into: &shadows)
+        if let accessor = node.as(AccessorDeclSyntax.self) {
+            shadows.formUnion(accessorParameterShadows(for: accessor))
         } else if let forStmt = node.as(ForStmtSyntax.self) {
             for (name, _) in PatternNameExtractor.names(from: forStmt.pattern, converter: converter) {
                 shadows.insert(name)
@@ -260,18 +336,26 @@ private enum NestedShadowCollector {
         into shadows: inout Set<String>
     ) {
         for element in conditions {
-            switch element.condition {
-            case .optionalBinding(let binding):
-                for (name, _) in PatternNameExtractor.names(from: binding.pattern, converter: converter) {
-                    shadows.insert(name)
-                }
-            case .matchingPattern(let matching):
-                for (name, _) in PatternNameExtractor.names(from: matching.pattern, converter: converter) {
-                    shadows.insert(name)
-                }
-            default:
-                break
+            collectConditionElementShadows(element, converter: converter, into: &shadows)
+        }
+    }
+
+    static func collectConditionElementShadows(
+        _ element: ConditionElementSyntax,
+        converter: SourceLocationConverter,
+        into shadows: inout Set<String>
+    ) {
+        switch element.condition {
+        case .optionalBinding(let binding):
+            for (name, _) in PatternNameExtractor.names(from: binding.pattern, converter: converter) {
+                shadows.insert(name)
             }
+        case .matchingPattern(let matching):
+            for (name, _) in PatternNameExtractor.names(from: matching.pattern, converter: converter) {
+                shadows.insert(name)
+            }
+        default:
+            break
         }
     }
 
@@ -325,10 +409,15 @@ private enum NestedShadowCollector {
         into shadows: inout Set<String>
     ) {
         for item in capture.items {
-            if let alias = item.name?.text {
-                shadows.insert(SyntaxHelpers.normalizedIdentifier(alias))
+            if let raw = item.name?.text {
+                if raw != "_" {
+                    shadows.insert(SyntaxHelpers.normalizedIdentifier(raw))
+                }
             } else if let ref = item.expression.as(DeclReferenceExprSyntax.self) {
-                shadows.insert(SyntaxHelpers.normalizedIdentifier(ref.baseName.text))
+                let raw = ref.baseName.text
+                if raw != "_" && raw != "self" {
+                    shadows.insert(SyntaxHelpers.normalizedIdentifier(raw))
+                }
             }
         }
     }
@@ -339,13 +428,15 @@ private enum NestedShadowCollector {
     ) {
         switch clause {
         case .simpleInput(let shorthand):
-            for param in shorthand {
+            for param in shorthand where param.name.text != "_" {
                 shadows.insert(SyntaxHelpers.normalizedIdentifier(param.name.text))
             }
         case .parameterClause(let full):
             for param in full.parameters {
                 let raw = (param.secondName ?? param.firstName).text
-                shadows.insert(SyntaxHelpers.normalizedIdentifier(raw))
+                if raw != "_" {
+                    shadows.insert(SyntaxHelpers.normalizedIdentifier(raw))
+                }
             }
         }
     }

@@ -25,6 +25,25 @@ struct SameTypeScopeStack {
         scopes[scopes.count - 1][name] = isSameType
     }
 
+    mutating func mergeBranches(
+        _ branchScopes: [[String: Bool]],
+        onto baseScope: [String: Bool]
+    ) {
+        restoreTopScope(baseScope)
+        var changedNames: Set<String> = []
+        for branch in branchScopes {
+            for (name, flag) in branch where flag != baseScope[name] {
+                changedNames.insert(name)
+            }
+        }
+        var merged = baseScope
+        for name in changedNames {
+            let outerFlag = contains(name)
+            merged[name] = branchScopes.contains { ($0[name] ?? outerFlag) == true }
+        }
+        restoreTopScope(merged)
+    }
+
     func contains(_ name: String) -> Bool {
         for scope in scopes.reversed() {
             if let flag = scope[name] {
@@ -68,9 +87,14 @@ enum UsageDeclScanner {
                 UsageExprScanner.scanRead(initExpr, state: &state)
             }
             UsageScanner.scanAccessorBlock(binding.accessorBlock, state: &state)
-            for (name, line) in PatternNameExtractor.names(from: binding.pattern, converter: state.converter) {
-                state.declareLocal(name: name, line: line, isLoopVariable: false)
-                state.sameTypes.set(name, isSameType: isSameType)
+            for item in PatternNameExtractor.bindings(from: binding.pattern, converter: state.converter) {
+                state.declareLocal(
+                    name: item.name,
+                    line: item.line,
+                    isLoopVariable: false,
+                    isSelfKeyword: item.isSelfKeyword
+                )
+                state.sameTypes.set(item.name, isSameType: isSameType)
             }
         }
     }
@@ -114,7 +138,7 @@ enum SameTypeInstanceTracker {
         guard let ownerType = state.ownerType else { return false }
         let unwrapped = unwrapExpr(expr)
         if let ref = unwrapped.as(DeclReferenceExprSyntax.self) {
-            if ref.baseName.text == "self" {
+            if ref.baseName.text == "self", state.resolve("self") == nil {
                 return true
             }
             let name = SyntaxHelpers.normalizedIdentifier(ref.baseName.text)

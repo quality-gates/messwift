@@ -96,12 +96,10 @@ enum FileReferenceScanner {
         if let member = node.as(MemberAccessExprSyntax.self) {
             let name = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
             let offset = member.declName.positionAfterSkippingLeadingTrivia.utf8Offset
-            let directCallArgCount = CallReferenceScanner.directCallArgumentCount(for: member)
+            let site = CallReferenceScanner.directCallSite(for: member, offset: offset)
             summary.referencedMemberNames.insert(name)
-            summary.referencedMemberSites[name, default: []].insert(
-                CallSiteFact(offset: offset, argumentCount: directCallArgCount)
-            )
-            if directCallArgCount == nil {
+            summary.referencedMemberSites[name, default: []].insert(site)
+            if site.argumentCount == nil {
                 summary.referencedPropertyNames.insert(name)
             }
             return
@@ -149,12 +147,29 @@ enum FileReferenceScanner {
 }
 
 private enum CallReferenceScanner {
-    static func directCallArgumentCount(for member: MemberAccessExprSyntax) -> Int? {
-        var current = Syntax(member)
+    static func directCallSite(for member: MemberAccessExprSyntax, offset: Int) -> CallSiteFact {
+        guard let innerCall = enclosingDirectCall(of: Syntax(member)) else {
+            return CallSiteFact(offset: offset, argumentCount: nil)
+        }
+        let argCount = callArgumentCount(innerCall)
+        let curriedCount: Int?
+        if let base = member.base, qualifiedTypePrefix(of: base) != nil {
+            curriedCount = enclosingCurriedCallArgumentCount(for: innerCall)
+        } else {
+            curriedCount = nil
+        }
+        return CallSiteFact(
+            offset: offset,
+            argumentCount: argCount,
+            curriedArgumentCount: curriedCount
+        )
+    }
+
+    private static func enclosingDirectCall(of node: Syntax) -> FunctionCallExprSyntax? {
+        var current = node
         while let parent = current.parent {
             if let call = parent.as(FunctionCallExprSyntax.self) {
-                guard call.calledExpression.id == current.id else { return nil }
-                return callArgumentCount(call)
+                return call.calledExpression.id == current.id ? call : nil
             }
             if let next = transparentCallWrapper(parent: parent) {
                 current = next
@@ -163,6 +178,21 @@ private enum CallReferenceScanner {
             return nil
         }
         return nil
+    }
+
+    private static func enclosingCurriedCallArgumentCount(for innerCall: FunctionCallExprSyntax) -> Int? {
+        guard isSingleUnlabeledArgumentCall(innerCall),
+              let outerCall = enclosingDirectCall(of: Syntax(innerCall)) else {
+            return nil
+        }
+        return callArgumentCount(outerCall)
+    }
+
+    private static func isSingleUnlabeledArgumentCall(_ call: FunctionCallExprSyntax) -> Bool {
+        call.arguments.count == 1
+            && call.arguments.first?.label == nil
+            && call.trailingClosure == nil
+            && call.additionalTrailingClosures.isEmpty
     }
 
     private static func callArgumentCount(_ call: FunctionCallExprSyntax) -> Int {
@@ -197,9 +227,14 @@ private enum CallReferenceScanner {
         let memberName = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
         let qualified = "\(typePrefix).\(memberName)"
         let offset = member.declName.positionAfterSkippingLeadingTrivia.utf8Offset
+        let curriedCount = enclosingCurriedCallArgumentCount(for: call)
         summary.typeQualifiedCalls.insert(qualified)
         summary.typeQualifiedCallSites[qualified, default: []].insert(
-            CallSiteFact(offset: offset, argumentCount: callArgumentCount(call))
+            CallSiteFact(
+                offset: offset,
+                argumentCount: callArgumentCount(call),
+                curriedArgumentCount: curriedCount
+            )
         )
     }
 
@@ -273,10 +308,13 @@ enum FileMutationScanner {
         into summary: inout FileReferenceSummary
     ) {
         if let ref = expr.as(DeclReferenceExprSyntax.self) {
-            let name = SyntaxHelpers.normalizedIdentifier(ref.baseName.text)
-            summary.mutatedIdentifiers.insert(name)
-            if let enclosingType, name != "self" {
-                summary.mutatedQualifiedMembers.insert("\(enclosingType).\(name)")
+            let raw = ref.baseName.text
+            if raw != "self" {
+                let name = SyntaxHelpers.normalizedIdentifier(raw)
+                summary.mutatedIdentifiers.insert(name)
+                if let enclosingType {
+                    summary.mutatedQualifiedMembers.insert("\(enclosingType).\(name)")
+                }
             }
             return
         }
@@ -297,7 +335,7 @@ enum FileMutationScanner {
         let base = ExprUnwrapper.unwrapParentheses(rawBase)
         if let baseRef = base.as(DeclReferenceExprSyntax.self) {
             recordDirectBaseMutation(
-                baseName: SyntaxHelpers.normalizedIdentifier(baseRef.baseName.text),
+                rawBaseName: baseRef.baseName.text,
                 memberName: memberName,
                 enclosingType: enclosingType,
                 into: &summary
@@ -311,17 +349,18 @@ enum FileMutationScanner {
     }
 
     private static func recordDirectBaseMutation(
-        baseName: String,
+        rawBaseName: String,
         memberName: String,
         enclosingType: String?,
         into summary: inout FileReferenceSummary
     ) {
-        if baseName == "Self" || baseName == "self" {
+        if rawBaseName == "Self" || rawBaseName == "self" {
             if let enclosingType {
                 summary.mutatedQualifiedMembers.insert("\(enclosingType).\(memberName)")
             }
             return
         }
+        let baseName = SyntaxHelpers.normalizedIdentifier(rawBaseName)
         summary.mutatedQualifiedMembers.insert("\(baseName).\(memberName)")
         if let first = baseName.first, first.isLowercase {
             summary.mutatedIdentifiers.insert(baseName)

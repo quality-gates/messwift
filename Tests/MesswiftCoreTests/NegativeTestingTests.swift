@@ -290,22 +290,55 @@ private func makeNegTempDir() throws -> URL {
 @Test func guardAndIfElseBranchesDoNotLeakConditionalShadowsIntoNestedFunctions() throws {
     let source = """
     func guardElsePrints(_ callback: ((Int) -> Void)?) {
-        guard let print = callback else {
-            func nested() { print(1) }
+        guard let print = callback,
+              { func inSecondGuardCond() { print(1) }; inSecondGuardCond(); return true }()
+        else {
+            func nested() { print(2) }
             nested()
             return
         }
-        print(2)
+        print(3)
     }
 
     func ifElsePrints(_ callback: ((Int) -> Void)?) {
-        if let print = callback {
-            func insideThen() { print(1) }
+        if let print = callback,
+           { func inSecondIfCond() { print(1) }; inSecondIfCond(); return true }() {
+            func insideThen() { print(2) }
             insideThen()
         } else {
-            func insideElse() { print(2) }
+            func insideElse() { print(3) }
             insideElse()
         }
+    }
+
+    func whileMultiClausePrints(_ next: () -> ((Int) -> Void)?) {
+        while let print = next(),
+              { func inSecondWhileCond() { print(1) }; inSecondWhileCond(); return true }() {
+            func insideWhile() { print(2) }
+            insideWhile()
+        }
+    }
+
+    struct SetterHost {
+        var hook: (Int) -> Void {
+            get { { _ in } }
+            set(print) {
+                func inTypeSetter() { print(1) }
+                inTypeSetter()
+            }
+        }
+    }
+
+    func localSetterHost() {
+        var hook: (Int) -> Void {
+            get { { _ in } }
+            set(print) {
+                func inLocalSetter() { print(1) }
+                inLocalSetter()
+            }
+        }
+        hook = { _ in }
+        _ = hook
     }
 
     private struct PrivateLogger {
@@ -313,14 +346,6 @@ private func makeNegTempDir() throws -> URL {
     }
 
     extension PrivateLogger {
-        var setterHook: Int {
-            get { 0 }
-            set(print) {
-                func inSetter() { print(1) }
-                inSetter()
-            }
-        }
-
         func fromExtension() {
             func inExt() { print(2) }
             inExt()
@@ -335,15 +360,55 @@ private func makeNegTempDir() throws -> URL {
     )
     #expect(report.errors.isEmpty)
     #expect(report.violations.map(\.rule) == ["DevelopmentCodeFragment", "DevelopmentCodeFragment"])
-    #expect(report.violations.map(\.beginLine) == [3, 15])
+    #expect(report.violations.map(\.beginLine) == [5, 18])
+
+    let unshadowedSetterSource = """
+    struct UnshadowedSetterHost {
+        var hook: (Int) -> Void {
+            get { { _ in } }
+            set {
+                _ = newValue
+                func inTypeSetter() { print(1) }
+                inTypeSetter()
+            }
+        }
+    }
+
+    func unshadowedLocalSetterHost() {
+        var hook: (Int) -> Void {
+            get { { _ in } }
+            set {
+                _ = newValue
+                func inLocalSetter() { print(1) }
+                inLocalSetter()
+            }
+        }
+        hook = { _ in }
+        _ = hook
+    }
+    """
+    let unshadowedReport = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/UnshadowedSetters.swift", source: unshadowedSetterSource)],
+        rules: loaded.rules
+    )
+    #expect(unshadowedReport.errors.isEmpty)
+    #expect(unshadowedReport.violations.map(\.rule) == ["DevelopmentCodeFragment", "DevelopmentCodeFragment"])
+    #expect(unshadowedReport.violations.map(\.beginLine) == [6, 17])
 }
 
-@Test func sameTypeTrackingPreservesClosureCapturesIfConfigAndRejectsEscapedSelf() throws {
+@Test func sameTypeTrackingPreservesClosureCapturesIfConfigAndShadowsAcrossAllBranches() throws {
     let source = """
+    struct UnrelatedBox {
+        let keptWithoutElse = 0
+        let allBranchShadowed = 0
+    }
+
     struct CapturedPeer {
         private let hidden = 1
         private let ifConfigField = 2
-        private let dead = 3
+        private let keptWithoutElse = 3
+        private let allBranchShadowed = 4
+        private let dead = 5
 
         func captureExplicit(_ other: CapturedPeer) -> () -> Int {
             return { [other] in other.hidden }
@@ -358,20 +423,147 @@ private func makeNegTempDir() throws -> URL {
             return copy.ifConfigField
         }
 
-        func escapedSelf(_ `self`: Int) -> Int {
-            `self`.dead
+        func partialShadowWithoutElse(_ other: CapturedPeer) -> Int {
+            #if DEBUG
+            let other = UnrelatedBox()
+            #endif
+            return other.keptWithoutElse
+        }
+
+        func shadowedInEveryBranch(_ other: CapturedPeer) -> Int {
+            #if DEBUG
+            let other = UnrelatedBox()
+            #else
+            let other = UnrelatedBox()
+            #endif
+            return other.allBranchShadowed
+        }
+
+        func escapedSelf(_ `self`: UnrelatedBox) -> Int {
+            `self`.allBranchShadowed
         }
     }
     """
 
     let loaded = try RulesetLoader.load(spec: "unusedcode")
     let report = Analyzer.analyze(
-        sources: [(path: "Sources/Neg/CaptureAndEscapedSelf.swift", source: source)],
+        sources: [(path: "Sources/Neg/CaptureAndIfConfig.swift", source: source)],
         rules: loaded.rules
     )
     #expect(report.errors.isEmpty)
-    #expect(report.violations.map(\.description) == [
+    let unusedFields = report.violations.filter { $0.rule == "UnusedPrivateField" }
+    #expect(unusedFields.map(\.description) == [
+        "Avoid unused private fields such as 'allBranchShadowed'.",
         "Avoid unused private fields such as 'dead'.",
+    ])
+}
+
+@Test func curriedTypeQualifiedCallsRespectInstanceAndStaticOverloadArities() throws {
+    let source = """
+    struct FileCurriedTarget {
+        fileprivate func ping() {}
+        fileprivate func ping(_ x: Int) { _ = x }
+
+        fileprivate static func make() -> () -> Void { {} }
+        fileprivate static func make(_ x: Int) -> () -> Void { { _ = x } }
+    }
+
+    func invokeCurriedExternal(_ t: FileCurriedTarget) {
+        FileCurriedTarget.ping(t)()
+        FileCurriedTarget.make(1)()
+    }
+
+    struct IntraCurriedTarget {
+        private func ping() {}
+        private func ping(_ x: Int) { _ = x }
+
+        private static func make() -> () -> Void { {} }
+        private static func make(_ x: Int) -> () -> Void { { _ = x } }
+
+        func entry(_ other: IntraCurriedTarget) {
+            Self.ping(other)()
+            Self.make(1)()
+        }
+    }
+    """
+
+    let loaded = try RulesetLoader.load(spec: "unusedcode")
+    let report = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/CurriedOverloads.swift", source: source)],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.map { "\($0.typeName).\($0.methodName)@\($0.beginLine)" } == [
+        "FileCurriedTarget.ping@3",
+        "FileCurriedTarget.make@5",
+        "IntraCurriedTarget.ping@16",
+        "IntraCurriedTarget.make@18",
+    ])
+}
+
+@Test func escapedSelfAndUnderscoreBindingsAreTrackedWithoutFalseGlobalMutations() throws {
+    let source = """
+    struct MutableBox { var count = 0 }
+
+    final class EscapedHost {
+        static var count = 0
+        private let live = 1
+        private let `_` = 2
+
+        static func touchEscapedSelf(_ `self`: inout MutableBox) {
+            `self`.count = 1
+        }
+
+        func readShadowedSelf(_ `self`: Int) -> Int {
+            return self
+        }
+
+        func unreadEscapedParams(_ `self`: Int, _ `_`: Int) -> Int {
+            return live
+        }
+
+        func unreadEscapedLocals() {
+            let `self` = 1
+            let `_` = 2
+        }
+
+        func weakSelfShorthand() -> () -> Int {
+            return { [weak self] in
+                guard let self else { return 0 }
+                return self.live
+            }
+        }
+    }
+
+    struct EscapedUnusedMethodHost {
+        private func `_`() {}
+    }
+
+    struct EscapedUsedFieldHost {
+        private let `_` = 1
+        func read() -> Int { `_` }
+    }
+
+    struct EscapedUsedMethodHost {
+        private func `_`() {}
+        func run() { `_`() }
+    }
+    """
+
+    let loaded = try RulesetLoader.load(spec: "design,unusedcode")
+    let report = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/EscapedSelfAndUnderscore.swift", source: source)],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.filter { $0.rule == "GlobalVariable" }.isEmpty)
+    #expect(report.violations.map { "\($0.rule)@\($0.beginLine):\($0.description)" } == [
+        "UnusedPrivateField@6:Avoid unused private fields such as '_'.",
+        "UnusedFormalParameter@16:Avoid unused parameters such as '_'.",
+        "UnusedFormalParameter@16:Avoid unused parameters such as 'self'.",
+        "UnusedLocalVariable@21:Avoid unused local variables such as 'self'.",
+        "UnusedLocalVariable@22:Avoid unused local variables such as '_'.",
+        "UnusedPrivateMethod@34:Avoid unused private methods such as '_'.",
     ])
 }
 

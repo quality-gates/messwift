@@ -295,6 +295,8 @@ public struct TypeMemberReferences: Sendable, Hashable {
     public let readMemberNames: Set<String>
     public let calledMemberNames: Set<String>
     public let calledMemberArities: [String: Set<Int>]
+    public let curriedMemberArities: [String: Set<Int>]
+    public let curriedStaticMemberArities: [String: Set<Int>]
     public let initializerReadMemberNames: Set<String>
     public let initializerCalledMemberNames: Set<String>
     public let initializerCalledMemberArities: [String: Set<Int>]
@@ -303,6 +305,8 @@ public struct TypeMemberReferences: Sendable, Hashable {
         readMemberNames: Set<String> = [],
         calledMemberNames: Set<String> = [],
         calledMemberArities: [String: Set<Int>] = [:],
+        curriedMemberArities: [String: Set<Int>] = [:],
+        curriedStaticMemberArities: [String: Set<Int>] = [:],
         initializerReadMemberNames: Set<String> = [],
         initializerCalledMemberNames: Set<String> = [],
         initializerCalledMemberArities: [String: Set<Int>] = [:]
@@ -310,6 +314,8 @@ public struct TypeMemberReferences: Sendable, Hashable {
         self.readMemberNames = readMemberNames
         self.calledMemberNames = calledMemberNames
         self.calledMemberArities = calledMemberArities
+        self.curriedMemberArities = curriedMemberArities
+        self.curriedStaticMemberArities = curriedStaticMemberArities
         self.initializerReadMemberNames = initializerReadMemberNames
         self.initializerCalledMemberNames = initializerCalledMemberNames
         self.initializerCalledMemberArities = initializerCalledMemberArities
@@ -459,10 +465,12 @@ public struct GlobalVarFacts: Sendable, Hashable {
 public struct CallSiteFact: Sendable, Hashable {
     public let offset: Int
     public let argumentCount: Int?
+    public let curriedArgumentCount: Int?
 
-    public init(offset: Int, argumentCount: Int?) {
+    public init(offset: Int, argumentCount: Int?, curriedArgumentCount: Int? = nil) {
         self.offset = offset
         self.argumentCount = argumentCount
+        self.curriedArgumentCount = curriedArgumentCount
     }
 }
 

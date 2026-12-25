@@ -107,7 +107,7 @@ enum UnusedFieldEvaluator {
     }
 
     private static func isCheckablePrivateField(_ field: FieldFacts) -> Bool {
-        field.isStored && field.access.isPrivateSurface && field.name != "_"
+        field.isStored && field.access.isPrivateSurface
     }
 
     private static func isPrivateFieldUsed(
@@ -187,10 +187,11 @@ private struct PrivateMethodCallLookup {
             if let range = method.byteOffsetRange, range.contains(site.offset) {
                 return false
             }
-            guard checkArity, let argCount = site.argumentCount else {
-                return true
-            }
-            return UnusedMethodEvaluator.argumentCountMatches(argCount, for: method)
+            guard checkArity else { return true }
+            let effectiveArgCount = (!method.signature.isStatic ? site.curriedArgumentCount : nil)
+                ?? site.argumentCount
+            guard let effectiveArgCount else { return true }
+            return UnusedMethodEvaluator.argumentCountMatches(effectiveArgCount, for: method)
         }
     }
 }
@@ -273,7 +274,6 @@ enum UnusedMethodEvaluator {
         method.kind == .method
             && method.signature.access.isPrivateSurface
             && !method.signature.isOverride
-            && method.name != "_"
     }
 
     private static func isPrivateMethodUsed(
@@ -350,7 +350,11 @@ enum UnusedMethodEvaluator {
         guard refs.calledMemberNames.contains(method.name) else {
             return false
         }
-        return matchesArity(refs.calledMemberArities[method.name], for: method, checkArity: checkArity)
+        let extraArities = method.signature.isStatic
+            ? refs.curriedStaticMemberArities[method.name]
+            : refs.curriedMemberArities[method.name]
+        let combined = (refs.calledMemberArities[method.name] ?? []).union(extraArities ?? [])
+        return matchesArity(combined.isEmpty ? nil : combined, for: method, checkArity: checkArity)
     }
 
     private static func matchesArity(
@@ -412,7 +416,7 @@ enum UnusedBindingEvaluator {
             return []
         }
         return function.usage.unreadParameters.compactMap { param in
-            guard !param.isWildcard, param.name != "_" else { return nil }
+            guard !param.isWildcard else { return nil }
             let span = SourceSpan(file: function.span.file, beginLine: param.line, endLine: param.line, effectiveLines: 1)
             return context.makeFunctionViolation(for: function, span: span, args: [param.name])
         }
@@ -423,7 +427,7 @@ enum UnusedBindingEvaluator {
         exceptions: Set<String>,
         allowUnusedForeach: Bool
     ) -> Bool {
-        guard !local.isRead, local.name != "_" else {
+        guard !local.isRead else {
             return false
         }
         if exceptions.contains(local.name) {

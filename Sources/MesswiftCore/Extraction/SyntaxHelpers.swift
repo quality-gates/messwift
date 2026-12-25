@@ -155,12 +155,25 @@ enum SyntaxHelpers {
     }
 }
 
+struct PatternBindingName {
+    let name: String
+    let line: Int
+    let isSelfKeyword: Bool
+}
+
 enum PatternNameExtractor {
     static func names(
         from pattern: PatternSyntax,
         converter: SourceLocationConverter
     ) -> [(String, Int)] {
-        var result: [(String, Int)] = []
+        bindings(from: pattern, converter: converter).map { ($0.name, $0.line) }
+    }
+
+    static func bindings(
+        from pattern: PatternSyntax,
+        converter: SourceLocationConverter
+    ) -> [PatternBindingName] {
+        var result: [PatternBindingName] = []
         collect(pattern, converter: converter, into: &result)
         return result
     }
@@ -168,13 +181,19 @@ enum PatternNameExtractor {
     private static func collect(
         _ pattern: PatternSyntax,
         converter: SourceLocationConverter,
-        into result: inout [(String, Int)]
+        into result: inout [PatternBindingName]
     ) {
         if let ident = pattern.as(IdentifierPatternSyntax.self) {
             let raw = ident.identifier.text
             if raw != "_" {
                 let name = SyntaxHelpers.normalizedIdentifier(raw)
-                result.append((name, SyntaxHelpers.line(of: ident.identifier, converter: converter)))
+                result.append(
+                    PatternBindingName(
+                        name: name,
+                        line: SyntaxHelpers.line(of: ident.identifier, converter: converter),
+                        isSelfKeyword: raw == "self"
+                    )
+                )
             }
             return
         }
@@ -196,7 +215,7 @@ enum PatternNameExtractor {
     private static func collectFromExpr(
         _ node: Syntax,
         converter: SourceLocationConverter,
-        into result: inout [(String, Int)]
+        into result: inout [PatternBindingName]
     ) {
         if let patternExpr = node.as(PatternExprSyntax.self) {
             collect(patternExpr.pattern, converter: converter, into: &result)
