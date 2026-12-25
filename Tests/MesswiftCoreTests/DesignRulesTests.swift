@@ -875,10 +875,11 @@ private func analyzeDesignMulti(
 }
 
 @Test func callbackReferencesConnectOnlyInstanceMethods() throws {
-    func count(_ callback: String) throws -> Int {
+    func count(_ callback: String, field: String = "") throws -> Int {
         let source = """
         func rec(_ n: Int, h: (Int) -> Void) { h(n) }
         final class Loader {
+            \(field)
             var failures = 0
             var attempts = 0
             func load() {
@@ -895,4 +896,6 @@ private func analyzeDesignMulti(
     }
     #expect(try count("let onError: (Int) -> Void = { _ in }; rec(attempts, h: onError)") == 1)
     #expect(try count("rec(attempts, h: Loader().onError)") == 1)
+    #expect(try count("rec(attempts, h: onError)", field: "static let onError = 1") == 0)
+    #expect(try count("attempts += onError", field: "var onError: Int { 1 }") == 1)
 }

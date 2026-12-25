@@ -52,7 +52,7 @@ public enum CohesionMetrics {
             }
         }
         return MethodIndex(
-            fieldNames: Set(fields.map(\.name)),
+            fieldNames: Set(fields.filter { !$0.isStatic }.map(\.name)),
             accessorFieldByName: accessorFieldByName,
             nonAccessorIndicesByName: nonAccessorIndicesByName
         )
