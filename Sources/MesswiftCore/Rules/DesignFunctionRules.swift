@@ -27,13 +27,17 @@ enum DesignFunctionRules {
                 since: "0.2"
             )
         )
-        return RuleEntry(descriptor: descriptor, evaluator: .function { function, context in
-            guard let call = function.usage.calls.first(where: isExitCall) else {
-                return []
+        return RuleEntry(descriptor: descriptor, evaluator: .project { project, context in
+            let typeMembers = callableMemberTable(in: project)
+            return project.allFunctions.compactMap { function in
+                let ownerMembers = function.ownerKey.flatMap { typeMembers[$0] } ?? [:]
+                guard let call = function.usage.calls.first(where: { isExitCall($0, ownerMembers: ownerMembers) }) else {
+                    return nil
+                }
+                let span = singleLineSpan(file: function.span.file, line: call.line)
+                let noun = function.ownerType == nil ? "function" : "method"
+                return context.makeFunctionViolation(for: function, span: span, args: [noun, function.name])
             }
-            let span = singleLineSpan(file: function.span.file, line: call.line)
-            let noun = function.ownerType == nil ? "function" : "method"
-            return [context.makeFunctionViolation(for: function, span: span, args: [noun, function.name])]
         })
     }
 
@@ -96,25 +100,21 @@ enum DesignFunctionRules {
             ]),
             knownProperties: ["unwanted-functions", "ignore-namespaces"]
         )
-        return RuleEntry(descriptor: descriptor, evaluator: .function { function, context in
+        return RuleEntry(descriptor: descriptor, evaluator: .project { project, context in
             let ignoreNamespaces = context.properties.bool("ignore-namespaces", default: false)
             let unwanted = parseUnwantedFunctions(
                 from: context.properties,
                 ignoreNamespaces: ignoreNamespaces
             )
             guard !unwanted.isEmpty else { return [] }
-            let noun = function.ownerType == nil ? "function" : "method"
-            let image = function.ownerType.map { "\($0)::\(function.name)" } ?? function.name
-
-            return function.usage.calls.compactMap { call in
-                guard isUnwantedDebugCall(call, unwanted: unwanted, ignoreNamespaces: ignoreNamespaces) else {
-                    return nil
-                }
-                let span = singleLineSpan(file: function.span.file, line: call.line)
-                return context.makeFunctionViolation(
-                    for: function,
-                    span: span,
-                    args: [noun, image, call.name]
+            let typeMembers = callableMemberTable(in: project)
+            return project.allFunctions.flatMap { function in
+                evaluateDebugCalls(
+                    in: function,
+                    ownerMembers: function.ownerKey.flatMap { typeMembers[$0] } ?? [:],
+                    unwanted: unwanted,
+                    ignoreNamespaces: ignoreNamespaces,
+                    context: context
                 )
             }
         })
@@ -141,12 +141,68 @@ enum DesignFunctionRules {
         })
     }
 
-    private static func isExitCall(_ call: CallFact) -> Bool {
-        guard !call.isSelfCall, exitFunctionNames.contains(call.name) else {
+    private enum MemberCallableKind {
+        case zeroArgOnly
+        case acceptsArguments
+    }
+
+    private static func callableMemberTable(in project: ProjectFacts) -> [TypeKey: [String: MemberCallableKind]] {
+        var result: [TypeKey: [String: MemberCallableKind]] = [:]
+        for type in project.types {
+            var members: [String: MemberCallableKind] = [:]
+            for method in type.methods {
+                let kind: MemberCallableKind = method.signature.parameters.isEmpty ? .zeroArgOnly : .acceptsArguments
+                if members[method.name] != .acceptsArguments {
+                    members[method.name] = kind
+                }
+            }
+            for field in type.fields where field.isCallable {
+                members[field.name] = .acceptsArguments
+            }
+            result[type.key] = members
+        }
+        return result
+    }
+
+    private static func shadowsCall(_ call: CallFact, ownerMembers: [String: MemberCallableKind]) -> Bool {
+        guard let kind = ownerMembers[call.name] else { return false }
+        switch kind {
+        case .acceptsArguments:
+            return true
+        case .zeroArgOnly:
+            return call.argumentCount == 0
+        }
+    }
+
+    private static func evaluateDebugCalls(
+        in function: FunctionFacts,
+        ownerMembers: [String: MemberCallableKind],
+        unwanted: Set<String>,
+        ignoreNamespaces: Bool,
+        context: RuleContext
+    ) -> [Violation] {
+        let noun = function.ownerType == nil ? "function" : "method"
+        let image = function.ownerType.map { "\($0)::\(function.name)" } ?? function.name
+        return function.usage.calls.compactMap { call in
+            guard isUnwantedDebugCall(
+                call,
+                ownerMembers: ownerMembers,
+                unwanted: unwanted,
+                ignoreNamespaces: ignoreNamespaces
+            ) else {
+                return nil
+            }
+            let span = singleLineSpan(file: function.span.file, line: call.line)
+            return context.makeFunctionViolation(for: function, span: span, args: [noun, image, call.name])
+        }
+    }
+
+    private static func isExitCall(_ call: CallFact, ownerMembers: [String: MemberCallableKind]) -> Bool {
+        guard !call.isSelfCall, !call.isShadowed, exitFunctionNames.contains(call.name) else {
             return false
         }
         if call.qualifiedName == call.name {
-            return true
+            return !shadowsCall(call, ownerMembers: ownerMembers)
         }
         let suffix = ".\(call.name)"
         guard call.qualifiedName.hasSuffix(suffix) else {
@@ -178,9 +234,14 @@ enum DesignFunctionRules {
 
     private static func isUnwantedDebugCall(
         _ call: CallFact,
+        ownerMembers: [String: MemberCallableKind],
         unwanted: Set<String>,
         ignoreNamespaces: Bool
     ) -> Bool {
+        guard !call.isShadowed else { return false }
+        if call.qualifiedName == call.name, shadowsCall(call, ownerMembers: ownerMembers) {
+            return false
+        }
         let qualified = call.qualifiedName.lowercased()
         if unwanted.contains(qualified) {
             return true

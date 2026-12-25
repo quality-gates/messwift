@@ -158,8 +158,21 @@ struct UsageScopeState {
         readMemberNames.insert(name)
     }
 
-    mutating func markTypeMemberCall(name: String, qualifiedName: String, line: Int) {
-        calls.append(CallFact(name: name, qualifiedName: qualifiedName, line: line, isSelfCall: false))
+    mutating func markTypeMemberCall(
+        name: String,
+        qualifiedName: String,
+        line: Int,
+        argumentCount: Int = 0
+    ) {
+        calls.append(
+            CallFact(
+                name: name,
+                qualifiedName: qualifiedName,
+                line: line,
+                isSelfCall: false,
+                argumentCount: argumentCount
+            )
+        )
         calledMemberNames.insert(name)
     }
 
@@ -168,19 +181,49 @@ struct UsageScopeState {
         qualifiedName: String,
         line: Int,
         isSelfCall: Bool,
-        isUnqualified: Bool
+        isUnqualified: Bool,
+        argumentCount: Int = 0
     ) {
-        calls.append(CallFact(name: name, qualifiedName: qualifiedName, line: line, isSelfCall: isSelfCall))
         if isSelfCall {
+            calls.append(
+                CallFact(
+                    name: name,
+                    qualifiedName: qualifiedName,
+                    line: line,
+                    isSelfCall: true,
+                    argumentCount: argumentCount
+                )
+            )
             selfMethodCalls.insert(name)
             calledMemberNames.insert(name)
             return
         }
-        guard isUnqualified else { return }
-        if let entry = resolve(name) {
+        if isUnqualified, let entry = resolve(name) {
             markEntryRead(entry, inOutOnly: false)
-            if !entry.fallsThroughToMember { return }
+            if !entry.fallsThroughToMember {
+                calls.append(
+                    CallFact(
+                        name: name,
+                        qualifiedName: qualifiedName,
+                        line: line,
+                        isSelfCall: false,
+                        isShadowed: true,
+                        argumentCount: argumentCount
+                    )
+                )
+                return
+            }
         }
+        calls.append(
+            CallFact(
+                name: name,
+                qualifiedName: qualifiedName,
+                line: line,
+                isSelfCall: false,
+                argumentCount: argumentCount
+            )
+        )
+        guard isUnqualified else { return }
         if isCandidateSelfMember(name) {
             selfMethodCalls.insert(name)
             calledMemberNames.insert(name)
@@ -451,13 +494,16 @@ enum UsageScanner {
             UsageDeclScanner.scanVariable(variable, state: &state)
             return
         }
-        if let localFunc = decl.as(FunctionDeclSyntax.self), let body = localFunc.body {
-            state.pushScope()
-            for param in SyntaxHelpers.parameters(from: localFunc.signature.parameterClause, converter: state.converter) {
-                state.declareShadow(name: param.name)
+        if let localFunc = decl.as(FunctionDeclSyntax.self) {
+            state.declareShadow(name: SyntaxHelpers.normalizedIdentifier(localFunc.name.text))
+            if let body = localFunc.body {
+                state.pushScope()
+                for param in SyntaxHelpers.parameters(from: localFunc.signature.parameterClause, converter: state.converter) {
+                    state.declareShadow(name: param.name)
+                }
+                scanStatements(body.statements, state: &state)
+                state.popScope()
             }
-            scanStatements(body.statements, state: &state)
-            state.popScope()
         }
     }
 
@@ -914,7 +960,10 @@ enum UsageExprScanner {
     }
 
     private static func scanCall(_ call: FunctionCallExprSyntax, state: inout UsageScopeState) {
-        UsageMemberScanner.scanCallTarget(call.calledExpression, state: &state)
+        let argCount = call.arguments.count
+            + (call.trailingClosure == nil ? 0 : 1)
+            + call.additionalTrailingClosures.count
+        UsageMemberScanner.scanCallTarget(call.calledExpression, argumentCount: argCount, state: &state)
         for arg in call.arguments {
             scanRead(arg.expression, state: &state)
         }
@@ -966,16 +1015,27 @@ enum UsageMemberScanner {
         UsageExprScanner.scanChildren(Syntax(keyPath), state: &state)
     }
 
-    static func scanCallTarget(_ target: ExprSyntax, state: inout UsageScopeState) {
+    static func scanCallTarget(
+        _ target: ExprSyntax,
+        argumentCount: Int,
+        state: inout UsageScopeState
+    ) {
         let unwrapped = unwrapExpr(target)
         let line = SyntaxHelpers.line(of: unwrapped, converter: state.converter)
         if let ref = unwrapped.as(DeclReferenceExprSyntax.self) {
             let name = SyntaxHelpers.normalizedIdentifier(ref.baseName.text)
-            state.markCall(name: name, qualifiedName: name, line: line, isSelfCall: false, isUnqualified: true)
+            state.markCall(
+                name: name,
+                qualifiedName: name,
+                line: line,
+                isSelfCall: false,
+                isUnqualified: true,
+                argumentCount: argumentCount
+            )
             return
         }
         if let member = unwrapped.as(MemberAccessExprSyntax.self) {
-            scanMemberCallTarget(member, line: line, state: &state)
+            scanMemberCallTarget(member, line: line, argumentCount: argumentCount, state: &state)
             return
         }
         UsageExprScanner.scanRead(target, state: &state)
@@ -984,20 +1044,28 @@ enum UsageMemberScanner {
     private static func scanMemberCallTarget(
         _ member: MemberAccessExprSyntax,
         line: Int,
+        argumentCount: Int,
         state: inout UsageScopeState
     ) {
         let name = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
         if let base = member.base, isSelfReference(base) {
-            state.markCall(name: name, qualifiedName: "self.\(name)", line: line, isSelfCall: true, isUnqualified: false)
+            state.markCall(
+                name: name,
+                qualifiedName: "self.\(name)",
+                line: line,
+                isSelfCall: true,
+                isUnqualified: false,
+                argumentCount: argumentCount
+            )
             return
         }
         let qualified = normalizedQualifiedName(member, memberName: name)
         if let base = member.base, isSelfTypeReference(base, ownerType: state.ownerType) {
-            state.markTypeMemberCall(name: name, qualifiedName: qualified, line: line)
+            state.markTypeMemberCall(name: name, qualifiedName: qualified, line: line, argumentCount: argumentCount)
             return
         }
         if let base = member.base, SameTypeInstanceTracker.isSameTypeExpr(base, state: state) {
-            state.markTypeMemberCall(name: name, qualifiedName: qualified, line: line)
+            state.markTypeMemberCall(name: name, qualifiedName: qualified, line: line, argumentCount: argumentCount)
             UsageExprScanner.scanRead(base, state: &state)
             return
         }
@@ -1006,7 +1074,8 @@ enum UsageMemberScanner {
             qualifiedName: qualified,
             line: line,
             isSelfCall: false,
-            isUnqualified: false
+            isUnqualified: false,
+            argumentCount: argumentCount
         )
         if let base = member.base {
             UsageExprScanner.scanRead(base, state: &state)

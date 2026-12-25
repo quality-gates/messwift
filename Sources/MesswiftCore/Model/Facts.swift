@@ -116,12 +116,23 @@ public struct CallFact: Sendable, Hashable {
     public let qualifiedName: String
     public let line: Int
     public let isSelfCall: Bool
+    public let isShadowed: Bool
+    public let argumentCount: Int
 
-    public init(name: String, qualifiedName: String, line: Int, isSelfCall: Bool) {
+    public init(
+        name: String,
+        qualifiedName: String,
+        line: Int,
+        isSelfCall: Bool,
+        isShadowed: Bool = false,
+        argumentCount: Int = 0
+    ) {
         self.name = name
         self.qualifiedName = qualifiedName
         self.line = line
         self.isSelfCall = isSelfCall
+        self.isShadowed = isShadowed
+        self.argumentCount = argumentCount
     }
 }
 

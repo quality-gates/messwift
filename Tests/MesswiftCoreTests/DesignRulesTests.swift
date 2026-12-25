@@ -790,3 +790,63 @@ private func analyzeDesignMulti(
     )
     #expect(underThreshold.isEmpty)
 }
+
+@Test func developmentCodeFragmentAndExitExpressionRespectShadowingAndSameTypeMethods() throws {
+    let source = """
+    struct Logger {
+        func print(_ message: String) { _ = message }
+        func exit(_ code: Int) { _ = code }
+        func callOwn() {
+            print("own")
+            exit(0)
+        }
+        func callExplicitGlobal() {
+            Swift.print("real")
+            Darwin.exit(1)
+        }
+    }
+
+    extension Logger {
+        func callOwnFromExtension() {
+            print("ext")
+            exit(0)
+        }
+    }
+
+    func shadowedByParams(print: (String) -> Void, exit: (Int) -> Void) {
+        print("param")
+        exit(0)
+    }
+
+    func shadowedByLocals() {
+        let print: (String) -> Void = { _ = $0 }
+        let exit: (Int) -> Void = { _ = $0 }
+        print("local")
+        exit(0)
+        Swift.print("explicit")
+        Darwin.exit(2)
+    }
+
+    func shadowedByClosure(_ run: ((String) -> Void, (Int) -> Void) -> Void) {
+        run({ print in _ = print }, { _ in })
+        let closure: ((String) -> Void, (Int) -> Void) -> Void = { print, exit in
+            print("closure")
+            exit(0)
+        }
+        _ = closure
+    }
+
+    func shadowedByNestedFunc() {
+        func print(_ s: String) { _ = s }
+        func exit(_ c: Int) { _ = c }
+        print("nested")
+        exit(0)
+    }
+    """
+
+    let debugViolations = try analyzeDesignSingle(source, ruleName: "DevelopmentCodeFragment")
+    #expect(debugViolations.map(\.beginLine) == [9, 31])
+
+    let exitViolations = try analyzeDesignSingle(source, ruleName: "ExitExpression")
+    #expect(exitViolations.map(\.beginLine) == [10, 32])
+}
