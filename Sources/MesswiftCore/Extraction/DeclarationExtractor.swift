@@ -245,6 +245,7 @@ enum DeclarationExtractor {
                 context: context
             )
             accumulator.freeFunctions.append(facts)
+            NestedDeclarationExtractor.extract(from: fn.body?.statements, context: context, accumulator: &accumulator)
             return
         }
         if let variable = decl.as(VariableDeclSyntax.self) {
@@ -311,15 +312,18 @@ enum TypeFragmentBuilder {
         let ownerKey: TypeKey
         let defaultAccess: AccessLevel
         let genericParams: Set<String>
+        let localScopeID: String?
     }
 
     static func build(
         header: TypeHeader,
         enclosingGenericParams: Set<String> = [],
+        localScopeID: String? = nil,
         context: ExtractionContext,
         accumulator: inout DeclarationAccumulator
     ) {
-        let privateFile = (!header.isExtension && header.access.isPrivateSurface) ? context.path : nil
+        let privateFile = localScopeID
+            ?? ((!header.isExtension && header.access.isPrivateSurface) ? context.path : nil)
         let key = TypeKey(
             module: context.module,
             qualifiedName: header.qualifiedName,
@@ -343,7 +347,8 @@ enum TypeFragmentBuilder {
         let scope = MemberScope(
             ownerKey: key,
             defaultAccess: defaultAccess,
-            genericParams: genericParameterNames
+            genericParams: genericParameterNames,
+            localScopeID: localScopeID
         )
 
         var members = TypeMemberAccumulator()
@@ -434,6 +439,7 @@ enum TypeFragmentBuilder {
             build(
                 header: nested,
                 enclosingGenericParams: scope.genericParams,
+                localScopeID: scope.localScopeID,
                 context: context,
                 accumulator: &accumulator
             )
@@ -464,7 +470,8 @@ enum TypeFragmentBuilder {
             ownerKey: scope.ownerKey,
             defaultAccess: scope.defaultAccess,
             context: context,
-            members: &members
+            members: &members,
+            accumulator: &accumulator
         )
     }
 
@@ -531,7 +538,8 @@ enum TypeFragmentBuilder {
                     parameters: []
                 ),
                 context: context,
-                members: &members
+                members: &members,
+                accumulator: &accumulator
             )
         }
     }
@@ -542,7 +550,8 @@ enum TypeFragmentBuilder {
         ownerKey: TypeKey,
         signature: FunctionSignatureFacts,
         context: ExtractionContext,
-        members: inout TypeMemberAccumulator
+        members: inout TypeMemberAccumulator,
+        accumulator: inout DeclarationAccumulator
     ) {
         if let initializer = binding.initializer?.value {
             var state = UsageScopeState(
@@ -575,6 +584,7 @@ enum TypeFragmentBuilder {
                 members.readMemberNames.formUnion(usageResult.readMemberNames)
                 members.calledMemberNames.formUnion(usageResult.calledMemberNames)
             }
+            NestedDeclarationExtractor.extract(from: accessorBlock, context: context, accumulator: &accumulator)
         }
     }
 
@@ -583,7 +593,8 @@ enum TypeFragmentBuilder {
         ownerKey: TypeKey,
         defaultAccess: AccessLevel,
         context: ExtractionContext,
-        members: inout TypeMemberAccumulator
+        members: inout TypeMemberAccumulator,
+        accumulator: inout DeclarationAccumulator
     ) {
         if let sub = decl.as(SubscriptDeclSyntax.self) {
             let access = SyntaxHelpers.accessLevel(from: sub.modifiers, defaultAccess: defaultAccess)
@@ -599,6 +610,7 @@ enum TypeFragmentBuilder {
                 members.readMemberNames.formUnion(usageResult.readMemberNames)
                 members.calledMemberNames.formUnion(usageResult.calledMemberNames)
             }
+            NestedDeclarationExtractor.extract(from: sub.accessorBlock, context: context, accumulator: &accumulator)
             return
         }
 
@@ -610,6 +622,7 @@ enum TypeFragmentBuilder {
                 defaultAccess: defaultAccess,
                 context: context
             )
+            NestedDeclarationExtractor.extract(from: fn.body?.statements, context: context, accumulator: &accumulator)
         } else if let initializer = decl.as(InitializerDeclSyntax.self) {
             extracted = CallableExtractor.extractInitializer(
                 initializer,
@@ -617,12 +630,14 @@ enum TypeFragmentBuilder {
                 defaultAccess: defaultAccess,
                 context: context
             )
+            NestedDeclarationExtractor.extract(from: initializer.body?.statements, context: context, accumulator: &accumulator)
         } else if let deinitializer = decl.as(DeinitializerDeclSyntax.self) {
             extracted = CallableExtractor.extractDeinitializer(
                 deinitializer,
                 ownerKey: ownerKey,
                 context: context
             )
+            NestedDeclarationExtractor.extract(from: deinitializer.body?.statements, context: context, accumulator: &accumulator)
         } else {
             extracted = nil
         }

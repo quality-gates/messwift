@@ -40,6 +40,7 @@ struct UsageScopeState {
     var selfMethodCalls: Set<String>
     var readMemberNames: Set<String>
     var calledMemberNames: Set<String>
+    var captureOuterOnly = false
 
     init(
         ownerType: String?,
@@ -94,7 +95,7 @@ struct UsageScopeState {
 
     mutating func declareLocalReturningIndex(name: String, line: Int, isLoopVariable: Bool) -> Int? {
         guard name != "_" else { return nil }
-        if name == "self" {
+        if name == "self" || captureOuterOnly {
             declareShadow(name: name)
             return nil
         }
@@ -164,7 +165,7 @@ struct UsageScopeState {
         line: Int,
         argumentCount: Int = 0
     ) {
-        calls.append(
+        appendCall(
             CallFact(
                 name: name,
                 qualifiedName: qualifiedName,
@@ -185,7 +186,7 @@ struct UsageScopeState {
         argumentCount: Int = 0
     ) {
         if isSelfCall {
-            calls.append(
+            appendCall(
                 CallFact(
                     name: name,
                     qualifiedName: qualifiedName,
@@ -201,7 +202,7 @@ struct UsageScopeState {
         if isUnqualified, let entry = resolve(name) {
             markEntryRead(entry, inOutOnly: false)
             if !entry.fallsThroughToMember {
-                calls.append(
+                appendCall(
                     CallFact(
                         name: name,
                         qualifiedName: qualifiedName,
@@ -214,7 +215,7 @@ struct UsageScopeState {
                 return
             }
         }
-        calls.append(
+        appendCall(
             CallFact(
                 name: name,
                 qualifiedName: qualifiedName,
@@ -230,44 +231,22 @@ struct UsageScopeState {
         }
     }
 
+    private mutating func appendCall(_ call: CallFact) {
+        if !captureOuterOnly {
+            calls.append(call)
+        }
+    }
+
     func buildResult(
         wrappedField: String?,
         emptyCatchLines: [Int],
         loopCountHits: [LoopCountHit]
     ) -> UsageScanResult {
-        let unreadParams = bindings
-            .filter { $0.isParameter && !$0.isRead }
-            .map {
-                ParameterFacts(name: $0.name, line: $0.line, isWildcard: false, isInOut: $0.isInOut)
-            }
-        let locals = bindings
-            .filter { !$0.isParameter }
-            .map {
-                LocalBindingFacts(
-                    name: $0.name,
-                    line: $0.line,
-                    isLoopVariable: $0.isLoopVariable,
-                    isRead: $0.isRead
-                )
-            }
-        let usage = FunctionUsageFacts(
-            unreadParameters: unreadParams,
-            locals: locals,
-            calls: calls,
-            selfFieldAccesses: selfFieldAccesses,
-            selfMethodCalls: selfMethodCalls,
-            wrappedAccessorField: wrappedField,
+        UsageResultBuilder.build(
+            from: self,
+            wrappedField: wrappedField,
             emptyCatchLines: emptyCatchLines,
-            loopCountHits: loopCountHits,
-            memberReferences: TypeMemberReferences(
-                readMemberNames: readMemberNames,
-                calledMemberNames: calledMemberNames
-            )
-        )
-        return UsageScanResult(
-            usage: usage,
-            readMemberNames: readMemberNames,
-            calledMemberNames: calledMemberNames
+            loopCountHits: loopCountHits
         )
     }
 
@@ -296,6 +275,50 @@ struct UsageScopeState {
             return false
         }
         return !first.isUppercase
+    }
+}
+
+private enum UsageResultBuilder {
+    static func build(
+        from state: UsageScopeState,
+        wrappedField: String?,
+        emptyCatchLines: [Int],
+        loopCountHits: [LoopCountHit]
+    ) -> UsageScanResult {
+        let unreadParams = state.bindings
+            .filter { $0.isParameter && !$0.isRead }
+            .map {
+                ParameterFacts(name: $0.name, line: $0.line, isWildcard: false, isInOut: $0.isInOut)
+            }
+        let locals = state.bindings
+            .filter { !$0.isParameter }
+            .map {
+                LocalBindingFacts(
+                    name: $0.name,
+                    line: $0.line,
+                    isLoopVariable: $0.isLoopVariable,
+                    isRead: $0.isRead
+                )
+            }
+        let usage = FunctionUsageFacts(
+            unreadParameters: unreadParams,
+            locals: locals,
+            calls: state.calls,
+            selfFieldAccesses: state.selfFieldAccesses,
+            selfMethodCalls: state.selfMethodCalls,
+            wrappedAccessorField: wrappedField,
+            emptyCatchLines: emptyCatchLines,
+            loopCountHits: loopCountHits,
+            memberReferences: TypeMemberReferences(
+                readMemberNames: state.readMemberNames,
+                calledMemberNames: state.calledMemberNames
+            )
+        )
+        return UsageScanResult(
+            usage: usage,
+            readMemberNames: state.readMemberNames,
+            calledMemberNames: state.calledMemberNames
+        )
     }
 }
 
@@ -497,12 +520,15 @@ enum UsageScanner {
         if let localFunc = decl.as(FunctionDeclSyntax.self) {
             state.declareShadow(name: SyntaxHelpers.normalizedIdentifier(localFunc.name.text))
             if let body = localFunc.body {
+                let previousCapture = state.captureOuterOnly
+                state.captureOuterOnly = true
                 state.pushScope()
                 for param in SyntaxHelpers.parameters(from: localFunc.signature.parameterClause, converter: state.converter) {
                     state.declareShadow(name: param.name)
                 }
                 scanStatements(body.statements, state: &state)
                 state.popScope()
+                state.captureOuterOnly = previousCapture
             }
         }
     }
