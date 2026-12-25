@@ -17,7 +17,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 - Strict self-analysis CI gate enforcing `design,unusedcode,codesize` default thresholds across `Sources/` with zero grandfathering.
 
 ### Fixed
-- `UnusedPrivateField` and `UnusedPrivateMethod` count access through other instances of the same type, including `self` rebound with backticks ([#1](https://github.com/quality-gates/messwift/issues/1)).
+- `UnusedPrivateField` and `UnusedPrivateMethod` count access through other instances of the same type, including inferred locals, nested extensions, and `self` rebound with backticks ([#1](https://github.com/quality-gates/messwift/issues/1)).
 - Parenthesized calls and member accesses resolve like plain ones across all rules ([#2](https://github.com/quality-gates/messwift/issues/2)).
 - `DevelopmentCodeFragment` and `ExitExpression` ignore declarations that shadow `print`, `exit`, and similar functions ([#3](https://github.com/quality-gates/messwift/issues/3)).
 - `UnusedPrivateField` counts `$name` and `_name` reads of wrapped properties ([#4](https://github.com/quality-gates/messwift/issues/4)).

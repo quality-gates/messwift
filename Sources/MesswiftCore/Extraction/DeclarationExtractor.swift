@@ -22,6 +22,10 @@ struct TypeHeader {
     let span: SourceSpan
     let clauses: TypeSignatureClauses
     let memberBlock: MemberBlockSyntax
+
+    var memberByteRange: Range<Int> {
+        memberBlock.positionAfterSkippingLeadingTrivia.utf8Offset..<memberBlock.endPosition.utf8Offset
+    }
 }
 
 enum TypeHeaderFactory {
@@ -650,7 +654,8 @@ enum TypeFragmentBuilder {
                     readMemberNames: members.readMemberNames,
                     calledMemberNames: members.calledMemberNames,
                     initializerReferences: members.initializerReferences,
-                    localTypeScope: localTypeScope
+                    localTypeScope: localTypeScope,
+                    declarationRangesByFile: [context.path: [header.memberByteRange]]
                 )
             )
         )
@@ -945,7 +950,7 @@ private enum PropertyMemberExtractor {
         for binding in variable.bindings {
             let isStored = DeclarationExtractor.isStoredBinding(binding)
             let isCallable = TypeAliasExtractor.isCallableBinding(binding)
-            let typeName = binding.typeAnnotation.flatMap { TypeAliasExtractor.namedType(from: $0.type) }
+            let typeName = ReceiverTypeExtractor.fieldType(binding)
             let flags = FieldFlags.make(
                 isStatic: isStatic,
                 isMutable: isMutable,

@@ -1287,3 +1287,51 @@ private func analyzeUnusedMulti(
         "Avoid unused private methods such as 'first'.",
     ])
 }
+
+@Test func privateUsesIncludeInferredReceiversAndNestedExtensions() throws {
+    let source = """
+    struct Outer {
+        struct Inner {}
+        private let value = 1
+        private func helper() -> Int { 2 }
+        private let label = 3
+        private func score() -> Int { 4 }
+    }
+    extension Outer.Inner {
+        func read(_ all: [Outer]) -> Int {
+            let item = all[0]
+            return item.value + item.helper()
+        }
+    }
+    extension Outer {
+        func totals(_ all: [Outer]) -> [Int] { all.map { $0.label + $0.score() } }
+    }
+    """
+    for rule in ["UnusedPrivateField", "UnusedPrivateMethod"] {
+        let violations = try analyzeUnusedSingle(source, ruleName: rule)
+        #expect(violations.isEmpty)
+    }
+}
+
+@Test func unrelatedReceiversDoNotUsePrivateMembers() throws {
+    let source = #"""
+    enum Status { case unknown }
+    struct Other { let count = 1; let value = 2; func helper() -> Int { 3 } }
+    struct Owner {
+        private let count = 0
+        private let value = 0
+        private func helper() -> Int { 0 }
+        private func unknown() {}
+        let other: Other
+        let items: [Int]
+        func read() -> Int {
+            items.count + other.count + self.other.helper() + other[keyPath: \Other.value]
+        }
+        func status() -> Status { .unknown }
+    }
+    """#
+    let fields = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateField")
+    let methods = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateMethod")
+    #expect(fields.map(\.beginLine) == [4, 5])
+    #expect(methods.map(\.methodName) == ["helper", "unknown"])
+}

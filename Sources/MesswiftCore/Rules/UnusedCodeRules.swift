@@ -86,6 +86,7 @@ public enum UnusedCodeRules {
 
 enum UnusedFieldEvaluator {
     static func evaluate(project: ProjectFacts, context: RuleContext) -> [Violation] {
+        let sites = PrivateFieldSiteLookup(project: project)
         var violations: [Violation] = []
         for type in project.types where type.kind != .protocolDecl && !type.conformsToSynthesizedProtocol {
             let methodNames = Set(type.methods.map(\.name))
@@ -96,7 +97,8 @@ enum UnusedFieldEvaluator {
                     inFile: fieldFile,
                     methodNames: methodNames,
                     on: type,
-                    in: project
+                    in: project,
+                    sites: sites
                 ) {
                     let span = SourceSpan(file: fieldFile, beginLine: field.line, endLine: field.line, effectiveLines: 1)
                     violations.append(context.makeTypeViolation(for: type, span: span, args: [field.name]))
@@ -115,7 +117,8 @@ enum UnusedFieldEvaluator {
         inFile fieldFile: String,
         methodNames: Set<String>,
         on type: TypeFacts,
-        in project: ProjectFacts
+        in project: ProjectFacts,
+        sites: PrivateFieldSiteLookup
     ) -> Bool {
         let names = candidateFieldNames(for: field)
         if names.contains(where: { type.readMemberNames.contains($0) }) {
@@ -126,7 +129,7 @@ enum UnusedFieldEvaluator {
             return true
         }
         guard field.access == .fileprivate else {
-            return false
+            return names.contains { sites.hasRead(of: $0, field: field, on: type, inFile: fieldFile) }
         }
         let fileRefs = field.isCallable
             ? project.referencedMembersByFile[fieldFile]
@@ -148,10 +151,16 @@ private struct ShadowedLocalRange {
 private struct SiteMatchContext {
     let method: FunctionFacts
     let ownerType: TypeFacts
-    let allowedRange: Range<Int>?
+    var allowedRanges: [Range<Int>]?
     let excludedRanges: [Range<Int>]
     let shadowedRanges: [ShadowedLocalRange]
-    let checkArity: Bool
+    var checkArity: Bool
+
+    func contains(_ offset: Int) -> Bool {
+        if let allowedRanges, !allowedRanges.contains(where: { $0.contains(offset) }) { return false }
+        if excludedRanges.contains(where: { $0.contains(offset) }) { return false }
+        return method.byteOffsetRange?.contains(offset) != true
+    }
 
     static func shadowedLocalRanges(
         for type: TypeFacts,
@@ -602,6 +611,36 @@ private struct InheritedCallIndex {
     }
 }
 
+private struct PrivateFieldSiteLookup {
+    private let sitesByFile: [String: [String: Set<CallSiteFact>]]
+    private let ownership: TypeOwnershipResolver
+
+    init(project: ProjectFacts) {
+        self.sitesByFile = Dictionary(
+            project.files.map { ($0.path, $0.referencedMemberSites) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        self.ownership = TypeOwnershipResolver(project: project)
+    }
+
+    func hasRead(of name: String, field: FieldFacts, on owner: TypeFacts, inFile file: String) -> Bool {
+        guard let sites = sitesByFile[file]?[name], let ranges = owner.declarationRangesByFile[file] else {
+            return false
+        }
+        return sites.contains { site in
+            (field.isCallable || site.callSignature == nil)
+                && (field.isStatic || site.receiverHint != .implicitMember)
+                && ranges.contains { $0.contains(site.offset) }
+                && !ReceiverCompatibilityChecker.isMismatchedExplicitReceiver(
+                    site,
+                    file: file,
+                    owner: owner,
+                    resolver: ownership
+                )
+        }
+    }
+}
+
 private enum ReceiverCompatibilityChecker {
     static func isMismatchedExplicitReceiver(
         _ site: CallSiteFact,
@@ -609,10 +648,13 @@ private enum ReceiverCompatibilityChecker {
         owner: TypeFacts,
         resolver: TypeOwnershipResolver
     ) -> Bool {
-        guard let explicitType = site.typeQualification ?? site.receiverTypeName else {
-            return false
+        if let explicitType = site.typeQualification ?? site.receiverTypeName {
+            return !TypeRelation.canReach(owner, fromTypeNamed: explicitType, ownerType: nil, file: file, resolver: resolver)
         }
-        return !TypeRelation.canReach(owner, fromTypeNamed: explicitType, ownerType: nil, file: file, resolver: resolver)
+        guard case let .field(enclosing, name) = site.receiverHint, enclosing == owner.name,
+              let type = owner.fields.first(where: { $0.name == name })?.typeName,
+              !owner.genericParameterNames.contains(type) else { return false }
+        return !isCompatibleReceiverType(type, for: owner, file: file, resolver: resolver)
     }
 
     static func isCompatibleReceiverType(
@@ -790,6 +832,12 @@ private struct PrivateMethodCallLookup {
         inFile file: String,
         context: SiteMatchContext
     ) -> Bool {
+        var context = context
+        if context.method.signature.access == .private {
+            guard let ranges = context.ownerType.declarationRangesByFile[file] else { return false }
+            context.allowedRanges = ranges
+            context.checkArity = true
+        }
         if let sites = memberSitesByFile[file]?[name], !sites.isEmpty {
             return hasMatchingSite(sites, context: context)
         }
@@ -865,12 +913,8 @@ private struct PrivateMethodCallLookup {
     }
 
     private func siteInScope(_ site: CallSiteFact, context: SiteMatchContext) -> Bool {
-        if let allowedRange = context.allowedRange, !allowedRange.contains(site.offset) {
-            return false
-        }
-        if context.excludedRanges.contains(where: { $0.contains(site.offset) }) {
-            return false
-        }
+        if site.receiverHint == .implicitMember && !context.method.signature.isStatic { return false }
+        guard context.contains(site.offset) else { return false }
         if ReceiverCompatibilityChecker.isMismatchedExplicitReceiver(
             site,
             file: context.method.span.file,
@@ -879,13 +923,7 @@ private struct PrivateMethodCallLookup {
         ) {
             return false
         }
-        if ShadowedRangeFilter.isExcluded(site, shadowedRanges: context.shadowedRanges) {
-            return false
-        }
-        if let range = context.method.byteOffsetRange, range.contains(site.offset) {
-            return false
-        }
-        return true
+        return !ShadowedRangeFilter.isExcluded(site, shadowedRanges: context.shadowedRanges)
     }
 }
 
@@ -1026,15 +1064,12 @@ enum UnusedMethodEvaluator {
             ) {
             return true
         }
-        let allowedRange = type.localTypeScope.map { localScope in
-            method.signature.access == .fileprivate
-                ? localScope.enclosingBlockRange
-                : localScope.declarationRange
-        }
+        let isFileprivate = method.signature.access == .fileprivate
+        let allowedRanges = type.localTypeScope.map { [isFileprivate ? $0.enclosingBlockRange : $0.declarationRange] }
         let matchContext = SiteMatchContext(
             method: method,
             ownerType: type,
-            allowedRange: allowedRange,
+            allowedRanges: allowedRanges,
             excludedRanges: type.localTypeScope?.excludedSiblingRanges ?? [],
             shadowedRanges: shadowedRanges,
             checkArity: hasOverloads
@@ -1046,8 +1081,7 @@ enum UnusedMethodEvaluator {
         if lookup.inheritedCalls.hasCaller(of: method, on: type, ownership: lookup.ownership) {
             return true
         }
-        return method.signature.access == .fileprivate
-            && lookup.hasExternalMemberRef(method.name, inFile: method.span.file, context: matchContext)
+        return lookup.hasExternalMemberRef(method.name, inFile: method.span.file, context: matchContext)
     }
 
     private static func isReferencedExternallyInType(

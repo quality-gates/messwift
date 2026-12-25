@@ -123,15 +123,31 @@ public enum TypeMerger {
             grouped[key, default: []].append(fragment)
         }
 
+        let nested = nestedExtensionRanges(fragments)
         return order.compactMap { key in
             guard let group = grouped[key], !group.isEmpty else { return nil }
             return mergeGroup(
                 key: key,
                 fragments: group,
+                nestedRanges: nested[NameLookupKey(module: key.module, qualifiedName: key.qualifiedName)] ?? [:],
                 inheritedGenerics: enclosingGenericParams(for: key, fragments: group, in: grouped),
                 aliasTable: aliasTables[key.module] ?? .empty
             )
         }
+    }
+
+    // A same-file extension of a nested type can access its enclosing types' private members.
+    private static func nestedExtensionRanges(_ fragments: [TypeFragment]) -> [NameLookupKey: [String: [Range<Int>]]] {
+        var ranges: [NameLookupKey: [String: [Range<Int>]]] = [:]
+        for fragment in fragments where fragment.isExtension {
+            var name = enclosingPrefix(of: fragment.key.qualifiedName)
+            while !name.isEmpty {
+                let key = NameLookupKey(module: fragment.key.module, qualifiedName: name)
+                ranges[key, default: [:]].merge(fragment.declarationRangesByFile, uniquingKeysWith: +)
+                name = enclosingPrefix(of: name)
+            }
+        }
+        return ranges
     }
 
     private static func enclosingGenericParams(
@@ -168,6 +184,7 @@ public enum TypeMerger {
     private static func mergeGroup(
         key: TypeKey,
         fragments: [TypeFragment],
+        nestedRanges: [String: [Range<Int>]],
         inheritedGenerics: Set<String>,
         aliasTable: ModuleAliasTable
     ) -> TypeFacts {
@@ -185,8 +202,10 @@ public enum TypeMerger {
         var calledMemberNames: Set<String> = []
         var initializerReferences = TypeMemberReferences()
         var synthesized = false
+        var declarationRangesByFile = nestedRanges
 
         for fragment in fragments {
+            declarationRangesByFile.merge(fragment.declarationRangesByFile, uniquingKeysWith: +)
             fields.append(contentsOf: fragment.fields)
             methods.append(contentsOf: rekeyMethods(fragment.methods, to: key))
             propertyAccessors.append(contentsOf: rekeyMethods(fragment.propertyAccessors, to: key))
@@ -237,7 +256,8 @@ public enum TypeMerger {
                     calledMemberNames: calledMemberNames,
                     initializerReferences: initializerReferences,
                     localTypeScope: primary.localTypeScope,
-                    isDeclaredInScan: !primary.isExtension
+                    isDeclaredInScan: !primary.isExtension,
+                    declarationRangesByFile: declarationRangesByFile
                 )
             )
         )

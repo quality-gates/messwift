@@ -1447,12 +1447,18 @@ enum UsageMemberScanner {
     }
 
     static func scanKeyPath(_ keyPath: KeyPathExprSyntax, state: inout UsageScopeState) {
-        for component in keyPath.components {
+        let ownRoot = keyPath.root == nil || SameTypeInstanceTracker.matchesOwnerType(
+            keyPath.root, ownerType: state.ownerType, sameTypes: state.sameTypes, typeAliases: state.typeAliases
+        )
+        for (index, component) in keyPath.components.enumerated() {
             if case .property(let prop) = component.component {
-                state.markTypeMemberRead(SyntaxHelpers.normalizedIdentifier(prop.declName.baseName.text))
+                if index > 0 || ownRoot {
+                    state.markTypeMemberRead(SyntaxHelpers.normalizedIdentifier(prop.declName.baseName.text))
+                }
+            } else {
+                UsageExprScanner.scanChildren(Syntax(component), state: &state)
             }
         }
-        UsageExprScanner.scanChildren(Syntax(keyPath), state: &state)
     }
 
     static func scanCallTarget(

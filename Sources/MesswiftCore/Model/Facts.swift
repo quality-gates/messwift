@@ -642,15 +642,18 @@ struct TypeReferenceSummary: Sendable, Hashable {
     let initializerReferences: TypeMemberReferences
     let localTypeScope: LocalTypeScope?
     let isDeclaredInScan: Bool
+    let declarationRangesByFile: [String: [Range<Int>]]
 
     init(
         readMemberNames: Set<String> = [],
         calledMemberNames: Set<String> = [],
         initializerReferences: TypeMemberReferences = TypeMemberReferences(),
         localTypeScope: LocalTypeScope? = nil,
-        isDeclaredInScan: Bool = true
+        isDeclaredInScan: Bool = true,
+        declarationRangesByFile: [String: [Range<Int>]] = [:]
     ) {
         self.isDeclaredInScan = isDeclaredInScan
+        self.declarationRangesByFile = declarationRangesByFile
         self.readMemberNames = readMemberNames
         self.calledMemberNames = calledMemberNames
         self.initializerReferences = initializerReferences
@@ -672,6 +675,7 @@ public struct TypeMembers: Sendable, Hashable {
     let initializerReferences: TypeMemberReferences
     let localTypeScope: LocalTypeScope?
     let isDeclaredInScan: Bool
+    let declarationRangesByFile: [String: [Range<Int>]]
 
     public init(
         fields: [FieldFacts] = [],
@@ -725,6 +729,7 @@ public struct TypeMembers: Sendable, Hashable {
         self.initializerReferences = references.initializerReferences
         self.localTypeScope = references.localTypeScope
         self.isDeclaredInScan = references.isDeclaredInScan
+        self.declarationRangesByFile = references.declarationRangesByFile
     }
 }
 
@@ -749,6 +754,7 @@ public struct TypeFragment: Sendable, Hashable {
     public var calledMemberNames: Set<String> { members.calledMemberNames }
     var initializerReferences: TypeMemberReferences { members.initializerReferences }
     var localTypeScope: LocalTypeScope? { members.localTypeScope }
+    var declarationRangesByFile: [String: [Range<Int>]] { members.declarationRangesByFile }
 
     public init(
         key: TypeKey,
@@ -791,6 +797,7 @@ public struct TypeFacts: Sendable, Hashable {
     var initializerReferences: TypeMemberReferences { members.initializerReferences }
     var localTypeScope: LocalTypeScope? { members.localTypeScope }
     var isDeclaredInScan: Bool { members.isDeclaredInScan }
+    var declarationRangesByFile: [String: [Range<Int>]] { members.declarationRangesByFile }
 
     public init(
         key: TypeKey,
@@ -845,6 +852,11 @@ public struct GlobalVarFacts: Sendable, Hashable {
     }
 }
 
+enum ReceiverHint: Sendable, Hashable {
+    case implicitMember
+    case field(owner: String, name: String)
+}
+
 struct CallSiteFact: Sendable, Hashable {
     let offset: Int
     let callSignature: CallSignature?
@@ -853,6 +865,7 @@ struct CallSiteFact: Sendable, Hashable {
     let typeQualification: String?
     let receiverTypeName: String?
     let receiverOriginOffset: Int?
+    let receiverHint: ReceiverHint?
     let isPartialInstanceApp: Bool
 
     init(
@@ -863,6 +876,7 @@ struct CallSiteFact: Sendable, Hashable {
         typeQualification: String? = nil,
         receiverTypeName: String? = nil,
         receiverOriginOffset: Int? = nil,
+        receiverHint: ReceiverHint? = nil,
         isPartialInstanceApp: Bool = false
     ) {
         self.offset = offset
@@ -872,6 +886,7 @@ struct CallSiteFact: Sendable, Hashable {
         self.typeQualification = typeQualification
         self.receiverTypeName = receiverTypeName
         self.receiverOriginOffset = receiverOriginOffset
+        self.receiverHint = receiverHint
         self.isPartialInstanceApp = isPartialInstanceApp
     }
 }

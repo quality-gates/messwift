@@ -14,6 +14,7 @@ struct FileReferenceSummary {
 struct ReceiverTypeBinding: Sendable, Hashable {
     let typeName: String
     let originOffset: Int
+    var arrayElement: TypeSyntax? = nil
 }
 
 struct ScopeBindings {
@@ -156,13 +157,17 @@ enum FileReferenceScanner {
         }
         if let keyPath = node.as(KeyPathExprSyntax.self) {
             let offset = keyPath.positionAfterSkippingLeadingTrivia.utf8Offset
-            for component in keyPath.components {
+            for (index, component) in keyPath.components.enumerated() {
                 if case .property(let prop) = component.component {
                     let name = SyntaxHelpers.normalizedIdentifier(prop.declName.baseName.text)
                     summary.referencedMemberNames.insert(name)
                     summary.referencedPropertyNames.insert(name)
                     summary.referencedMemberSites[name, default: []].insert(
-                        CallSiteFact(offset: offset, callSignature: nil)
+                        CallSiteFact(
+                            offset: offset,
+                            callSignature: nil,
+                            receiverTypeName: index == 0 ? keyPath.root.flatMap(TypeAliasExtractor.namedType) : nil
+                        )
                     )
                 }
             }
@@ -455,7 +460,9 @@ private enum FileClauseScopeWalker {
         }
         ReceiverOriginResolver.recordBinding(
             from: forStmt.pattern,
-            typeAnnotation: forStmt.typeAnnotation?.type,
+            typeAnnotation: forStmt.typeAnnotation?.type ?? ReceiverTypeExtractor.bindingFromExpression(
+                forStmt.sequence, offset: forStmt.position.utf8Offset, scope: scope
+            )?.arrayElement,
             initializer: nil,
             into: &loopScope
         )
@@ -574,8 +581,16 @@ private enum BlockLocalScopeHoister {
     }
 }
 
-private enum ReceiverTypeExtractor {
+enum ReceiverTypeExtractor {
+    static func fieldType(_ binding: PatternBindingSyntax) -> String? {
+        if let type = binding.typeAnnotation?.type { return typeName(from: type) }
+        guard let call = binding.initializer?.value.as(FunctionCallExprSyntax.self) else { return nil }
+        return constructedTypePrefix(of: call.calledExpression)
+    }
+
     static func typeName(from type: TypeSyntax, aliases: [String: String] = [:]) -> String? {
+        if type.is(ArrayTypeSyntax.self) { return "Array" }
+        if type.is(DictionaryTypeSyntax.self) { return "Dictionary" }
         guard let raw = TypeAliasExtractor.namedType(from: type) else { return nil }
         return resolveLocalAlias(raw, aliases: aliases)
     }
@@ -749,7 +764,9 @@ private enum PatternBindingTracker {
         bindings.names.insert(name)
         if let type, let resolvedName = ReceiverTypeExtractor.typeName(from: type, aliases: bindings.aliases) {
             let offset = token.positionAfterSkippingLeadingTrivia.utf8Offset
-            bindings.types[name] = ReceiverTypeBinding(typeName: resolvedName, originOffset: offset)
+            bindings.types[name] = ReceiverTypeBinding(
+                typeName: resolvedName, originOffset: offset, arrayElement: type.as(ArrayTypeSyntax.self)?.element
+            )
         } else {
             bindings.types.removeValue(forKey: name)
         }
@@ -875,7 +892,10 @@ private enum ReceiverOriginResolver {
                from: typeAnnotation,
                aliases: scope.localBindings.aliases
            ) {
-            resolved = ReceiverTypeBinding(typeName: resolvedName, originOffset: offset)
+            resolved = ReceiverTypeBinding(
+                typeName: resolvedName, originOffset: typeAnnotation.positionAfterSkippingLeadingTrivia.utf8Offset,
+                arrayElement: typeAnnotation.as(ArrayTypeSyntax.self)?.element
+            )
         } else if let initializer {
             resolved = ReceiverTypeExtractor.bindingFromExpression(initializer, offset: offset, scope: scope)
         } else {
@@ -937,8 +957,11 @@ private enum ReceiverOriginResolver {
         guard let clause = closure.signature?.parameterClause else { return }
         switch clause {
         case .simpleInput(let shorthand):
-            for param in shorthand {
-                PatternBindingTracker.clearToken(param.name, from: &bindings)
+            let annotation = closure.parent?.parent?.as(PatternBindingSyntax.self)?.typeAnnotation
+            let params = annotation?.type.as(FunctionTypeSyntax.self)?.parameters.map(\.type) ?? []
+            for (index, param) in shorthand.enumerated() {
+                let type = params.count == shorthand.count ? params[index] : nil
+                PatternBindingTracker.recordTypedToken(param.name, type: type, into: &bindings)
             }
         case .parameterClause(let full):
             for param in full.parameters {
@@ -977,6 +1000,20 @@ private enum ReceiverOriginResolver {
 }
 
 private enum CallDispatchResolver {
+    static func receiverHint(_ base: ExprSyntax?, scope: FileWalkScope) -> ReceiverHint? {
+        guard let base else { return .implicitMember }
+        guard let owner = scope.enclosingType else { return nil }
+        if let ref = base.as(DeclReferenceExprSyntax.self) {
+            let name = SyntaxHelpers.normalizedIdentifier(ref.baseName.text)
+            return scope.localBindings.names.contains(name) ? nil : .field(owner: owner, name: name)
+        }
+        if let member = base.as(MemberAccessExprSyntax.self),
+           CallDispatchResolver.isUnshadowedSelfBase(member.base, scope: scope) {
+            return .field(owner: owner, name: SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text))
+        }
+        return nil
+    }
+
     static func isUnshadowedSelfBase(_ base: ExprSyntax?, scope: FileWalkScope) -> Bool {
         guard let base, !scope.selfShadowed else { return false }
         return ReceiverOriginResolver.unwrapReceiver(base).as(DeclReferenceExprSyntax.self)?.baseName.text == "self"
@@ -1080,7 +1117,8 @@ private enum CallReferenceScanner {
                 literalCurriedKind: nil,
                 typeQualification: typeQualification,
                 receiverTypeName: receiverBinding?.typeName,
-                receiverOriginOffset: receiverBinding?.originOffset
+                receiverOriginOffset: receiverBinding?.originOffset,
+                receiverHint: CallDispatchResolver.receiverHint(member.base, scope: scope)
             )
         }
         let singleArg = CallArgumentExtractor.singleUnlabeledArgument(of: innerCall)
@@ -1118,6 +1156,7 @@ private enum CallReferenceScanner {
             typeQualification: typeQualification,
             receiverTypeName: typeQualification != nil ? argTypeName : receiverBinding?.typeName,
             receiverOriginOffset: receiverBinding?.originOffset,
+            receiverHint: CallDispatchResolver.receiverHint(member.base, scope: scope),
             isPartialInstanceApp: isPartial
         )
     }
