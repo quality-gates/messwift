@@ -357,6 +357,18 @@ private enum FileTypePrepass {
         return result
     }
 
+    static func collectLocalAliases(
+        from members: MemberBlockItemListSyntax,
+        parentPrefix: String,
+        context: ExtractionContext
+    ) -> [String: String] {
+        var aliases: [String: String] = [:]
+        for member in members {
+            collectAliasesFromDecl(member.decl, parentPrefix: parentPrefix, context: context, into: &aliases)
+        }
+        return aliases
+    }
+
     private static func collectAliases(
         in statements: CodeBlockItemListSyntax,
         parentPrefix: String?,
@@ -543,6 +555,7 @@ enum TypeFragmentBuilder {
         let defaultAccess: AccessLevel
         let genericParams: Set<String>
         let sameTypeMemberNames: Set<String>
+        let effectiveTypeAliases: [String: String]
         let localScopeID: String?
         let localTypeScope: LocalTypeScope?
     }
@@ -550,6 +563,7 @@ enum TypeFragmentBuilder {
     static func build(
         header: TypeHeader,
         enclosingGenericParams: Set<String> = [],
+        enclosingLocalAliases: [String: String] = [:],
         localScopeID: String? = nil,
         localTypeScope: LocalTypeScope? = nil,
         context: ExtractionContext,
@@ -577,6 +591,12 @@ enum TypeFragmentBuilder {
             excluding: [header.qualifiedName, shortName]
         )
         let defaultAccess = defaultMemberAccess(for: header)
+        let effectiveTypeAliases = resolvedEffectiveAliases(
+            for: header,
+            localTypeScope: localTypeScope,
+            enclosingLocalAliases: enclosingLocalAliases,
+            context: context
+        )
         let sameTypeMemberNames: Set<String>
         if localTypeScope == nil {
             sameTypeMemberNames = context.sameTypePropertiesByType[header.qualifiedName] ?? []
@@ -584,7 +604,7 @@ enum TypeFragmentBuilder {
             sameTypeMemberNames = SameTypeMemberCollector.collect(
                 from: header.memberBlock.members,
                 ownerType: header.qualifiedName,
-                typeAliases: [:],
+                typeAliases: effectiveTypeAliases,
                 converter: context.converter
             )
         }
@@ -593,6 +613,7 @@ enum TypeFragmentBuilder {
             defaultAccess: defaultAccess,
             genericParams: genericParameterNames,
             sameTypeMemberNames: sameTypeMemberNames,
+            effectiveTypeAliases: effectiveTypeAliases,
             localScopeID: localScopeID,
             localTypeScope: localTypeScope
         )
@@ -636,6 +657,27 @@ enum TypeFragmentBuilder {
     private static func defaultMemberAccess(for header: TypeHeader) -> AccessLevel {
         guard header.isExtension else { return .internal }
         return header.access == .private ? .fileprivate : header.access
+    }
+
+    private static func resolvedEffectiveAliases(
+        for header: TypeHeader,
+        localTypeScope: LocalTypeScope?,
+        enclosingLocalAliases: [String: String],
+        context: ExtractionContext
+    ) -> [String: String] {
+        guard localTypeScope != nil else {
+            return context.typeAliases
+        }
+        var combined = enclosingLocalAliases
+        let own = FileTypePrepass.collectLocalAliases(
+            from: header.memberBlock.members,
+            parentPrefix: header.qualifiedName,
+            context: context
+        )
+        for (key, target) in own {
+            combined[key] = target
+        }
+        return combined
     }
 
     private static func processMemberList(
@@ -695,6 +737,7 @@ enum TypeFragmentBuilder {
             build(
                 header: nested,
                 enclosingGenericParams: scope.genericParams,
+                enclosingLocalAliases: scope.localTypeScope != nil ? scope.effectiveTypeAliases : [:],
                 localScopeID: scope.localScopeID,
                 localTypeScope: nestedLocalScope,
                 context: context,
@@ -708,6 +751,7 @@ enum TypeFragmentBuilder {
                 ownerKey: scope.ownerKey,
                 defaultAccess: scope.defaultAccess,
                 sameTypeMemberNames: scope.sameTypeMemberNames,
+                effectiveTypeAliases: scope.effectiveTypeAliases,
                 localScope: scope.localTypeScope,
                 context: context,
                 members: &members,
@@ -743,7 +787,7 @@ enum TypeFragmentBuilder {
         let ownerKey = scope.ownerKey
         let defaultAccess = scope.defaultAccess
         let sameTypeMembers = scope.sameTypeMemberNames
-        let isLocalOwner = scope.localTypeScope != nil
+        let effectiveAliases = scope.effectiveTypeAliases
         if let sub = decl.as(SubscriptDeclSyntax.self) {
             extractSubscriptMember(sub, scope: scope, context: context, members: &members, accumulator: &accumulator)
             return
@@ -756,7 +800,7 @@ enum TypeFragmentBuilder {
                 ownerKey: ownerKey,
                 defaultAccess: defaultAccess,
                 sameTypeMemberNames: sameTypeMembers,
-                isLocalOwner: isLocalOwner,
+                effectiveTypeAliases: effectiveAliases,
                 context: context
             )
             let shadows = Set(extracted?.0.signature.parameters.filter { !$0.isWildcard }.map(\.name) ?? [])
@@ -773,7 +817,7 @@ enum TypeFragmentBuilder {
                 ownerKey: ownerKey,
                 defaultAccess: defaultAccess,
                 sameTypeMemberNames: sameTypeMembers,
-                isLocalOwner: isLocalOwner,
+                effectiveTypeAliases: effectiveAliases,
                 context: context
             )
             let shadows = Set(extracted?.0.signature.parameters.filter { !$0.isWildcard }.map(\.name) ?? [])
@@ -789,7 +833,7 @@ enum TypeFragmentBuilder {
                 deinitializer,
                 ownerKey: ownerKey,
                 sameTypeMemberNames: sameTypeMembers,
-                isLocalOwner: isLocalOwner,
+                effectiveTypeAliases: effectiveAliases,
                 context: context
             )
             NestedDeclarationExtractor.extract(
@@ -823,7 +867,7 @@ enum TypeFragmentBuilder {
             ownerKey: scope.ownerKey,
             defaultAccess: scope.defaultAccess,
             sameTypeMemberNames: scope.sameTypeMemberNames,
-            isLocalOwner: scope.localTypeScope != nil,
+            effectiveTypeAliases: scope.effectiveTypeAliases,
             context: context
         )
         for (facts, usageResult) in results {
@@ -836,7 +880,7 @@ enum TypeFragmentBuilder {
                 from: sub.parameterClause,
                 converter: context.converter,
                 ownerType: scope.ownerKey.qualifiedName,
-                typeAliases: context.typeAliases
+                typeAliases: scope.effectiveTypeAliases
             )
                 .filter { !$0.isWildcard }
                 .map(\.name)
@@ -857,6 +901,7 @@ private enum PropertyMemberExtractor {
         ownerKey: TypeKey,
         defaultAccess: AccessLevel,
         sameTypeMemberNames: Set<String>,
+        effectiveTypeAliases: [String: String],
         localScope: LocalTypeScope?,
         context: ExtractionContext,
         members: inout TypeMemberAccumulator,
@@ -898,6 +943,7 @@ private enum PropertyMemberExtractor {
                             ownerType: ownerKey.qualifiedName,
                             line: line,
                             isStatic: true,
+                            ownerKey: ownerKey,
                             localScope: localScope
                         )
                     )
@@ -908,7 +954,7 @@ private enum PropertyMemberExtractor {
                 propertyNames: names.map(\.0),
                 ownerKey: ownerKey,
                 sameTypeMemberNames: sameTypeMemberNames,
-                isLocalOwner: localScope != nil,
+                effectiveTypeAliases: effectiveTypeAliases,
                 signature: FunctionSignatureFacts(
                     access: access,
                     isStatic: isStatic,
@@ -929,7 +975,7 @@ private enum PropertyMemberExtractor {
         propertyNames: [String],
         ownerKey: TypeKey,
         sameTypeMemberNames: Set<String>,
-        isLocalOwner: Bool,
+        effectiveTypeAliases: [String: String],
         signature: FunctionSignatureFacts,
         context: ExtractionContext,
         members: inout TypeMemberAccumulator,
@@ -942,7 +988,7 @@ private enum PropertyMemberExtractor {
                     ownerType: ownerKey.qualifiedName,
                     isStaticContext: signature.isStatic,
                     sameTypeMemberNames: sameTypeMemberNames,
-                    typeAliases: isLocalOwner ? [:] : context.typeAliases
+                    typeAliases: effectiveTypeAliases
                 ),
                 parameters: [],
                 converter: context.converter
@@ -969,7 +1015,7 @@ private enum PropertyMemberExtractor {
                 signature: signature,
                 recursionName: nil,
                 sameTypeMemberNames: sameTypeMemberNames,
-                isLocalOwner: isLocalOwner
+                effectiveTypeAliases: effectiveTypeAliases
             )
             let results = CallableFinalizer.finalizeAccessors(
                 descriptor: descriptor,
@@ -1002,7 +1048,7 @@ struct CallableDescriptor {
     let signature: FunctionSignatureFacts
     let recursionName: String?
     let sameTypeMemberNames: Set<String>
-    let isLocalOwner: Bool
+    let effectiveTypeAliases: [String: String]
 
     init(
         name: String,
@@ -1013,7 +1059,7 @@ struct CallableDescriptor {
         signature: FunctionSignatureFacts,
         recursionName: String?,
         sameTypeMemberNames: Set<String> = [],
-        isLocalOwner: Bool = false
+        effectiveTypeAliases: [String: String] = [:]
     ) {
         self.name = name
         self.ownerKey = ownerKey
@@ -1024,7 +1070,7 @@ struct CallableDescriptor {
         self.signature = signature
         self.recursionName = recursionName
         self.sameTypeMemberNames = sameTypeMemberNames
-        self.isLocalOwner = isLocalOwner
+        self.effectiveTypeAliases = effectiveTypeAliases
     }
 }
 
@@ -1034,15 +1080,16 @@ enum CallableExtractor {
         ownerKey: TypeKey?,
         defaultAccess: AccessLevel,
         sameTypeMemberNames: Set<String> = [],
-        isLocalOwner: Bool = false,
+        effectiveTypeAliases: [String: String]? = nil,
         context: ExtractionContext
     ) -> (FunctionFacts, UsageScanResult) {
+        let aliases = effectiveTypeAliases ?? context.typeAliases
         let name = SyntaxHelpers.normalizedIdentifier(decl.name.text)
         let params = SyntaxHelpers.parameters(
             from: decl.signature.parameterClause,
             converter: context.converter,
             ownerType: ownerKey?.qualifiedName,
-            typeAliases: context.typeAliases
+            typeAliases: aliases
         )
         let signature = FunctionSignatureFacts(
             access: SyntaxHelpers.accessLevel(from: decl.modifiers, defaultAccess: defaultAccess),
@@ -1061,7 +1108,7 @@ enum CallableExtractor {
             signature: signature,
             recursionName: name,
             sameTypeMemberNames: sameTypeMemberNames,
-            isLocalOwner: isLocalOwner
+            effectiveTypeAliases: aliases
         )
         return CallableFinalizer.finalize(descriptor: descriptor, statements: decl.body?.statements, context: context)
     }
@@ -1094,7 +1141,8 @@ enum CallableExtractor {
             span: SyntaxHelpers.span(for: decl, context: context),
             byteOffsetRange: offsetRange(of: decl),
             signature: signature,
-            recursionName: name
+            recursionName: name,
+            effectiveTypeAliases: context.typeAliases
         )
         return CallableFinalizer.finalize(
             descriptor: descriptor,
@@ -1115,14 +1163,15 @@ enum CallableExtractor {
         ownerKey: TypeKey,
         defaultAccess: AccessLevel,
         sameTypeMemberNames: Set<String> = [],
-        isLocalOwner: Bool = false,
+        effectiveTypeAliases: [String: String]? = nil,
         context: ExtractionContext
     ) -> (FunctionFacts, UsageScanResult) {
+        let aliases = effectiveTypeAliases ?? context.typeAliases
         let params = SyntaxHelpers.parameters(
             from: decl.signature.parameterClause,
             converter: context.converter,
             ownerType: ownerKey.qualifiedName,
-            typeAliases: context.typeAliases
+            typeAliases: aliases
         )
         let signature = FunctionSignatureFacts(
             access: SyntaxHelpers.accessLevel(from: decl.modifiers, defaultAccess: defaultAccess),
@@ -1140,7 +1189,7 @@ enum CallableExtractor {
             signature: signature,
             recursionName: nil,
             sameTypeMemberNames: sameTypeMemberNames,
-            isLocalOwner: isLocalOwner
+            effectiveTypeAliases: aliases
         )
         return CallableFinalizer.finalize(descriptor: descriptor, statements: decl.body?.statements, context: context)
     }
@@ -1149,9 +1198,10 @@ enum CallableExtractor {
         _ decl: DeinitializerDeclSyntax,
         ownerKey: TypeKey,
         sameTypeMemberNames: Set<String> = [],
-        isLocalOwner: Bool = false,
+        effectiveTypeAliases: [String: String]? = nil,
         context: ExtractionContext
     ) -> (FunctionFacts, UsageScanResult) {
+        let aliases = effectiveTypeAliases ?? context.typeAliases
         let signature = FunctionSignatureFacts(
             access: .internal,
             isStatic: false,
@@ -1168,7 +1218,7 @@ enum CallableExtractor {
             signature: signature,
             recursionName: nil,
             sameTypeMemberNames: sameTypeMemberNames,
-            isLocalOwner: isLocalOwner
+            effectiveTypeAliases: aliases
         )
         return CallableFinalizer.finalize(descriptor: descriptor, statements: decl.body?.statements, context: context)
     }
@@ -1178,14 +1228,15 @@ enum CallableExtractor {
         ownerKey: TypeKey,
         defaultAccess: AccessLevel,
         sameTypeMemberNames: Set<String> = [],
-        isLocalOwner: Bool = false,
+        effectiveTypeAliases: [String: String]? = nil,
         context: ExtractionContext
     ) -> [(FunctionFacts, UsageScanResult)] {
+        let aliases = effectiveTypeAliases ?? context.typeAliases
         let params = SyntaxHelpers.parameters(
             from: decl.parameterClause,
             converter: context.converter,
             ownerType: ownerKey.qualifiedName,
-            typeAliases: context.typeAliases
+            typeAliases: aliases
         )
         let signature = FunctionSignatureFacts(
             access: SyntaxHelpers.accessLevel(from: decl.modifiers, defaultAccess: defaultAccess),
@@ -1203,7 +1254,7 @@ enum CallableExtractor {
             signature: signature,
             recursionName: nil,
             sameTypeMemberNames: sameTypeMemberNames,
-            isLocalOwner: isLocalOwner
+            effectiveTypeAliases: aliases
         )
         return CallableFinalizer.finalizeAccessors(
             descriptor: descriptor,
@@ -1251,7 +1302,7 @@ enum CallableFinalizer {
                 ownerType: descriptor.ownerKey?.qualifiedName,
                 isStaticContext: descriptor.signature.isStatic,
                 sameTypeMemberNames: descriptor.sameTypeMemberNames,
-                typeAliases: descriptor.isLocalOwner ? [:] : context.typeAliases
+                typeAliases: descriptor.effectiveTypeAliases
             ),
             controlFlow: controlResult,
             converter: context.converter,
@@ -1298,7 +1349,7 @@ enum CallableFinalizer {
                     ownerType: descriptor.ownerKey?.qualifiedName,
                     isStaticContext: descriptor.signature.isStatic,
                     sameTypeMemberNames: descriptor.sameTypeMemberNames,
-                    typeAliases: descriptor.isLocalOwner ? [:] : context.typeAliases
+                    typeAliases: descriptor.effectiveTypeAliases
                 ),
                 controlFlow: controlResult,
                 converter: context.converter

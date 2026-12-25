@@ -208,10 +208,11 @@ enum CallArgumentExtractor {
     ) -> CallSignature {
         var labels: [CallArgumentLabel] = []
         for arg in call.arguments {
+            let isClosure = ExprUnwrapper.unwrapParentheses(arg.expression).is(ClosureExprSyntax.self)
             if let label = arg.label?.text {
-                labels.append(.named(SyntaxHelpers.normalizedIdentifier(label)))
+                labels.append(.named(SyntaxHelpers.normalizedIdentifier(label), requiresClosure: isClosure))
             } else {
-                labels.append(.unlabeled())
+                labels.append(.unlabeled(requiresClosure: isClosure))
             }
         }
         if call.trailingClosure != nil {

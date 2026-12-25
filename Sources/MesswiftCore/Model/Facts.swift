@@ -530,6 +530,7 @@ public struct TypeMemberReferences: Sendable, Hashable {
     let curriedMemberSignatures: [String: Set<CallSignature>]
     let literalCurriedMemberSignatures: [String: Set<LiteralCurriedArity>]
     let curriedStaticMemberSignatures: [String: Set<CallSignature>]
+    let partialInstanceMethodNames: Set<String>
 
     public init(
         readMemberNames: Set<String> = [],
@@ -541,6 +542,7 @@ public struct TypeMemberReferences: Sendable, Hashable {
         self.curriedMemberSignatures = [:]
         self.literalCurriedMemberSignatures = [:]
         self.curriedStaticMemberSignatures = [:]
+        self.partialInstanceMethodNames = []
     }
 
     init(
@@ -549,7 +551,8 @@ public struct TypeMemberReferences: Sendable, Hashable {
         calledMemberSignatures: [String: Set<CallSignature>] = [:],
         curriedMemberSignatures: [String: Set<CallSignature>] = [:],
         literalCurriedMemberSignatures: [String: Set<LiteralCurriedArity>] = [:],
-        curriedStaticMemberSignatures: [String: Set<CallSignature>] = [:]
+        curriedStaticMemberSignatures: [String: Set<CallSignature>] = [:],
+        partialInstanceMethodNames: Set<String> = []
     ) {
         self.readMemberNames = readMemberNames
         self.calledMemberNames = calledMemberNames
@@ -557,6 +560,7 @@ public struct TypeMemberReferences: Sendable, Hashable {
         self.curriedMemberSignatures = curriedMemberSignatures
         self.literalCurriedMemberSignatures = literalCurriedMemberSignatures
         self.curriedStaticMemberSignatures = curriedStaticMemberSignatures
+        self.partialInstanceMethodNames = partialInstanceMethodNames
     }
 
     func merging(_ other: TypeMemberReferences) -> TypeMemberReferences {
@@ -572,7 +576,8 @@ public struct TypeMemberReferences: Sendable, Hashable {
             curriedStaticMemberSignatures: Self.mergeSets(
                 curriedStaticMemberSignatures,
                 other.curriedStaticMemberSignatures
-            )
+            ),
+            partialInstanceMethodNames: partialInstanceMethodNames.union(other.partialInstanceMethodNames)
         )
     }
 
@@ -769,6 +774,7 @@ public struct GlobalVarFacts: Sendable, Hashable {
     public let ownerType: String?
     public let line: Int
     public let isStatic: Bool
+    let ownerKey: TypeKey?
     let localScope: LocalTypeScope?
 
     public init(name: String, ownerType: String?, line: Int, isStatic: Bool) {
@@ -776,6 +782,7 @@ public struct GlobalVarFacts: Sendable, Hashable {
         self.ownerType = ownerType
         self.line = line
         self.isStatic = isStatic
+        self.ownerKey = nil
         self.localScope = nil
     }
 
@@ -784,12 +791,14 @@ public struct GlobalVarFacts: Sendable, Hashable {
         ownerType: String?,
         line: Int,
         isStatic: Bool,
+        ownerKey: TypeKey? = nil,
         localScope: LocalTypeScope?
     ) {
         self.name = name
         self.ownerType = ownerType
         self.line = line
         self.isStatic = isStatic
+        self.ownerKey = ownerKey
         self.localScope = localScope
     }
 }
@@ -802,6 +811,7 @@ struct CallSiteFact: Sendable, Hashable {
     let typeQualification: String?
     let receiverTypeName: String?
     let receiverOriginOffset: Int?
+    let isPartialInstanceApp: Bool
 
     init(
         offset: Int,
@@ -810,7 +820,8 @@ struct CallSiteFact: Sendable, Hashable {
         literalCurriedKind: CurriedLiteralKind? = nil,
         typeQualification: String? = nil,
         receiverTypeName: String? = nil,
-        receiverOriginOffset: Int? = nil
+        receiverOriginOffset: Int? = nil,
+        isPartialInstanceApp: Bool = false
     ) {
         self.offset = offset
         self.callSignature = callSignature
@@ -819,6 +830,7 @@ struct CallSiteFact: Sendable, Hashable {
         self.typeQualification = typeQualification
         self.receiverTypeName = receiverTypeName
         self.receiverOriginOffset = receiverOriginOffset
+        self.isPartialInstanceApp = isPartialInstanceApp
     }
 }
 
@@ -827,6 +839,8 @@ struct StaticMutationSite: Sendable, Hashable {
     let typePrefix: String?
     let memberName: String
     let enclosingType: String?
+    let enclosingDeclOffset: Int?
+    let isInsideLocalType: Bool
 }
 
 public struct FileReferenceFacts: Sendable, Hashable {

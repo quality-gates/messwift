@@ -33,12 +33,13 @@ struct MemberSignatureBuffer {
     var curried: [String: Set<CallSignature>] = [:]
     var literalCurried: [String: Set<LiteralCurriedArity>] = [:]
     var curriedStatic: [String: Set<CallSignature>] = [:]
+    var partialInstanceNames: Set<String> = []
 
     mutating func recordCurried(
         name: String,
         signature: CallSignature,
         literalKind: CurriedLiteralKind?,
-        includeStaticOneArg: Bool
+        staticSignature: CallSignature?
     ) {
         if let literalKind {
             literalCurried[name, default: []].insert(
@@ -47,10 +48,8 @@ struct MemberSignatureBuffer {
         } else {
             curried[name, default: []].insert(signature)
         }
-        if includeStaticOneArg {
-            curriedStatic[name, default: []].insert(
-                CallSignature(labels: [.unlabeled()], dispatch: .staticOnly)
-            )
+        if let staticSignature {
+            curriedStatic[name, default: []].insert(staticSignature)
         }
     }
 
@@ -61,7 +60,8 @@ struct MemberSignatureBuffer {
             calledMemberSignatures: self.called,
             curriedMemberSignatures: curried,
             literalCurriedMemberSignatures: literalCurried,
-            curriedStaticMemberSignatures: curriedStatic
+            curriedStaticMemberSignatures: curriedStatic,
+            partialInstanceMethodNames: partialInstanceNames
         )
     }
 }
@@ -284,7 +284,7 @@ struct UsageScopeState {
         line: Int,
         signature: CallSignature,
         literalKind: CurriedLiteralKind?,
-        includeStaticOneArg: Bool = true
+        staticSignature: CallSignature?
     ) {
         appendCall(
             CallFact(
@@ -300,8 +300,13 @@ struct UsageScopeState {
             name: name,
             signature: signature,
             literalKind: literalKind,
-            includeStaticOneArg: includeStaticOneArg
+            staticSignature: staticSignature
         )
+    }
+
+    mutating func markPartialInstanceMethod(_ name: String) {
+        calledMemberNames.insert(name)
+        memberSignatures.partialInstanceNames.insert(name)
     }
 
     mutating func markCall(
@@ -1358,7 +1363,13 @@ enum UsageExprScanner {
 
     private static func scanCall(_ call: FunctionCallExprSyntax, state: inout UsageScopeState) {
         let signature = CallArgumentExtractor.signature(of: call)
-        UsageMemberScanner.scanCallTarget(call.calledExpression, signature: signature, state: &state)
+        let singleUnlabeled = CallArgumentExtractor.singleUnlabeledArgument(of: call)
+        UsageMemberScanner.scanCallTarget(
+            call.calledExpression,
+            signature: signature,
+            singleUnlabeledArg: singleUnlabeled,
+            state: &state
+        )
         for arg in call.arguments {
             scanRead(arg.expression, state: &state)
         }
@@ -1439,6 +1450,7 @@ enum UsageMemberScanner {
     static func scanCallTarget(
         _ target: ExprSyntax,
         signature: CallSignature,
+        singleUnlabeledArg: ExprSyntax? = nil,
         state: inout UsageScopeState
     ) {
         let unwrapped = unwrapExpr(target)
@@ -1464,7 +1476,13 @@ enum UsageMemberScanner {
             return
         }
         if let member = unwrapped.as(MemberAccessExprSyntax.self) {
-            scanMemberCallTarget(member, line: line, signature: signature, state: &state)
+            scanMemberCallTarget(
+                member,
+                line: line,
+                signature: signature,
+                singleUnlabeledArg: singleUnlabeledArg,
+                state: &state
+            )
             return
         }
         if scanCurriedSelfTypeCall(unwrapped, line: line, signature: signature, state: &state) {
@@ -1489,7 +1507,14 @@ enum UsageMemberScanner {
         let name = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
         let qualified = SameTypeInstanceTracker.normalizedQualifiedName(of: ExprSyntax(member))
         let explicitLabels = CallArgumentExtractor.explicitDeclLabels(from: member.declName.argumentNames)
-        let includeStaticOneArg = explicitLabels == nil || explicitLabels == [.unlabeled()]
+        let staticSignature: CallSignature?
+        if let explicitLabels {
+            staticSignature = explicitLabels.count == 1
+                ? CallSignature(labels: explicitLabels, dispatch: .staticOnly, exactMatch: true)
+                : nil
+        } else {
+            staticSignature = CallSignature(labels: [.unlabeled()], dispatch: .staticOnly)
+        }
         state.markCurriedTypeMemberCall(
             name: name,
             qualifiedName: qualified,
@@ -1500,7 +1525,7 @@ enum UsageMemberScanner {
                 exactMatch: explicitLabels != nil
             ),
             literalKind: ExprUnwrapper.curriedLiteralKind(for: receiverArg, state: state),
-            includeStaticOneArg: includeStaticOneArg
+            staticSignature: staticSignature
         )
         UsageExprScanner.scanRead(receiverArg, state: &state)
         return true
@@ -1510,6 +1535,7 @@ enum UsageMemberScanner {
         _ member: MemberAccessExprSyntax,
         line: Int,
         signature: CallSignature,
+        singleUnlabeledArg: ExprSyntax?,
         state: inout UsageScopeState
     ) {
         let name = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
@@ -1533,12 +1559,14 @@ enum UsageMemberScanner {
         }
         let qualified = SameTypeInstanceTracker.normalizedQualifiedName(of: ExprSyntax(member))
         if let base = member.base, isSelfTypeReference(base, state: state) {
-            let dispatch: CallDispatchKind = exact ? .any : .staticOnly
-            state.markTypeMemberCall(
+            recordSelfTypeMemberCall(
                 name: name,
                 qualifiedName: qualified,
                 line: line,
-                signature: CallSignature(labels: effectiveLabels, dispatch: dispatch, exactMatch: exact)
+                labels: effectiveLabels,
+                exact: exact,
+                singleUnlabeledArg: singleUnlabeledArg,
+                state: &state
             )
             return
         }
@@ -1562,6 +1590,28 @@ enum UsageMemberScanner {
         )
         if let base = member.base {
             UsageExprScanner.scanRead(base, state: &state)
+        }
+    }
+
+    private static func recordSelfTypeMemberCall(
+        name: String,
+        qualifiedName: String,
+        line: Int,
+        labels: [CallArgumentLabel],
+        exact: Bool,
+        singleUnlabeledArg: ExprSyntax?,
+        state: inout UsageScopeState
+    ) {
+        let dispatch: CallDispatchKind = (exact && singleUnlabeledArg != nil) ? .any : .staticOnly
+        state.markTypeMemberCall(
+            name: name,
+            qualifiedName: qualifiedName,
+            line: line,
+            signature: CallSignature(labels: labels, dispatch: dispatch, exactMatch: exact)
+        )
+        if !exact, let receiver = singleUnlabeledArg,
+           SameTypeInstanceTracker.isSameTypeExpr(receiver, state: state) {
+            state.markPartialInstanceMethod(name)
         }
     }
 

@@ -251,7 +251,7 @@ enum SameTypeInstanceTracker {
             return false
         }
         let resolved = TypeAliasPathResolver.resolve(typeName, ownerType: ownerType, aliases: typeAliases)
-        return resolved == ownerType || ownerType.hasSuffix(".\(resolved)")
+        return resolved == "Self" || resolved == ownerType || ownerType.hasSuffix(".\(resolved)")
     }
 
     static func matchesOwnerType(
@@ -378,7 +378,7 @@ enum SameTypeInstanceTracker {
     }
 
     static func normalizedQualifiedName(of expr: ExprSyntax) -> String {
-        let unwrapped = ExprUnwrapper.unwrapParentheses(expr)
+        let unwrapped = unwrapTypeExpr(expr)
         if let ref = unwrapped.as(DeclReferenceExprSyntax.self) {
             return SyntaxHelpers.normalizedIdentifier(ref.baseName.text)
         }
@@ -388,6 +388,14 @@ enum SameTypeInstanceTracker {
             return "\(normalizedQualifiedName(of: base)).\(leaf)"
         }
         return unwrapped.trimmedDescription
+    }
+
+    private static func unwrapTypeExpr(_ expr: ExprSyntax) -> ExprSyntax {
+        var current = ExprUnwrapper.unwrapParentheses(expr)
+        while let generic = current.as(GenericSpecializationExprSyntax.self) {
+            current = ExprUnwrapper.unwrapParentheses(generic.expression)
+        }
+        return current
     }
 
     private static func unwrapExpr(_ expr: ExprSyntax) -> ExprSyntax {
@@ -401,6 +409,7 @@ enum SameTypeInstanceTracker {
     private static func unwrapOnce(_ expr: ExprSyntax) -> ExprSyntax? {
         let deparen = ExprUnwrapper.unwrapParentheses(expr)
         if deparen.id != expr.id { return deparen }
+        if let generic = expr.as(GenericSpecializationExprSyntax.self) { return generic.expression }
         if let opt = expr.as(OptionalChainingExprSyntax.self) { return opt.expression }
         if let forced = expr.as(ForceUnwrapExprSyntax.self) { return forced.expression }
         if let tryExpr = expr.as(TryExprSyntax.self) { return tryExpr.expression }

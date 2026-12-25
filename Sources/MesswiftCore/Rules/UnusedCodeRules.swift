@@ -284,9 +284,6 @@ private struct TypeOwnershipResolver {
                     file: currentFile,
                     module: owner.key.module
                 )
-                if matchesOwnerType(resolvedName, owner: owner) {
-                    return true
-                }
                 if let superType = resolveVisibleType(
                     named: resolvedName,
                     enclosingName: enclosing,
@@ -299,6 +296,8 @@ private struct TypeOwnershipResolver {
                     if visited.insert(superType.key).inserted {
                         queue.append(superType)
                     }
+                } else if matchesOwnerType(resolvedName, owner: owner) {
+                    return true
                 }
             }
         }
@@ -414,20 +413,18 @@ private struct PrivateMethodCallLookup {
     private func siteMatches(_ site: CallSiteFact, context: SiteMatchContext) -> Bool {
         guard siteInScope(site, context: context) else { return false }
         guard context.checkArity else { return true }
-        if let curried = site.curriedSignature {
-            if !context.method.signature.isStatic {
-                guard SiteMatchContext.allowsCurried(
-                    literalKind: site.literalCurriedKind,
-                    hasStaticOneArgOverload: context.hasStaticOneArgOverload,
-                    on: context.ownerType
-                ) else {
-                    return false
-                }
-                return CallSignatureMatcher.matches(curried, for: context.method)
-            }
-            if curried.exactMatch && curried.labels != [.unlabeled()] {
+        if site.isPartialInstanceApp && !context.method.signature.isStatic {
+            return true
+        }
+        if let curried = site.curriedSignature, !context.method.signature.isStatic {
+            guard SiteMatchContext.allowsCurried(
+                literalKind: site.literalCurriedKind,
+                hasStaticOneArgOverload: context.hasStaticOneArgOverload,
+                on: context.ownerType
+            ) else {
                 return false
             }
+            return CallSignatureMatcher.matches(curried, for: context.method)
         }
         guard let callSignature = site.callSignature else { return true }
         return CallSignatureMatcher.matches(callSignature, for: context.method)
@@ -659,7 +656,8 @@ enum UnusedMethodEvaluator {
         hasStaticOneArg: Bool,
         on type: TypeFacts
     ) -> Bool {
-        if refs.readMemberNames.contains(method.name) {
+        if refs.readMemberNames.contains(method.name)
+            || (!method.signature.isStatic && refs.partialInstanceMethodNames.contains(method.name)) {
             return true
         }
         guard refs.calledMemberNames.contains(method.name) else {
@@ -668,22 +666,37 @@ enum UnusedMethodEvaluator {
         guard checkArity, refs.hasAnyRecordedSignatures(for: method.name) else {
             return true
         }
+        let combined = candidateSignatures(
+            from: refs,
+            method: method,
+            hasStaticOneArg: hasStaticOneArg,
+            on: type
+        )
+        return combined.contains { CallSignatureMatcher.matches($0, for: method) }
+    }
+
+    private static func candidateSignatures(
+        from refs: TypeMemberReferences,
+        method: FunctionFacts,
+        hasStaticOneArg: Bool,
+        on type: TypeFacts
+    ) -> Set<CallSignature> {
         var combined = refs.calledMemberSignatures[method.name] ?? []
         if method.signature.isStatic {
             combined.formUnion(refs.curriedStaticMemberSignatures[method.name] ?? [])
-        } else {
-            combined.formUnion(refs.curriedMemberSignatures[method.name] ?? [])
-            for item in refs.literalCurriedMemberSignatures[method.name] ?? [] {
-                if SiteMatchContext.allowsCurried(
-                    literalKind: item.literalKind,
-                    hasStaticOneArgOverload: hasStaticOneArg,
-                    on: type
-                ) {
-                    combined.insert(item.signature)
-                }
+            return combined
+        }
+        combined.formUnion(refs.curriedMemberSignatures[method.name] ?? [])
+        for item in refs.literalCurriedMemberSignatures[method.name] ?? [] {
+            if SiteMatchContext.allowsCurried(
+                literalKind: item.literalKind,
+                hasStaticOneArgOverload: hasStaticOneArg,
+                on: type
+            ) {
+                combined.insert(item.signature)
             }
         }
-        return combined.contains { CallSignatureMatcher.matches($0, for: method) }
+        return combined
     }
 
     private static func shortTypeName(of qualifiedName: String) -> String {

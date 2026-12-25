@@ -1975,3 +1975,174 @@ private func makeNegTempDir() throws -> URL {
         "OtherFileprivatePing.ping@47",
     ])
 }
+
+@Test func staticMutationsHandleLowercasePrivateFilesSelfUnderShadowLocalNestedAndMixedManualFacts() throws {
+    let fileA = """
+    enum cache { static var flag = 0 }
+    func bumpLowercase() { cache.flag = 1 }
+
+    private enum IsoCache { static var flag = 0 }
+    func bumpIsoA() { IsoCache.flag = 1 }
+
+    struct SelfCache {
+        static var count = 0
+        static func run() {
+            struct SelfCache { static var count = 0 }
+            Self.count = 1
+        }
+    }
+
+    struct LocalOuter {
+        struct Inner { static var x = 0 }
+    }
+    func mutateLocalNested() {
+        struct LocalOuter {
+            struct Inner { static var x = 0 }
+            static func bump() { Inner.x = 1 }
+        }
+        LocalOuter.bump()
+    }
+    """
+
+    let fileB = """
+    private enum IsoCache { static var flag = 0 }
+    """
+
+    let loaded = try RulesetLoader.load(spec: "design")
+    let report = Analyzer.analyze(
+        sources: [
+            (path: "Sources/Neg/StatScopeA.swift", source: fileA),
+            (path: "Sources/Neg/StatScopeB.swift", source: fileB),
+        ],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.map { "\($0.file)@\($0.beginLine):\($0.description)" } == [
+        "Sources/Neg/StatScopeA.swift@1:Avoid using the mutable global variable cache.flag.",
+        "Sources/Neg/StatScopeA.swift@4:Avoid using the mutable global variable IsoCache.flag.",
+        "Sources/Neg/StatScopeA.swift@8:Avoid using the mutable global variable SelfCache.count.",
+        "Sources/Neg/StatScopeA.swift@20:Avoid using the mutable global variable LocalOuter.Inner.x.",
+    ])
+
+    let parsedFacts = try SourceParser.parse(
+        source: "struct MixedBox { static var value = 0 }",
+        path: "Sources/Mixed/Box.swift"
+    ).get()
+    let manualFacts = FileFacts(
+        path: "Sources/Mixed/Manual.swift",
+        module: "Mixed",
+        references: FileReferenceFacts(mutatedQualifiedMembers: ["MixedBox.value"])
+    )
+    let mixedProject = TypeMerger.merge(files: [parsedFacts, manualFacts])
+    let globalRule = try RulesetLoader.load(spec: "design/GlobalVariable").rules[0]
+    guard case .project(let evaluate) = globalRule.evaluator else {
+        Issue.record("Expected project evaluator for GlobalVariable")
+        return
+    }
+    let ruleCtx = RuleContext(
+        descriptor: globalRule.descriptor,
+        ruleSetName: globalRule.ruleSetName,
+        priority: globalRule.priority,
+        properties: globalRule.properties
+    )
+    let mixedViolations = evaluate(mixedProject, ruleCtx)
+    #expect(mixedViolations.map(\.description) == [
+        "Avoid using the mutable global variable MixedBox.value.",
+    ])
+}
+
+@Test func scopedInheritanceSelfAliasesLocalAliasesGenericConstructorsAndCallDispatchWork() throws {
+    let source = """
+    class TopBase {
+        fileprivate func ping(_ n: Int) {
+            if n > 0 { ping(n - 1) }
+        }
+    }
+    enum NS {
+        class TopBase { func ping(_ n: Int) { _ = n } }
+        class Child: TopBase {}
+    }
+    func useNSChild(_ c: NS.Child) { c.ping(1) }
+
+    struct SelfAliasPair {
+        typealias Peer = Self
+        private let secret = 1
+        private func helper() {}
+        func read(_ other: Peer) {
+            _ = other.secret
+            other.helper()
+        }
+    }
+
+    func localAliasScope() {
+        struct LocalPair {
+            typealias Peer = LocalPair
+            private let secret = 1
+            private func helper() -> Int { 2 }
+            func read(_ p: Peer) -> Int { p.secret + p.helper() }
+        }
+        _ = LocalPair()
+    }
+
+    struct GenericPair<T> {
+        private let secret = 1
+        private func helper() -> Int { 1 }
+        func run() -> Int {
+            let copy = GenericPair<T>()
+            return copy.secret + copy.helper()
+        }
+    }
+
+    struct TwoArgExplicit {
+        private func f(n: Int, m: Int) {
+            if n > 0 { f(n: n - 1, m: m) }
+        }
+        static func f(n: Int, m: Int) { _ = (n, m) }
+        func go() { TwoArgExplicit.f(n:m:)(1, 2) }
+    }
+
+    struct UnlabeledPartialApp {
+        private func helper(_ x: Int) { _ = x }
+        static func helper() {}
+        func take() -> (Int) -> Void { UnlabeledPartialApp.helper(self) }
+    }
+
+    struct CurriedStaticClosure {
+        private static func f(x: Int) -> (Int) -> Int { { x + $0 } }
+        func f(y: Int) { _ = y }
+        func run() -> Int { CurriedStaticClosure.f(x:)(1)(2) }
+    }
+
+    struct NestedStaticSelf {
+        fileprivate func ping(_ n: Int) {
+            if n > 0 { ping(n - 1) }
+        }
+        static func ping(_ n: Int) { _ = n }
+        static func run() {
+            func nested() { self.ping(2) }
+            nested()
+        }
+    }
+
+    struct InlineClosureArg {
+        private func f(_ n: Int) {
+            if n > 0 { f(n - 1) }
+        }
+        func f(_ body: () -> Void) { body() }
+        func run() { f({}) }
+    }
+    """
+
+    let loaded = try RulesetLoader.load(spec: "unusedcode")
+    let report = Analyzer.analyze(
+        sources: [(path: "Sources/Neg/ScopedInheritAndDispatch.swift", source: source)],
+        rules: loaded.rules
+    )
+    #expect(report.errors.isEmpty)
+    #expect(report.violations.map { "\($0.typeName).\($0.methodName)@\($0.beginLine)" } == [
+        "TopBase.ping@2",
+        "TwoArgExplicit.f@42",
+        "NestedStaticSelf.ping@62",
+        "InlineClosureArg.f@73",
+    ])
+}
