@@ -1377,3 +1377,24 @@ private func analyzeUnusedMulti(
     let methods = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateMethod")
     #expect(methods.map(\.methodName) == ["helper"])
 }
+
+@Test func concreteProtocolExtensionHelpersAreCheckedForUse() throws {
+    let source = """
+    protocol Shape {
+        var side: Int { get }
+        func area() -> Int
+    }
+    extension Shape {
+        fileprivate func neverCalled() -> Int { side }
+        private func internalHelper() -> Int { side * side }
+        fileprivate func calledByConformer() -> Int { internalHelper() }
+        func area() -> Int { internalHelper() }
+    }
+    struct Square: Shape {
+        let side: Int
+        func read() -> Int { calledByConformer() }
+    }
+    """
+    let findings = try analyzeUnusedSingle(source, ruleName: "UnusedPrivateMethod")
+    #expect(findings.map(\.methodName) == ["neverCalled"])
+}

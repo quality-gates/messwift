@@ -979,11 +979,12 @@ enum UnusedMethodEvaluator {
         let lookup = PrivateMethodCallLookup(project: project)
         var violations: [Violation] = []
 
-        for type in project.types where type.kind != .protocolDecl {
+        for type in project.types {
             let protocolMethods = conformedProtocolMethods(for: type, in: project)
             let shortName = TypeRelation.shortName(of: type.name)
             var shadowedRangesByFile: [String: [ShadowedLocalRange]] = [:]
             for (methodIndex, method) in type.methods.enumerated() where isCheckablePrivateMethod(method) {
+                if type.kind == .protocolDecl && !method.signature.hasBody { continue }
                 let shadowedRanges = shadowedRangesByFile[method.span.file] ?? {
                     let computed = SiteMatchContext.shadowedLocalRanges(
                         for: type,
