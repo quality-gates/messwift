@@ -54,3 +54,17 @@ Exit codes match PHPMD and `messgo`: `0` clean, `1` error, `2` violations found,
 - Keep macOS and Linux parity: guard `FoundationXML` imports with `#if canImport(FoundationXML)` and avoid Darwin-only frameworks.
 - Keep comments minimal and ASD-STE100 compliant: explain non-obvious constraints only.
 - Git worktrees live in `.worktrees/` (gitignored).
+
+## Agent skills
+
+### Issue tracker
+
+Track issues and specs in [GitHub Issues](https://github.com/quality-gates/messwift/issues). See [`docs/agents/issue-tracker.md`](docs/agents/issue-tracker.md).
+
+### Triage labels
+
+Use the default triage labels in [`docs/agents/triage-labels.md`](docs/agents/triage-labels.md).
+
+### Domain docs
+
+Use the single-context layout with `GLOSSARY.md` at the root and decisions in `docs/adr/`. See [`docs/agents/domain.md`](docs/agents/domain.md).
