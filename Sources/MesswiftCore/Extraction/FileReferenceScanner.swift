@@ -21,6 +21,12 @@ struct ScopeBindings {
     var types: [String: ReceiverTypeBinding] = [:]
     var names: Set<String> = []
     var aliases: [String: String] = [:]
+    var localNames: Set<String> = []
+
+    mutating func bind(_ name: String) {
+        names.insert(name)
+        localNames.insert(name)
+    }
 }
 
 struct FileWalkScope {
@@ -344,15 +350,15 @@ private enum FileScopeWalker {
             if SelfShadowScanner.patternBindsEscapedSelf(binding.pattern) {
                 scope.selfShadowed = true
             }
-            let previousNames = scope.localBindings.names
+            let previousNames = fileScope ? scope.localBindings.localNames : nil
             ReceiverOriginResolver.recordBinding(
                 from: binding.pattern,
                 typeAnnotation: binding.typeAnnotation?.type,
                 initializer: binding.initializer?.value,
                 into: &scope
             )
-            if fileScope {
-                scope.localBindings.names = previousNames
+            if let previousNames {
+                scope.localBindings.localNames = previousNames
             }
             if let accessorBlock = binding.accessorBlock {
                 var accessorScope = scope
@@ -412,12 +418,15 @@ private enum FileScopeWalker {
         scope: FileWalkScope,
         into summary: inout FileReferenceSummary
     ) {
+        var bodyScope = scope
         if let capture = closure.signature?.capture {
             for item in capture.items {
+                if item.name == nil, let ref = item.expression.as(DeclReferenceExprSyntax.self) {
+                    bodyScope.localBindings.localNames.insert(SyntaxHelpers.normalizedIdentifier(ref.baseName.text))
+                }
                 FileReferenceScanner.walk(Syntax(item.expression), scope: scope, into: &summary)
             }
         }
-        var bodyScope = scope
         bodyScope.insideCallableBody = true
         if SelfShadowScanner.closureBindsEscapedSelf(closure) {
             bodyScope.selfShadowed = true
@@ -513,7 +522,7 @@ private enum FileClauseScopeWalker {
         var catchScope = scope
         if catchClause.catchItems.isEmpty {
             catchScope.localBindings.types.removeValue(forKey: "error")
-            catchScope.localBindings.names.insert("error")
+            catchScope.localBindings.bind("error")
         }
         for item in catchClause.catchItems {
             var itemScope = scope
@@ -527,9 +536,9 @@ private enum FileClauseScopeWalker {
                 PatternBindingTracker.clearPatternBindings(from: pattern, into: &catchScope.localBindings)
             } else {
                 itemScope.localBindings.types.removeValue(forKey: "error")
-                itemScope.localBindings.names.insert("error")
+                itemScope.localBindings.bind("error")
                 catchScope.localBindings.types.removeValue(forKey: "error")
-                catchScope.localBindings.names.insert("error")
+                catchScope.localBindings.bind("error")
             }
             if let whereClause = item.whereClause {
                 FileReferenceScanner.walk(Syntax(whereClause), scope: itemScope, into: &summary)
@@ -549,6 +558,7 @@ private enum BlockLocalScopeHoister {
                 bindings.aliases[name] = target
             } else if let (typeName, members) = nominalTypeInfo(of: decl) {
                 bindings.names.remove(typeName)
+                bindings.localNames.remove(typeName)
                 bindings.types.removeValue(forKey: typeName)
                 collectMemberAliases(members, prefix: typeName, into: &bindings.aliases)
             }
@@ -737,12 +747,15 @@ private enum PatternBindingTracker {
     ) {
         guard let firstBranch = branchScopes.first else { return }
         var commonNames = firstBranch.names
+        var commonLocals = firstBranch.localNames
         var affectedNames = Set(bindings.types.keys)
         for branch in branchScopes {
             commonNames.formIntersection(branch.names)
+            commonLocals.formIntersection(branch.localNames)
             affectedNames.formUnion(branch.types.keys)
         }
         bindings.names.formUnion(commonNames)
+        bindings.localNames.formUnion(commonLocals)
         for name in affectedNames {
             let branchValues = branchScopes.map { $0.types[name] }
             guard branchValues.allSatisfy({ $0 != nil }) else {
@@ -776,7 +789,7 @@ private enum PatternBindingTracker {
         let raw = token.text
         guard raw != "_" else { return }
         let name = SyntaxHelpers.normalizedIdentifier(raw)
-        bindings.names.insert(name)
+        bindings.bind(name)
         if let type, let resolvedName = ReceiverTypeExtractor.typeName(from: type, aliases: bindings.aliases) {
             let offset = token.positionAfterSkippingLeadingTrivia.utf8Offset
             bindings.types[name] = ReceiverTypeBinding(
@@ -831,7 +844,7 @@ private enum PatternBindingTracker {
         let raw = ident.identifier.text
         guard raw != "_" else { return }
         let name = SyntaxHelpers.normalizedIdentifier(raw)
-        bindings.names.insert(name)
+        bindings.bind(name)
         if preserveExisting, bindings.types[name] != nil {
             return
         }
@@ -846,6 +859,7 @@ private enum PatternBindingTracker {
         in node: Syntax,
         into bindings: inout ScopeBindings
     ) {
+        if node.is(ClosureExprSyntax.self) { return }
         if let patternExpr = node.as(PatternExprSyntax.self) {
             applyBinding(nil, to: patternExpr.pattern, preserveExisting: false, into: &bindings)
             return
@@ -948,7 +962,7 @@ private enum ReceiverOriginResolver {
             PatternBindingTracker.recordParameterClause(sub.parameterClause, into: &bindings)
         } else if let accessor = node.as(AccessorDeclSyntax.self) {
             for name in accessor.parameterShadows {
-                bindings.names.insert(name)
+                bindings.bind(name)
                 bindings.types.removeValue(forKey: name)
             }
         }
@@ -988,11 +1002,11 @@ private enum ReceiverOriginResolver {
         into bindings: inout ScopeBindings
     ) {
         for item in capture.items {
-            guard let nameToken = item.name ?? item.expression.as(DeclReferenceExprSyntax.self)?.baseName else { continue }
+            guard let nameToken = item.name else { continue }
             let raw = nameToken.text
             guard raw != "_" else { continue }
             let name = SyntaxHelpers.normalizedIdentifier(raw)
-            bindings.names.insert(name)
+            bindings.bind(name)
             let offset = nameToken.positionAfterSkippingLeadingTrivia.utf8Offset
             if let resolved = ReceiverTypeExtractor.bindingFromExpression(
                 item.expression,
@@ -1447,7 +1461,7 @@ enum FileMutationScanner {
             let raw = ref.baseName.text
             if raw != "self" {
                 let name = SyntaxHelpers.normalizedIdentifier(raw)
-                if !scope.localBindings.names.contains(name) {
+                if !scope.localBindings.localNames.contains(name) {
                     summary.mutatedIdentifiers.insert(name)
                 }
                 if let enclosingType = scope.enclosingType {
@@ -1543,7 +1557,7 @@ enum FileMutationScanner {
         let target = "\(baseName).\(memberName)"
         summary.mutatedQualifiedMembers.insert(target)
         if let first = baseName.first, first.isLowercase {
-            if !scope.localBindings.names.contains(baseName) {
+            if !scope.localBindings.localNames.contains(baseName) {
                 summary.mutatedIdentifiers.insert(baseName)
             }
         } else {

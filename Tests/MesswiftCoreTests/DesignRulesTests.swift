@@ -947,3 +947,31 @@ private func analyzeDesignMulti(
     let hits = try analyzeDesignSingle(source, ruleName: "GlobalVariable")
     #expect(hits.map(\.beginLine) == [2])
 }
+
+@Test func globalVariableKeepsWritesAfterNestedPatternScopes() throws {
+    let source = """
+    var counter = 0
+    func f(_ n: Int?) {
+        if var counter = n { counter += 1 }
+        switch 1 {
+        case { if case .some(let counter) = n { return counter }; return 0 }(): counter += 1
+        default: break
+        }
+    }
+    """
+    #expect(try analyzeDesignSingle(source, ruleName: "GlobalVariable").count == 1)
+}
+
+@Test func globalVariableKeepsFileBindingsDistinctFromTypeReceivers() throws {
+    let source = """
+    #if DEBUG
+    struct Box { var value = 0 }
+    var registry = Box()
+    func update() { registry.value = 1 }
+    #else
+    enum registry { static var value = 0 }
+    #endif
+    """
+    let hits = try analyzeDesignSingle(source, ruleName: "GlobalVariable")
+    #expect(hits.map(\.beginLine) == [3])
+}
