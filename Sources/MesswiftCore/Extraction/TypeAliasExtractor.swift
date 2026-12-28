@@ -102,7 +102,8 @@ enum TypeAliasExtractor {
         }
         if let member = type.as(MemberTypeSyntax.self),
            SyntaxHelpers.normalizedIdentifier(member.name.text) == "Optional",
-           namedType(from: member.baseType) == "Swift" {
+           let base = member.baseType.as(IdentifierTypeSyntax.self), base.genericArgumentClause == nil,
+           SyntaxHelpers.normalizedIdentifier(base.name.text) == "Swift" {
             return singleGenericArgument(in: member.genericArgumentClause)
         }
         return nil

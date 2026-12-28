@@ -981,4 +981,10 @@ private func makeStructWithMethods(count: Int, access: String = "", prefix: Stri
     """
     let hits = try analyzeSingle(source, ruleName: "ExcessiveReturnCount")
     #expect(hits.map(\.beginLine) == [3, 4, 5, 6, 7])
+    #expect(hits.allSatisfy { $0.description.contains("4 return values") })
+    let custom = """
+    enum Swift<T> { struct Optional<U> {} }
+    func f() -> Swift<Int>.Optional<(Int, Int, Int, Int)> { .init() }
+    """
+    #expect(try analyzeSingle(custom, ruleName: "ExcessiveReturnCount").isEmpty)
 }
