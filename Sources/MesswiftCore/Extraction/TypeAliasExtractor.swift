@@ -74,7 +74,7 @@ enum TypeAliasExtractor {
         return namedType(from: base)
     }
 
-    private static func unwrappedType(_ type: TypeSyntax) -> TypeSyntax {
+    static func unwrappedType(_ type: TypeSyntax) -> TypeSyntax {
         if let optional = type.as(OptionalTypeSyntax.self) {
             return unwrappedType(optional.wrappedType)
         }

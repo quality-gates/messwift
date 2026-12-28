@@ -964,3 +964,21 @@ private func makeStructWithMethods(count: Int, access: String = "", prefix: Stri
     ).isEmpty)
 }
 
+
+@Test func excessiveReturnCountLooksThroughOptionalAndParenthesizedTypes() throws {
+    let source = """
+    func below() -> (Int, Int)? { nil }
+    func at() -> Optional<(Int, Int, Int)> { nil }
+    func above() -> (Int, Int, Int, Int)? { nil }
+    func implicit() -> (Int, Int, Int, Int)! { nil }
+    func grouped() -> ((Int, Int, Int, Int)) { (1, 2, 3, 4) }
+    func generic() -> Optional<(Int, Int, Int, Int)> { nil }
+    func nested() async throws -> Swift.Optional<(a: Int, b: Int, c: Int, d: Int)>? { nil }
+    func array() -> [(Int, Int, Int, Int)] { [] }
+    func pair() -> ((Int, Int, Int, Int), Int)? { nil }
+    enum Other { struct Optional<T> {} }
+    func custom() -> Other.Optional<(Int, Int, Int, Int)> { .init() }
+    """
+    let hits = try analyzeSingle(source, ruleName: "ExcessiveReturnCount")
+    #expect(hits.map(\.beginLine) == [3, 4, 5, 6, 7])
+}

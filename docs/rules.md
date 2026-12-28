@@ -30,7 +30,7 @@ All `codesize` rules default to priority `3`.
 | `ExcessiveClassComplexity` | `maximum` | `50` | `>=` | Nominal types (Weighted Method Count: sum of method CCNs; skips protocols) |
 | `NestingDepth` | `maxdepth` | `5` | `>` | Functions, methods, initializers, subscripts, accessors (`else if` chains do not add depth) |
 | `CognitiveComplexity` | `reportLevel` | `20` | `>=` | Functions, methods, initializers, subscripts, accessors (SonarSource algorithm) |
-| `ExcessiveReturnCount` | `maxresults` | `3` | `>` | Functions and methods returning tuples with more than `maxresults` elements |
+| `ExcessiveReturnCount` | `maxresults` | `3` | `>` | Functions and methods returning tuples with more than `maxresults` elements. Parentheses and optional wrappers do not change the tuple count. The syntax check treats unqualified `Optional` as `Swift.Optional`, even if a custom type has that name. |
 
 `CyclomaticComplexity` accepts `showClassesComplexity` for PHPMD compatibility (mirroring `messgo`). Per-type aggregate complexity is reported by `ExcessiveClassComplexity`.
 
