@@ -899,3 +899,51 @@ private func analyzeDesignMulti(
     #expect(try count("rec(attempts, h: onError)", field: "static let onError = 1") == 0)
     #expect(try count("attempts += onError", field: "var onError: Int { 1 }") == 1)
 }
+
+@Test func globalVariableDistinguishesLocalWritesFromModuleWrites() throws {
+    let globals = "var counter = 0; var values = [0]; var point = (x: 0, y: 0)"
+    let locals = """
+    func bump(_ n: inout Int) { n += 1 }
+    func f() {
+        var counter = 0
+        counter = 5
+        counter += 1
+        bump(&counter)
+        var values = [1]
+        values[0] = counter
+        var point = (x: 1, y: 2)
+        point.x = counter
+    }
+    """
+    let files = [("Sources/M/A.swift", globals), ("Sources/M/B.swift", locals)]
+    #expect(try analyzeDesignMulti(files, ruleName: "GlobalVariable").isEmpty)
+    let scoped = """
+    var counter = 0
+    func f(_ value: Int?) {
+        if var counter = value { counter += 1 }
+        switch value { case .some(var counter): counter += 1; default: break }
+    }
+    """
+    #expect(try analyzeDesignSingle(scoped, ruleName: "GlobalVariable").isEmpty)
+    let real = scoped + "\nfunc g() { counter += 1 }"
+    #expect(try analyzeDesignSingle(real, ruleName: "GlobalVariable").count == 1)
+}
+
+@Test func globalVariableRespectsParameterScopeAndConditionalGlobals() throws {
+    let source = """
+    #if DEBUG
+    var counter = 0
+    #endif
+    func bump(_ n: inout Int) -> Int { n += 1; return n }
+    func f(counter: Int = bump(&counter)) {}
+    class Box { var value = 0 }
+    var oldValue = Box()
+    var box = Box()
+    struct S {
+        var box = Box() { didSet { oldValue.value += 1 } }
+        func change() { [1].forEach { [box] n in box.value += n } }
+    }
+    """
+    let hits = try analyzeDesignSingle(source, ruleName: "GlobalVariable")
+    #expect(hits.map(\.beginLine) == [2])
+}

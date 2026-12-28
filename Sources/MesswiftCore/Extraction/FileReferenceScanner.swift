@@ -204,7 +204,7 @@ enum FileReferenceScanner {
         if !next.selfShadowed, SelfShadowScanner.nodeShadowsSelf(node) {
             next.selfShadowed = true
         }
-        ReceiverOriginResolver.recordNodeBindings(from: node, into: &next.localBindings)
+        ReceiverOriginResolver.recordBodyBindings(for: node, into: &next.localBindings)
         return next
     }
 
@@ -228,7 +228,7 @@ private enum FileScopeWalker {
         into summary: inout FileReferenceSummary
     ) -> Bool {
         if let block = node.as(CodeBlockItemListSyntax.self) {
-            walkBlock(block, scope: scope, into: &summary)
+            walkBlock(block, scope: scope, fileScope: node.parent?.is(SourceFileSyntax.self) == true, into: &summary)
             return true
         }
         if let ifExpr = node.as(IfExprSyntax.self) {
@@ -254,6 +254,7 @@ private enum FileScopeWalker {
     static func walkBlock(
         _ statements: CodeBlockItemListSyntax,
         scope: FileWalkScope,
+        fileScope: Bool = false,
         into summary: inout FileReferenceSummary
     ) -> FileWalkScope {
         var current = scope
@@ -261,11 +262,11 @@ private enum FileScopeWalker {
         for item in statements {
             if case .decl(let decl) = item.item {
                 if let variable = decl.as(VariableDeclSyntax.self) {
-                    walkVariableDecl(variable, scope: &current, into: &summary)
+                    walkVariableDecl(variable, scope: &current, fileScope: fileScope, into: &summary)
                     continue
                 }
                 if let ifConfig = decl.as(IfConfigDeclSyntax.self) {
-                    walkIfConfig(ifConfig, scope: &current, into: &summary)
+                    walkIfConfig(ifConfig, scope: &current, fileScope: fileScope, into: &summary)
                     continue
                 }
             }
@@ -283,13 +284,14 @@ private enum FileScopeWalker {
     private static func walkIfConfig(
         _ ifConfig: IfConfigDeclSyntax,
         scope: inout FileWalkScope,
+        fileScope: Bool,
         into summary: inout FileReferenceSummary
     ) {
         let isExhaustive = ifConfig.clauses.contains { $0.poundKeyword.tokenKind == .poundElse }
         var branchScopes: [FileWalkScope] = []
         for clause in ifConfig.clauses {
             if case .statements(let clauseStatements) = clause.elements {
-                branchScopes.append(walkBlock(clauseStatements, scope: scope, into: &summary))
+                branchScopes.append(walkBlock(clauseStatements, scope: scope, fileScope: fileScope, into: &summary))
             } else {
                 FileReferenceScanner.walk(Syntax(clause), scope: scope, into: &summary)
                 branchScopes.append(scope)
@@ -331,6 +333,7 @@ private enum FileScopeWalker {
     private static func walkVariableDecl(
         _ variable: VariableDeclSyntax,
         scope: inout FileWalkScope,
+        fileScope: Bool,
         into summary: inout FileReferenceSummary
     ) {
         FileReferenceScanner.walk(Syntax(variable.attributes), scope: scope, into: &summary)
@@ -341,12 +344,16 @@ private enum FileScopeWalker {
             if SelfShadowScanner.patternBindsEscapedSelf(binding.pattern) {
                 scope.selfShadowed = true
             }
+            let previousNames = scope.localBindings.names
             ReceiverOriginResolver.recordBinding(
                 from: binding.pattern,
                 typeAnnotation: binding.typeAnnotation?.type,
                 initializer: binding.initializer?.value,
                 into: &scope
             )
+            if fileScope {
+                scope.localBindings.names = previousNames
+            }
             if let accessorBlock = binding.accessorBlock {
                 var accessorScope = scope
                 accessorScope.updateCallableContext(for: Syntax(variable))
@@ -780,17 +787,6 @@ private enum PatternBindingTracker {
         }
     }
 
-    static func clearToken(
-        _ token: TokenSyntax,
-        from bindings: inout ScopeBindings
-    ) {
-        let raw = token.text
-        guard raw != "_" else { return }
-        let name = SyntaxHelpers.normalizedIdentifier(raw)
-        bindings.names.insert(name)
-        bindings.types.removeValue(forKey: name)
-    }
-
     static func clearPatternBindings(
         from pattern: PatternSyntax,
         into bindings: inout ScopeBindings
@@ -939,18 +935,22 @@ private enum ReceiverOriginResolver {
         }
     }
 
-    static func recordNodeBindings(
-        from node: Syntax,
+    static func recordBodyBindings(
+        for body: Syntax,
         into bindings: inout ScopeBindings
     ) {
+        guard body.is(CodeBlockSyntax.self) || body.is(AccessorBlockSyntax.self), let node = body.parent else { return }
         if let fn = node.as(FunctionDeclSyntax.self) {
             PatternBindingTracker.recordParameterClause(fn.signature.parameterClause, into: &bindings)
         } else if let initDecl = node.as(InitializerDeclSyntax.self) {
             PatternBindingTracker.recordParameterClause(initDecl.signature.parameterClause, into: &bindings)
         } else if let sub = node.as(SubscriptDeclSyntax.self) {
             PatternBindingTracker.recordParameterClause(sub.parameterClause, into: &bindings)
-        } else if let accessor = node.as(AccessorDeclSyntax.self), let param = accessor.parameters?.name {
-            PatternBindingTracker.clearToken(param, from: &bindings)
+        } else if let accessor = node.as(AccessorDeclSyntax.self) {
+            for name in accessor.parameterShadows {
+                bindings.names.insert(name)
+                bindings.types.removeValue(forKey: name)
+            }
         }
     }
 
@@ -988,7 +988,7 @@ private enum ReceiverOriginResolver {
         into bindings: inout ScopeBindings
     ) {
         for item in capture.items {
-            guard let nameToken = item.name else { continue }
+            guard let nameToken = item.name ?? item.expression.as(DeclReferenceExprSyntax.self)?.baseName else { continue }
             let raw = nameToken.text
             guard raw != "_" else { continue }
             let name = SyntaxHelpers.normalizedIdentifier(raw)
@@ -1447,7 +1447,9 @@ enum FileMutationScanner {
             let raw = ref.baseName.text
             if raw != "self" {
                 let name = SyntaxHelpers.normalizedIdentifier(raw)
-                summary.mutatedIdentifiers.insert(name)
+                if !scope.localBindings.names.contains(name) {
+                    summary.mutatedIdentifiers.insert(name)
+                }
                 if let enclosingType = scope.enclosingType {
                     summary.mutatedQualifiedMembers.insert("\(enclosingType).\(name)")
                     if !scope.localBindings.names.contains(name) {
@@ -1541,7 +1543,9 @@ enum FileMutationScanner {
         let target = "\(baseName).\(memberName)"
         summary.mutatedQualifiedMembers.insert(target)
         if let first = baseName.first, first.isLowercase {
-            summary.mutatedIdentifiers.insert(baseName)
+            if !scope.localBindings.names.contains(baseName) {
+                summary.mutatedIdentifiers.insert(baseName)
+            }
         } else {
             recordEnclosingPublicMutations(enclosingType: scope.enclosingType, target: target, into: &summary)
         }

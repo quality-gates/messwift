@@ -154,9 +154,7 @@ enum NestedDeclarationExtractor {
             )
         case .accessors(let list):
             for accessor in list {
-                let accessorShadows = enclosingShadows.union(
-                    NestedShadowCollector.accessorParameterShadows(for: accessor)
-                )
+                let accessorShadows = enclosingShadows.union(accessor.parameterShadows)
                 extract(
                     from: accessor.body?.statements,
                     enclosingOwnerKey: enclosingOwnerKey,
@@ -592,27 +590,13 @@ private enum NestedShadowCollector {
         collectConditionShadows(guardStmt.conditions, converter: converter, into: &shadows)
     }
 
-    static func accessorParameterShadows(for accessor: AccessorDeclSyntax) -> Set<String> {
-        if let raw = accessor.parameters?.name.text {
-            return raw == "_" ? [] : [SyntaxHelpers.normalizedIdentifier(raw)]
-        }
-        switch accessor.accessorSpecifier.tokenKind {
-        case .keyword(.set), .keyword(.willSet):
-            return ["newValue"]
-        case .keyword(.didSet):
-            return ["oldValue"]
-        default:
-            return []
-        }
-    }
-
     static func scopedShadows(
         for node: Syntax,
         converter: SourceLocationConverter
     ) -> Set<String> {
         var shadows: Set<String> = []
         if let accessor = node.as(AccessorDeclSyntax.self) {
-            shadows.formUnion(accessorParameterShadows(for: accessor))
+            shadows.formUnion(accessor.parameterShadows)
         } else if let switchCase = node.as(SwitchCaseSyntax.self) {
             collectSwitchCaseShadows(switchCase, converter: converter, into: &shadows)
         } else if let catchClause = node.as(CatchClauseSyntax.self) {
@@ -731,6 +715,22 @@ private enum NestedShadowCollector {
                     shadows.insert(SyntaxHelpers.normalizedIdentifier(raw))
                 }
             }
+        }
+    }
+}
+
+extension AccessorDeclSyntax {
+    var parameterShadows: Set<String> {
+        if let raw = parameters?.name.text {
+            return raw == "_" ? [] : [SyntaxHelpers.normalizedIdentifier(raw)]
+        }
+        switch accessorSpecifier.tokenKind {
+        case .keyword(.set), .keyword(.willSet):
+            return ["newValue"]
+        case .keyword(.didSet):
+            return ["oldValue"]
+        default:
+            return []
         }
     }
 }
