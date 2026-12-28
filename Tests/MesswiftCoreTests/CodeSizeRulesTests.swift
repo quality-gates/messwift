@@ -988,3 +988,13 @@ private func makeStructWithMethods(count: Int, access: String = "", prefix: Stri
     """
     #expect(try analyzeSingle(custom, ruleName: "ExcessiveReturnCount").isEmpty)
 }
+
+@Test func excessiveReturnCountPreservesOptionalVoidAsOneResult() throws {
+    let source = """
+    func empty() -> () {}
+    func optional() -> ()? { nil }
+    func named() -> Void? { nil }
+    """
+    let hits = try analyzeSingle(source, ruleName: "ExcessiveReturnCount", overrides: ["maxresults": "0"])
+    #expect(hits.map(\.beginLine) == [2, 3])
+}

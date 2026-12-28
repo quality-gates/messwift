@@ -81,7 +81,9 @@ enum SyntaxHelpers {
         if let ident = type.as(IdentifierTypeSyntax.self), ident.name.text == "Void" {
             return 0
         }
-        if let tuple = TypeAliasExtractor.unwrappedType(type).as(TupleTypeSyntax.self) {
+        if type.as(TupleTypeSyntax.self)?.elements.isEmpty == true { return 0 }
+        if let tuple = TypeAliasExtractor.unwrappedType(type).as(TupleTypeSyntax.self),
+           tuple.elements.count > 1 {
             return tuple.elements.count
         }
         return 1
