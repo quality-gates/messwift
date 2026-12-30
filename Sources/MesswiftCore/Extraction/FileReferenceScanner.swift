@@ -85,7 +85,7 @@ enum FileReferenceScanner {
             return
         }
         inspectNode(node, scope: nextScope, into: &summary)
-        for child in node.children(viewMode: .sourceAccurate) {
+        for child in node.children(viewMode: .sourceAccurate) where child.kind != .token {
             walk(child, scope: nextScope, into: &summary)
         }
     }
