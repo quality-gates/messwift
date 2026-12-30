@@ -983,6 +983,9 @@ private enum ShadowedRangeFilter {
 enum UnusedMethodEvaluator {
     static func evaluate(project: ProjectFacts, context: RuleContext) -> [Violation] {
         let lookup = PrivateMethodCallLookup(project: project)
+        let localTypesByFile = Dictionary(grouping: project.types.filter { $0.localTypeScope != nil }) {
+            $0.primarySpan.file
+        }
         var violations: [Violation] = []
 
         for type in project.types {
@@ -995,7 +998,7 @@ enum UnusedMethodEvaluator {
                     let computed = SiteMatchContext.shadowedLocalRanges(
                         for: type,
                         inFile: method.span.file,
-                        in: project.types
+                        in: localTypesByFile[method.span.file] ?? []
                     )
                     shadowedRangesByFile[method.span.file] = computed
                     return computed
