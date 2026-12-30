@@ -13,43 +13,33 @@ public enum Analyzer {
         sources: [(path: String, source: String)],
         rules: [ConfiguredRule]
     ) -> AnalysisReport {
-        var parsedFiles: [FileFacts] = []
-        var errors: [ProcessingError] = []
-
-        for entry in sources {
-            switch SourceParser.parse(source: entry.source, path: entry.path) {
-            case .success(let facts):
-                parsedFiles.append(facts)
-            case .failure(let error):
-                errors.append(error)
-            }
-        }
-        return evaluate(files: parsedFiles, errors: errors, rules: rules)
+        let results = sources.map { SourceParser.parse(source: $0.source, path: $0.path) }
+        return evaluate(results: results, rules: rules)
     }
 
     public static func analyzeFiles(
         paths: [String],
         rules: [ConfiguredRule]
     ) -> AnalysisReport {
-        var parsedFiles: [FileFacts] = []
+        evaluate(results: ParallelFileParser.parse(paths: paths), rules: rules)
+    }
+
+    private static func evaluate(
+        results: [Result<FileFacts, ProcessingError>],
+        rules: [ConfiguredRule]
+    ) -> AnalysisReport {
+        var files: [FileFacts] = []
         var errors: [ProcessingError] = []
 
-        for path in paths {
-            switch SourceParser.parseFile(at: path) {
+        for result in results {
+            switch result {
             case .success(let facts):
-                parsedFiles.append(facts)
+                files.append(facts)
             case .failure(let error):
                 errors.append(error)
             }
         }
-        return evaluate(files: parsedFiles, errors: errors, rules: rules)
-    }
 
-    private static func evaluate(
-        files: [FileFacts],
-        errors: [ProcessingError],
-        rules: [ConfiguredRule]
-    ) -> AnalysisReport {
         let project = TypeMerger.merge(files: files)
         var violations: [Violation] = []
 
