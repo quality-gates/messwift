@@ -89,6 +89,14 @@ enum SyntaxHelpers {
         return 1
     }
 
+    /// The same text as `trimmedDescription`, without the copies of the syntax tree that it makes.
+    static func trimmedText(of node: some SyntaxProtocol) -> String {
+        let bytes = node.syntaxTextBytes
+        let start = node.leadingTriviaLength.utf8Length
+        let end = max(start, bytes.count - node.trailingTriviaLength.utf8Length)
+        return String(decoding: bytes[start..<end], as: UTF8.self)
+    }
+
     static func normalizedIdentifier(_ raw: String) -> String {
         guard raw.count >= 2, raw.hasPrefix("`"), raw.hasSuffix("`") else {
             return raw

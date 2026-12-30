@@ -394,7 +394,7 @@ enum SameTypeInstanceTracker {
             guard let base = member.base else { return ".\(leaf)" }
             return "\(normalizedQualifiedName(of: base)).\(leaf)"
         }
-        return unwrapped.trimmedDescription
+        return SyntaxHelpers.trimmedText(of: unwrapped)
     }
 
     private static func unwrapTypeExpr(_ expr: ExprSyntax) -> ExprSyntax {
