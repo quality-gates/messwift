@@ -29,9 +29,12 @@ public enum SourceParser {
     }
 
     public static func parseFile(at path: String) -> Result<FileFacts, ProcessingError> {
+        readFile(at: path).flatMap { parse(source: $0, path: path) }
+    }
+
+    static func readFile(at path: String) -> Result<String, ProcessingError> {
         do {
-            let source = try String(contentsOfFile: path, encoding: .utf8)
-            return parse(source: source, path: path)
+            return .success(try String(contentsOfFile: path, encoding: .utf8))
         } catch {
             return .failure(ProcessingError(file: path, message: error.localizedDescription))
         }

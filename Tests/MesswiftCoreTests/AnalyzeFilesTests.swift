@@ -6,11 +6,11 @@ private func withSourceFiles(
     _ sources: [(name: String, source: String?)],
     body: ([String]) throws -> Void
 ) throws {
-    let directory = FileManager.default.temporaryDirectory
+    let root = FileManager.default.temporaryDirectory
         .appendingPathComponent("messwift-analyze-\(UUID().uuidString)")
-        .appendingPathComponent("Sources/Sample")
+    let directory = root.appendingPathComponent("Sources/Sample")
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: directory) }
+    defer { try? FileManager.default.removeItem(at: root) }
 
     let paths = try sources.map { entry in
         let url = directory.appendingPathComponent(entry.name)
@@ -72,13 +72,13 @@ private func padding(_ index: Int, lines: Int) -> String {
 }
 
 @Test func analyzeFilesAnalyzesNestingTooDeepForAnEightMegabyteStack() throws {
-    let deep = "let value = build" + String(repeating: "()", count: 6000) + "\n"
+    let deep = longParameterFunction(1) + "let value = build" + String(repeating: "()", count: 6000) + "\n"
     let rule = try #require(RuleCatalog.configuredRule(named: "ExcessiveParameterList"))
 
     try withSourceFiles([("Deep.swift", deep), ("Wide.swift", longParameterFunction(0))]) { paths in
         let report = Analyzer.analyzeFiles(paths: paths, rules: [rule])
 
         #expect(report.errors.isEmpty)
-        #expect(report.violations.map(\.file) == [paths[1]])
+        #expect(report.violations.map(\.file) == paths)
     }
 }
