@@ -5,11 +5,9 @@ public struct EffectiveLOC: Sendable {
 
     public init(tree: SourceFileSyntax, converter: SourceLocationConverter) {
         let totalLines = max(converter.location(for: tree.endPosition).line, 1)
-        var hasCode = Array(repeating: false, count: totalLines + 1)
-
-        for token in tree.tokens(viewMode: .sourceAccurate) where token.tokenKind != .endOfFile {
-            Self.markToken(token, converter: converter, into: &hasCode)
-        }
+        let marker = CodeLineMarker(converter: converter, totalLines: totalLines)
+        marker.walk(tree)
+        let hasCode = marker.hasCode
 
         var sums = Array(repeating: 0, count: totalLines + 1)
         for line in 1...totalLines {
@@ -29,15 +27,22 @@ public struct EffectiveLOC: Sendable {
         guard low <= high else { return 0 }
         return prefixSums[high] - prefixSums[low - 1]
     }
+}
 
-    private static func markToken(
-        _ token: TokenSyntax,
-        converter: SourceLocationConverter,
-        into hasCode: inout [Bool]
-    ) {
+private final class CodeLineMarker: SyntaxVisitor {
+    private let converter: SourceLocationConverter
+    private(set) var hasCode: [Bool]
+
+    init(converter: SourceLocationConverter, totalLines: Int) {
+        self.converter = converter
+        self.hasCode = Array(repeating: false, count: totalLines + 1)
+        super.init(viewMode: .sourceAccurate)
+    }
+
+    override func visit(_ token: TokenSyntax) -> SyntaxVisitorContinueKind {
         let lowerBound = token.positionAfterSkippingLeadingTrivia
         let upperBound = token.endPositionBeforeTrailingTrivia
-        guard lowerBound < upperBound else { return }
+        guard lowerBound < upperBound else { return .skipChildren }
 
         let startLoc = converter.location(for: lowerBound)
         let endLoc = converter.location(for: upperBound)
@@ -50,5 +55,6 @@ public struct EffectiveLOC: Sendable {
         for line in startLine...endLine {
             hasCode[line] = true
         }
+        return .skipChildren
     }
 }
