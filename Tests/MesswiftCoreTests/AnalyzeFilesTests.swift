@@ -71,9 +71,8 @@ private func padding(_ index: Int, lines: Int) -> String {
     }
 }
 
-@Test func analyzeFilesAnalyzesAVeryLongChainedExpression() throws {
-    let chain = String(repeating: "        .step()\n", count: 1300)
-    let deep = "func build(_ builder: Builder) {\n    builder\n\(chain)}\n"
+@Test func analyzeFilesAnalyzesNestingTooDeepForAnEightMegabyteStack() throws {
+    let deep = "let value = build" + String(repeating: "()", count: 6000) + "\n"
     let rule = try #require(RuleCatalog.configuredRule(named: "ExcessiveParameterList"))
 
     try withSourceFiles([("Deep.swift", deep), ("Wide.swift", longParameterFunction(0))]) { paths in

@@ -17,7 +17,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 - Strict self-analysis CI gate enforcing `design,unusedcode,codesize` default thresholds across `Sources/` with zero grandfathering.
 
 ### Changed
-- `messwift` parses and extracts files on several threads. Report content and order do not change.
+- `messwift` is faster: it parses and extracts files on several threads and repeats less work. Report content and order do not change.
 
 ### Fixed
 - `UnusedPrivateField` and `UnusedPrivateMethod` count access through other instances of the same type, including inferred locals, nested extensions, and `self` rebound with backticks ([#1](https://github.com/quality-gates/messwift/issues/1)).
