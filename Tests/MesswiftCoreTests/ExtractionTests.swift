@@ -666,3 +666,19 @@ import Testing
     #expect(method.usage.memberReferences.calledMemberNames.contains("consume"))
     #expect(!method.usage.memberReferences.calledMemberNames.contains("unrelated"))
 }
+
+@Test func initializerCouplingKeepsOnlyTheNominalPrefixAndCallArguments() throws {
+    let source = """
+    struct Holder<T> {
+        let first = Library.Widget.Factory.shared.Next.Next
+        let second = Builder(Input()).Next.Next.Next()
+        let third = instance.Next.Next
+        let fourth = T.Item.shared.Other
+        let fifth = Swift.String.self
+        let sixth = Registry.shared.Next
+    }
+    """
+    let file = try SourceParser.parse(source: source, path: "Holder.swift").get()
+    let holder = try #require(file.typeFragments.first)
+    #expect(holder.coupledTypes == ["Library.Widget.Factory", "Builder", "Input", "Registry"])
+}
