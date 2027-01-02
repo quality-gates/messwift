@@ -820,11 +820,12 @@ private struct PrivateMethodCallLookup {
         var fallbackTypeCalls: [String: Set<String>] = [:]
         var fallbackMembers: [String: Set<String>] = [:]
         for file in project.files {
-            for (key, sites) in file.typeQualifiedCallSites {
-                typeCalls[file.path, default: [:]][key, default: []].formUnion(sites)
-            }
-            for (key, sites) in file.referencedMemberSites {
-                memberSites[file.path, default: [:]][key, default: []].formUnion(sites)
+            if typeCalls[file.path] == nil {
+                typeCalls[file.path] = file.typeQualifiedCallSites
+                memberSites[file.path] = file.referencedMemberSites
+            } else {
+                typeCalls[file.path]?.merge(file.typeQualifiedCallSites) { $0.union($1) }
+                memberSites[file.path]?.merge(file.referencedMemberSites) { $0.union($1) }
             }
             if file.typeQualifiedCallSites.isEmpty && !file.typeQualifiedCalls.isEmpty {
                 fallbackTypeCalls[file.path, default: []].formUnion(file.typeQualifiedCalls)

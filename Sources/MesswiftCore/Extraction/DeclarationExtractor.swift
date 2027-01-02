@@ -184,10 +184,10 @@ enum DeclarationExtractor {
     static let functionTypeSentinel = TypeAliasPathResolver.functionTypeSentinel
 
     static func extract(tree: SourceFileSyntax, context: ExtractionContext) -> FileFacts {
+        let refs = FileReferenceScanner.scan(tree: tree, index: context.index)
         let enrichedContext = FileTypePrepass.collect(from: tree, context: context)
         var accumulator = DeclarationAccumulator()
         extractStatements(tree.statements, context: enrichedContext, accumulator: &accumulator)
-        let refs = FileReferenceScanner.scan(tree: tree)
         return FileFacts(
             path: context.path,
             module: context.module,
@@ -197,7 +197,7 @@ enum DeclarationExtractor {
             references: FileReferenceFacts(
                 mutatedIdentifiers: refs.mutatedIdentifiers,
                 mutatedQualifiedMembers: refs.mutatedQualifiedMembers,
-                referencedMemberNames: refs.referencedMemberNames,
+                referencedMemberNames: Set(refs.referencedMemberSites.keys),
                 referencedPropertyNames: refs.referencedPropertyNames,
                 typeQualifiedCalls: refs.typeQualifiedCalls,
                 referencedMemberSites: refs.referencedMemberSites,
@@ -1307,6 +1307,7 @@ enum CallableFinalizer {
         }
         let loweringCtx = LoweringContext(
             functionName: descriptor.recursionName,
+            runs: context.index.runs,
             converter: context.converter
         )
         let controlResult = ControlFlowLowerer.lower(statements: statements, context: loweringCtx)
@@ -1354,6 +1355,7 @@ enum CallableFinalizer {
             guard let body = accessor.body else { continue }
             let loweringCtx = LoweringContext(
                 functionName: descriptor.recursionName,
+                runs: context.index.runs,
                 converter: context.converter
             )
             let controlResult = ControlFlowLowerer.lower(statements: body.statements, context: loweringCtx)

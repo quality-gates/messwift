@@ -44,7 +44,7 @@ enum ConditionLowerer {
     static func findLoopCountHits(
         in node: Syntax,
         loopKind: String,
-        converter: SourceLocationConverter
+        converter: PhysicalLines
     ) -> [LoopCountHit] {
         var hits: [LoopCountHit] = []
         scanLoopCounts(in: node, loopKind: loopKind, converter: converter, into: &hits)
@@ -100,7 +100,7 @@ enum ConditionLowerer {
     private static func scanLoopCounts(
         in node: Syntax,
         loopKind: String,
-        converter: SourceLocationConverter,
+        converter: PhysicalLines,
         into hits: inout [LoopCountHit]
     ) {
         if node.is(ClosureExprSyntax.self) {
@@ -127,7 +127,7 @@ enum ConditionLowerer {
     private static func scanCallLoopCount(
         _ call: FunctionCallExprSyntax,
         loopKind: String,
-        converter: SourceLocationConverter,
+        converter: PhysicalLines,
         into hits: inout [LoopCountHit]
     ) {
         let called = ExprUnwrapper.unwrapParentheses(call.calledExpression)

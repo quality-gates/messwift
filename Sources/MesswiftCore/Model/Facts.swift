@@ -459,7 +459,8 @@ enum TypeAliasPathResolver {
 
     struct MemberPaths {
         private var leaves: Set<String> = []
-        private var removableComponents = 0
+        private var components: Set<String> = []
+        private(set) var removableComponents = 0
         private(set) var removableBytes = 0
 
         // A canonical spelling uses at most four bytes per decomposed scalar.
@@ -474,9 +475,18 @@ enum TypeAliasPathResolver {
                 guard let dot = key.unicodeScalars.lastIndex(of: ".") else { continue }
                 leaves.insert(String(key.unicodeScalars[key.unicodeScalars.index(after: dot)...]))
                 // Each prefix rewrite replaces one alias key with a nonempty target.
-                let dots = key.unicodeScalars.filter { $0 == "." }.count
+                let parts = key.unicodeScalars.split(separator: ".", omittingEmptySubsequences: false)
+                components.formUnion(parts.map(String.init))
+                let dots = parts.count - 1
                 removableComponents = max(removableComponents, resolutionSteps * dots)
             }
+        }
+
+        // Owner-relative lookup can start at any component of a qualified key.
+        func canStartTypePath(_ name: String, owner: String) -> Bool {
+            if components.contains(name) || owner == name { return true }
+            guard owner.unicodeScalars.contains(".") else { return false }
+            return owner.unicodeScalars.split(separator: ".").contains { String($0) == name }
         }
 
         func possibleComponents(endingIn leaf: String, owner: String) -> Int {

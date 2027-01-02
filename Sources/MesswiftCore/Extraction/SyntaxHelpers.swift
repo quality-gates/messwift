@@ -7,7 +7,7 @@ struct ExtractionContext {
     var typeAliases: [String: String] = [:]
     var sameTypePropertiesByType: [String: Set<String>] = [:]
 
-    var converter: SourceLocationConverter { index.converter }
+    var converter: PhysicalLines { index.converter }
 }
 
 enum SyntaxHelpers {
@@ -57,7 +57,7 @@ enum SyntaxHelpers {
         )
     }
 
-    static func line(of node: some SyntaxProtocol, converter: SourceLocationConverter) -> Int {
+    static func line(of node: some SyntaxProtocol, converter: PhysicalLines) -> Int {
         max(1, converter.location(for: node.positionAfterSkippingLeadingTrivia).line)
     }
 
@@ -83,7 +83,7 @@ enum SyntaxHelpers {
     }
 
     static func normalizedIdentifier(_ raw: String) -> String {
-        guard raw.count >= 2, raw.hasPrefix("`"), raw.hasSuffix("`") else {
+        guard raw.hasPrefix("`"), raw.hasSuffix("`"), raw.count >= 2 else {
             return raw
         }
         return String(raw.dropFirst().dropLast())
@@ -91,7 +91,7 @@ enum SyntaxHelpers {
 
     static func parameters(
         from clause: FunctionParameterClauseSyntax,
-        converter: SourceLocationConverter,
+        converter: PhysicalLines,
         ownerType: String? = nil,
         typeAliases: [String: String] = [:]
     ) -> [ParameterFacts] {
@@ -259,14 +259,14 @@ struct PatternBindingName {
 enum PatternNameExtractor {
     static func names(
         from pattern: PatternSyntax,
-        converter: SourceLocationConverter
+        converter: PhysicalLines
     ) -> [(String, Int)] {
         bindings(from: pattern, converter: converter).map { ($0.name, $0.line) }
     }
 
     static func bindings(
         from pattern: PatternSyntax,
-        converter: SourceLocationConverter
+        converter: PhysicalLines
     ) -> [PatternBindingName] {
         var result: [PatternBindingName] = []
         collect(pattern, converter: converter, into: &result)
@@ -275,7 +275,7 @@ enum PatternNameExtractor {
 
     private static func collect(
         _ pattern: PatternSyntax,
-        converter: SourceLocationConverter,
+        converter: PhysicalLines,
         into result: inout [PatternBindingName]
     ) {
         if let ident = pattern.as(IdentifierPatternSyntax.self) {
@@ -310,7 +310,7 @@ enum PatternNameExtractor {
 
     private static func collectFromExpr(
         _ node: Syntax,
-        converter: SourceLocationConverter,
+        converter: PhysicalLines,
         into result: inout [PatternBindingName]
     ) {
         if let patternExpr = node.as(PatternExprSyntax.self) {

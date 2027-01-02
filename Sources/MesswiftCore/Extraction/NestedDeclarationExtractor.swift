@@ -108,7 +108,7 @@ enum NestedDeclarationExtractor {
         context: ExtractionContext,
         accumulator: inout DeclarationAccumulator
     ) {
-        guard let statements else { return }
+        guard let statements, context.index.targets.declarations.contains(in: statements) else { return }
         _ = walkBlock(
             statements,
             enclosingOwnerKey: enclosingOwnerKey,
@@ -291,6 +291,7 @@ enum NestedDeclarationExtractor {
         context: ExtractionContext,
         accumulator: inout DeclarationAccumulator
     ) {
+        guard context.index.targets.declarations.contains(in: node) else { return }
         if let fn = node.as(FunctionDeclSyntax.self) {
             let (facts, _) = CallableExtractor.extractNestedFunction(
                 fn,
@@ -584,7 +585,7 @@ private enum BlockHoistCollector {
 private enum NestedShadowCollector {
     static func collectGuardShadows(
         _ guardStmt: GuardStmtSyntax,
-        converter: SourceLocationConverter,
+        converter: PhysicalLines,
         into shadows: inout Set<String>
     ) {
         collectConditionShadows(guardStmt.conditions, converter: converter, into: &shadows)
@@ -592,7 +593,7 @@ private enum NestedShadowCollector {
 
     static func scopedShadows(
         for node: Syntax,
-        converter: SourceLocationConverter
+        converter: PhysicalLines
     ) -> Set<String> {
         var shadows: Set<String> = []
         if let accessor = node.as(AccessorDeclSyntax.self) {
@@ -609,7 +610,7 @@ private enum NestedShadowCollector {
 
     static func collectConditionShadows(
         _ conditions: ConditionElementListSyntax,
-        converter: SourceLocationConverter,
+        converter: PhysicalLines,
         into shadows: inout Set<String>
     ) {
         for element in conditions {
@@ -619,7 +620,7 @@ private enum NestedShadowCollector {
 
     static func collectConditionElementShadows(
         _ element: ConditionElementSyntax,
-        converter: SourceLocationConverter,
+        converter: PhysicalLines,
         into shadows: inout Set<String>
     ) {
         switch element.condition {
@@ -638,7 +639,7 @@ private enum NestedShadowCollector {
 
     private static func collectSwitchCaseShadows(
         _ switchCase: SwitchCaseSyntax,
-        converter: SourceLocationConverter,
+        converter: PhysicalLines,
         into shadows: inout Set<String>
     ) {
         guard case .case(let label) = switchCase.label else { return }
@@ -651,7 +652,7 @@ private enum NestedShadowCollector {
 
     private static func collectCatchShadows(
         _ clause: CatchClauseSyntax,
-        converter: SourceLocationConverter,
+        converter: PhysicalLines,
         into shadows: inout Set<String>
     ) {
         if clause.catchItems.isEmpty {
