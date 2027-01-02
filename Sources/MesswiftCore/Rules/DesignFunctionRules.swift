@@ -202,25 +202,30 @@ enum DesignFunctionRules {
     private struct DebugNames {
         let unwanted: Set<String>
         private let ignoreNamespaces: Bool
-        private let qualifiedLeaves: Set<String>
+        private let maxReceiverBytes: [String: Int]
+        private static let prefixes = ["swift.", "foundation."]
 
         init(properties: RuleProperties) {
             ignoreNamespaces = properties.bool("ignore-namespaces", default: false)
             let raw = properties.string("unwanted-functions", default: DesignFunctionRules.defaultUnwantedFunctions)
             var names: Set<String> = []
-            var leaves: Set<String> = []
+            var sizes: [String: Int] = [:]
+            let moduleScalars = Self.prefixes.map(\.unicodeScalars.count).max() ?? 0
             for token in raw.split(separator: ",") {
                 let name = token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 guard !name.isEmpty else { continue }
                 names.insert(name)
                 if let dot = name.lastIndex(of: ".") {
                     let leaf = String(name[name.index(after: dot)...])
-                    leaves.insert(leaf)
+                    // Each input scalar needs at most four UTF-8 bytes. Lowercasing and
+                    // canonical decomposition can expand a scalar, but cannot remove it.
+                    let scalars = String(name[..<dot]).decomposedStringWithCanonicalMapping.unicodeScalars.count
+                    sizes[leaf] = max(sizes[leaf, default: 0], 4 * (moduleScalars + scalars))
                     if ignoreNamespaces && !leaf.isEmpty { names.insert(leaf) }
                 }
             }
             unwanted = names
-            qualifiedLeaves = leaves
+            maxReceiverBytes = sizes
         }
 
         func matches(_ call: CallFact, ownerMembers: [String: MemberCallableKind]) -> Bool {
@@ -229,7 +234,8 @@ enum DesignFunctionRules {
                 return false
             }
             if ignoreNamespaces && unwanted.contains(call.name.lowercased()) { return true }
-            if case .expression = call.target, !qualifiedLeaves.contains(call.name.lowercased()) {
+            if case .expression(let bytes, _) = call.target,
+               bytes.count > maxReceiverBytes[call.name.lowercased(), default: 0] {
                 return false
             }
             return matchesQualified(call.qualifiedName.lowercased())
@@ -237,7 +243,7 @@ enum DesignFunctionRules {
 
         private func matchesQualified(_ name: String) -> Bool {
             if unwanted.contains(name) { return true }
-            for prefix in ["swift.", "foundation."] where name.hasPrefix(prefix) {
+            for prefix in Self.prefixes where name.hasPrefix(prefix) {
                 if unwanted.contains(String(name.dropFirst(prefix.count))) { return true }
             }
             return false

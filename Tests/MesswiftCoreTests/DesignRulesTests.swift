@@ -999,3 +999,20 @@ private func analyzeDesignMulti(
     let exits = try analyzeDesignSingle(source, ruleName: "ExitExpression")
     #expect(exits.isEmpty)
 }
+
+@Test func qualifiedDebugNamesAllowCanonicalReceiversAndStandardModules() throws {
+    let receiver = String(repeating: "🦊", count: 24)
+    let source = """
+    func sample() {
+        Foundation.\(receiver)cafe\u{301}().trace()
+        Logger().trace()
+        Logger().other().trace()
+        Other().trace()
+    }
+    """
+    let violations = try analyzeDesignSingle(
+        source, ruleName: "DevelopmentCodeFragment",
+        overrides: ["unwanted-functions": "\(receiver)Café().trace,Logger().trace,Log.trace"]
+    )
+    #expect(violations.map(\.beginLine) == [2, 3])
+}
