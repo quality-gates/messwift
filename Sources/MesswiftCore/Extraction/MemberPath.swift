@@ -14,14 +14,16 @@ struct MemberPath {
     let end: Int
     let calls: Bool
     let links: [Link]
+    private let uniform: Bool
 
     init?(_ node: RawSyntax, start: Int) {
         calls = node.kind == .functionCallExpr
         var current = node
         var links: [Link] = []
+        var names = MemberSpellings()
         while current.kind == node.kind {
-            guard let target = Self.target(current), let base = target.base,
-                  let link = Link(member: target, base: base, start: start) else { return nil }
+            guard let target = RawMemberAccessExprSyntax(pathLink: current), let base = target.base,
+                  let link = Link(member: target, base: base, start: start, names: &names) else { return nil }
             links.append(link)
             current = base.raw
         }
@@ -30,14 +32,7 @@ struct MemberPath {
         self.start = start + variable.trivia
         self.end = start + node.byteLength
         self.links = links
-    }
-
-    private static func target(_ node: RawSyntax) -> RawMemberAccessExprSyntax? {
-        guard let call = RawFunctionCallExprSyntax(node) else { return RawMemberAccessExprSyntax(node) }
-        let target = call.calledExpression
-        // A closing parenthesis distinguishes () from an equally short trailing closure, {}.
-        guard call.rightParen != nil, target.raw.byteLength + 2 == node.byteLength else { return nil }
-        return RawMemberAccessExprSyntax(target)
+        self.uniform = names.uniform
     }
 
     private static func variable(_ node: RawSyntax) -> (name: String, trivia: Int)? {
@@ -50,54 +45,69 @@ struct MemberPath {
     }
 
     private func isLocal(_ state: UsageScopeState) -> Bool {
-        guard state.resolve(root) != nil, !state.sameTypes.contains(root) else { return false }
+        guard state.resolve(root) != nil else { return false }
         guard let owner = state.ownerType else { return true }
         guard state.typeAliases[root] == nil else { return false }
         return !state.index.memberPaths.canStartTypePath(root, owner: owner)
     }
 
     func scan(into state: inout UsageScopeState) -> Bool {
-        guard isLocal(state) else { return false }
-        if calls && !state.captureOuterOnly {
-            appendCalls(into: &state)
+        guard isLocal(state), let first = links.last else { return false }
+        let sameType = state.ownerType != nil && state.sameTypes.contains(root)
+        if calls {
+            appendCalls(first: first, sameType: sameType, into: &state)
+        } else if sameType {
+            state.markTypeMemberRead(first.name)
         }
         state.markIdentifierRead(root)
         return true
     }
 
-    private func appendCalls(into state: inout UsageScopeState) {
-        guard let first = links.last, let last = links.first else { return }
+    private func appendCalls(first: Link, sameType: Bool, into state: inout UsageScopeState) {
         let line = state.index.converter.location(for: AbsolutePosition(utf8Offset: start)).line
-        let receivers = state.index.receiver(from: start, to: last.receiverEnd)
+        if !state.captureOuterOnly, let outer = links.first {
+            appendResults(from: outer, line: line, into: &state)
+        }
+        let path = root + "." + first.name
+        if sameType {
+            state.markTypeMemberCall(
+                name: first.name, qualifiedName: .path(path), line: line,
+                signature: CallSignature(labels: [], dispatch: .instance)
+            )
+        } else if !state.captureOuterOnly {
+            state.calls.append(CallFact(name: first.name, qualifiedName: path, line: line, isSelfCall: false))
+        }
+    }
+
+    private func appendResults(from outer: Link, line: Int, into state: inout UsageScopeState) {
+        let receivers = state.index.receiver(from: start, to: outer.receiverEnd)
         if state.calls.count <= links.count {
             state.calls.reserveCapacity(state.calls.count + links.count)
         }
+        let suffix = uniform ? "." + outer.name : nil
         for link in links.dropLast() {
-            let target = CallName.expression(receivers.prefix(link.receiverEnd - start), suffix: "." + link.name)
+            let target = CallName.expression(receivers.prefix(link.receiverEnd - start), suffix: suffix ?? ("." + link.name))
             state.calls.append(CallFact(
                 name: link.name, qualifiedName: target, line: line, isSelfCall: false, argumentCount: 0
             ))
         }
-        state.calls.append(CallFact(name: first.name, qualifiedName: root + "." + first.name, line: line, isSelfCall: false))
     }
 
     func record(scope: FileWalkScope, into summary: inout FileReferenceSummary) {
         let signature: CallSignature? = calls ? CallSignature(labels: [], dispatch: .instance) : nil
-        // The outer read still needs its surrounding syntax (for example a curried call).
-        let sites = links.dropFirst(calls ? 0 : 1)
-        guard let head = sites.last else { return }
+        guard let head = links.last else { return }
         let binding = scope.localBindings.types[root]
         let rootSite = CallSiteFact(
             offset: head.offset, callSignature: signature,
             receiverTypeName: binding?.typeName, receiverOriginOffset: binding?.originOffset
         )
         if !calls { summary.referencedPropertyNames.insert(head.name) }
-        if sites.allSatisfy({ $0.name == head.name }) {
-            Self.insert(sites.dropLast(), rootSite, into: &summary.referencedMemberSites[head.name, default: []])
+        if uniform {
+            Self.insert(links.dropLast(), rootSite, into: &summary.referencedMemberSites[head.name, default: []])
             return
         }
         summary.referencedMemberSites[head.name, default: []].insert(rootSite)
-        for link in sites.dropLast().reversed() {
+        for link in links.dropLast().reversed() {
             let site = CallSiteFact(offset: link.offset, callSignature: signature)
             summary.referencedMemberSites[link.name, default: []].insert(site)
             if !calls { summary.referencedPropertyNames.insert(link.name) }
@@ -115,8 +125,36 @@ struct MemberPath {
     }
 }
 
-extension MemberPath.Link {
-    init?(member: RawMemberAccessExprSyntax, base: RawExprSyntax, start: Int) {
+private extension RawMemberAccessExprSyntax {
+    init?(pathLink node: RawSyntax) {
+        guard let call = RawFunctionCallExprSyntax(node) else {
+            self.init(node)
+            return
+        }
+        let target = call.calledExpression
+        // A closing parenthesis distinguishes () from an equally short trailing closure, {}.
+        guard call.rightParen != nil, target.raw.byteLength + 2 == node.byteLength else { return nil }
+        self.init(target)
+    }
+}
+
+private struct MemberSpellings {
+    private var first: (text: SyntaxText, name: String)?
+    private(set) var uniform = true
+
+    mutating func name(for text: SyntaxText) -> String {
+        if uniform, let first {
+            if first.text == text { return first.name }
+            uniform = false
+        }
+        let name = text.first == UInt8(ascii: "`") ? SyntaxHelpers.normalizedIdentifier(text.description) : text.description
+        if uniform { first = (text, name) }
+        return name
+    }
+}
+
+private extension MemberPath.Link {
+    init?(member: RawMemberAccessExprSyntax, base: RawExprSyntax, start: Int, names: inout MemberSpellings) {
         let period = member.period
         let text = member.declName.baseName.tokenText
         let end = base.raw.byteLength
@@ -125,19 +163,9 @@ extension MemberPath.Link {
         guard period.tokenView.trailingTriviaByteLength == 0,
               end + width + text.count == member.raw.byteLength else { return nil }
         self.init(
-            name: text.first == UInt8(ascii: "`") ? SyntaxHelpers.normalizedIdentifier(text.description) : text.description,
+            name: names.name(for: text),
             offset: start + end + width,
             receiverEnd: start + end
         )
-    }
-}
-
-extension FileReferenceSummary {
-    mutating func consume(_ node: some ExprSyntaxProtocol, scope: FileWalkScope) -> Bool {
-        guard let path = targets.paths[node.position.utf8Offset], path.end == node.endPosition.utf8Offset,
-              path.calls == (node.kind == .functionCallExpr), scope.localBindings.names.contains(path.root) else { return false }
-        runs.record(.path(path), for: node.id)
-        path.record(scope: scope, into: &self)
-        return true
     }
 }

@@ -189,12 +189,49 @@ import Testing
     let depth = 1536
     let visits = String(repeating: ".visit(1)", count: depth)
     let reads = String(repeating: ".next", count: depth)
-    let source = "func walk(_ x: Node) { x\(visits); source()\(reads) }"
+    let source = "func walk(_ x: Node) { x\(visits).merge(source()\(reads)) }"
     let file = try SourceParser.parse(source: source, path: "Operands.swift").get()
     let function = try #require(file.freeFunctions.first)
-    #expect(function.usage.calls.count == depth + 1)
+    #expect(function.usage.calls.count == depth + 2)
+    #expect(function.usage.calls.first?.name == "merge")
     #expect(function.usage.calls.first?.argumentCount == 1)
     #expect(function.usage.calls.last?.name == "source")
     #expect(file.referencedMemberSites["visit"]?.count == depth)
     #expect(file.referencedMemberSites["next"]?.count == depth)
+}
+
+@Test func sameTypePathsOnlyAttributeTheFirstLinkToTheOwner() throws {
+    let depth = 2048
+    let tail = String(repeating: ".next()", count: depth)
+    let source = """
+    struct Node {
+        func visit(_ peer: Self) {
+            peer.start()\(tail)
+            peer.value.part
+        }
+    }
+    """
+    let file = try SourceParser.parse(source: source, path: "Peer.swift").get()
+    let usage = try #require(file.typeFragments.first?.methods.first?.usage)
+    #expect(usage.unreadParameters.isEmpty)
+    #expect(usage.calls.count == depth + 1)
+    #expect(usage.calls.last?.qualifiedName == "peer.start")
+    #expect(usage.memberReferences.readMemberNames == ["value"])
+    #expect(usage.memberReferences.calledMemberNames == ["start"])
+    #expect(usage.memberReferences.calledMemberSignatures["start"] == [CallSignature(labels: [], dispatch: .instance)])
+}
+
+@Test func wrappedLocalMemberTargetsKeepTheirCallSignatures() throws {
+    let source = """
+    func run(_ box: Box) {
+        (box.a.b)(value: 1)
+        (box.a.b)?(other: 2)
+        ((box.a.b))!(3)
+        print(box.a.c)
+    }
+    """
+    let file = try SourceParser.parse(source: source, path: "Targets.swift").get()
+    let sites = try #require(file.referencedMemberSites["b"]).sorted { $0.offset < $1.offset }
+    #expect(sites.map { $0.callSignature?.labels } == [[.named("value")], [.named("other")], [.unlabeled()]])
+    #expect(file.referencedPropertyNames == ["a", "c"])
 }
