@@ -1,0 +1,391 @@
+messwift | SwiftPM release CLI | 0141215cd9c24c64f899024319867c0b921ca2ea -> 11090006651d380a27be26772315cbfc34bc9a4c
+Apple Swift 6.4.4 (arm64) / swift-syntax 600.0.1 / Apple M3, 4P + 4E
+swift build -c release; text design,unusedcode,codesize
+
+Result and remaining costs
+--------------------------
+A 1,024-call chain retired 7172.17M -> 218.82M instructions (-96.95%).
+Over 512 -> 1,024 -> 2,048 calls, each added call cost about
+141.5k then 144.6k instructions in a separate five-run sweep.
+The same increments for .next reads cost 62.8k and 63.1k instructions.
+The flat control (1,024 independent calls) used 260.34M instructions.
+
+In a separate baseline sample of 1,536 calls, the top compute frames
+were SwiftSyntax RawSyntax.withEachSyntaxText (498 samples) and firstToken
+(226). These walked overlapping prefixes. One chain belongs to one file,
+so additional file workers cannot split that walk. The candidate retired
+2.40 instructions per elapsed CPU cycle on the 1,024-call case. At
+91.20M cycles, even one additional in-memory scan of the 16,464-byte
+source at the measured 4.32 bytes/cycle would cost only 3,809 cycles
+(0.0042% of this budget). This is not a source-bandwidth limit.
+The parse-only reference used 44.90M instructions including startup,
+roughly 21% of the full CLI. Syntax traversal, analysis, report generation
+and startup still cost real work. These are references, not a claim that
+we have reached a theoretical hardware maximum.
+
+On the 258-file control, the CLI retired 25.01B instructions
+(-5.48%), with 8.37B cycles, peak RSS 166.71 MB (+2.24%).
+Peak memory is not uniformly lower: on member reads and the property
+initializer case the candidate used more, while the long call chain used
+less. Compare ranges below. This is not a claim of equal wall-time gains.
+A separate sample on that corpus shows Swift object lifetime operations and
+syntax traversal among the remaining compute costs. See sample below.
+The rule matcher skips receivers that cannot fit any configured name for
+that leaf. For a fixed ruleset this avoids decoding ever-longer receivers.
+Very long configured names permit more comparisons. Scaling is measured
+with fixed alias declarations; the set of viable paths depends on those
+keys and the resolver's existing prefix rewrite semantics. Requesting every full
+public qualified name, including for equality or hashing, still costs work
+proportional to the text requested.
+
+Method
+------
+Each side: one warm-up then 5 measured runs per fixture, AB BA AB BA AB.
+Columns: baseline and candidate medians [min, max], percent change.
+/usr/bin/time -l: instr and cycles in millions; peak RSS in decimal MB.
+Wall time (ms) includes launch. High load, including a Linux build: compare instructions first;
+small elapsed-time differences within the reported ranges are inconclusive.
+CLI exit 2 (findings), matching stdout in every measured pair. Report hashes
+are SHA-256 prefixes. No processing errors in the performance measurements.
+The last two main A/B sets run the development-code rule alone with
+Logger.trace,Logger().log,print and with 512 numbered qualified names plus
+print, respectively. The separate same-leaf test uses Logger.step instead
+of Logger.trace, comparing 5ae1021 (without length indexing) to the final
+candidate.
+
+Workloads: .step() calls on one builder; .next property reads; .Next
+after a lowercase receiver (aliasupper); typealias Foo = Other (aliasread);
+typealias next = Other (aliascollision); Root.Next.Next... (aliasns);
+struct Other with a member alias next = Int and .next reads on b or make()
+(aliasmemberref, aliasmembercall); 512 unrelated aliases and 512 reads
+(aliasmany); 32 files with 500 kB of comments each plus one chain (aliassparse);
+stored initializers String().lowercased()... and String().Next...Next()
+with a fixed unrelated alias (aliasinit, aliasproperty); wrapped type paths
+(aliasparen), generic arguments (aliasgeneric), optional reads (aliasopt);
+independent calls (flat); swift-syntax 600.0.1 Sources (large).
+
+Tests and report parity
+-----------------------
+✔ Test run with 196 tests in 0 suites passed after 19.411 seconds.
+Debug + release strict self-analysis: exit 0, no exclusions or relaxations.
+Linux arm64, official swift:6.0-noble (6.0.3) on the same source tree:
+196 tests passed; debug and release builds and strict self-analysis passed.
+Independent static review: PASS+NOTES on the alias and initializer changes;
+PASS on the final coupling walk. Depth sweeps cover the review note about
+correct results not being sufficient to prove initializer scaling.
+Status, stderr and stdout except generated timestamps. Cumulative counts:
+small 12 cases passed, 0 text lines, 0 errors
+medium 24 cases passed, 0 text lines, 0 errors
+tests 36 cases passed, 22 text lines, 0 errors
+xltests 48 cases passed, 546 text lines, 0 errors
+large 60 cases passed, 4108 text lines, 0 errors
+Targeted format checks, including invalid source:
+text 7 case comparisons and malformed diagnostic matched
+ansi 7 case comparisons and malformed diagnostic matched
+json 7 case comparisons and malformed diagnostic matched
+xml 7 case comparisons and malformed diagnostic matched
+sarif 7 case comparisons and malformed diagnostic matched
+checkstyle 7 case comparisons and malformed diagnostic matched
+github 7 case comparisons and malformed diagnostic matched
+gitlab 7 case comparisons and malformed diagnostic matched
+html 7 case comparisons and malformed diagnostic matched
+Unicode exact and ignore-namespaces cases, baseline vs candidate:
+zwj false status [2, 2] lines [1, 1] same True
+zwj true status [2, 2] lines [1, 1] same True
+zwnj false status [2, 2] lines [1, 1] same True
+zwnj true status [2, 2] lines [1, 1] same True
+sigma false status [2, 2] lines [1, 1] same True
+sigma true status [2, 2] lines [2, 2] same True
+zws false status [2, 2] lines [1, 1] same True
+zws true status [2, 2] lines [2, 2] same True
+The two extension cases ([Int], optional with alias) remained clean.
+Stored initializer combinations (17 roots, two segments from a set of 7,
+then .Next; a marker type keeps each case visible to the coupling rule):
+833 stored initializers, coupling threshold 1 : status 2 833 lines, matched 88d6c363383d
+833 stored initializers, design,unusedcode,codesize : status 0 0 lines, matched e3b0c44298fc
+833 stored initializers, opinionated : status 0 0 lines, matched e3b0c44298fc
+833 stored initializers, swift : status 0 0 lines, matched e3b0c44298fc
+Previous deep-input controls (all rule presets):
+method-chain 798 exit [2, 2] identical True
+member-chain 1596 exit [0, 0] identical True
+else-if-chain 11840 exit [2, 2] identical True
+plus-chain 262144 exit [0, 0] identical True
+
+Interleaved A/B runs
+--------------------
+load (64.2568359375, 77.30078125, 83.28125) runs 5
+chain256 2 files 4210 bytes 263 lines
+0 errors, 3 report lines, 9e0987428fc2
+ instr  549.33 [549.06, 549.77] 107.53 [107.05, 108.43] -80.42%
+ cycles 158.84 [151.48, 173.19] 62.07 [53.42, 64.05] -60.92%
+ wall   80.92 [66.69, 127.85] 29.99 [29.62, 36.11] -62.94%
+ rss    15.73 [15.71, 15.75] 15.58 [15.58, 15.63] -0.94%
+chain512 2 files 8306 bytes 519 lines
+0 errors, 3 report lines, 95379060b536
+ instr  1896.25 [1892.38, 1898.59] 144.22 [143.53, 146.19] -92.39%
+ cycles 518.16 [475.90, 522.18] 72.38 [69.45, 76.14] -86.03%
+ wall   340.49 [258.67, 650.29] 38.43 [32.35, 85.10] -88.71%
+ rss    20.79 [20.77, 20.79] 19.46 [19.45, 19.48] -6.38%
+chain1024 2 files 16498 bytes 1031 lines
+0 errors, 4 report lines, 225a4b2fb2e1
+ instr  7172.17 [7165.60, 7192.05] 218.82 [216.21, 224.65] -96.95%
+ cycles 1793.83 [1774.10, 1845.53] 91.20 [88.88, 95.68] -94.92%
+ wall   1348.41 [1129.95, 1659.59] 65.10 [39.62, 141.64] -95.17%
+ rss    33.72 [27.89, 34.37] 27.08 [26.95, 27.13] -19.68%
+read1024 2 files 14450 bytes 1031 lines
+0 errors, 4 report lines, ad6999797795
+ instr  3858.75 [3856.30, 3864.51] 133.63 [132.74, 134.78] -96.54%
+ cycles 822.04 [808.19, 851.94] 65.20 [63.17, 70.78] -92.07%
+ wall   473.13 [409.44, 694.94] 36.77 [33.14, 40.58] -92.23%
+ rss    18.68 [18.06, 18.68] 19.81 [19.79, 19.84] +6.05%
+aliasread256 2 files 3720 bytes 264 lines
+0 errors, 3 report lines, 82928e11a227
+ instr  4854.94 [4851.19, 4860.80] 88.00 [86.70, 89.22] -98.19%
+ cycles 999.35 [988.54, 1006.29] 48.86 [43.93, 57.62] -95.11%
+ wall   711.72 [610.67, 1039.19] 62.29 [25.80, 95.02] -91.25%
+ rss    15.11 [14.32, 15.20] 14.89 [14.81, 15.01] -1.41%
+aliasmany 2 files 24544 bytes 1027 lines
+0 errors, 514 report lines, de84100ed231
+ instr  389.13 [388.87, 389.74] 338.33 [337.75, 338.84] -13.06%
+ cycles 118.57 [109.25, 131.19] 113.66 [104.47, 126.32] -4.14%
+ wall   100.92 [54.05, 115.01] 70.45 [50.76, 82.85] -30.19%
+ rss    18.14 [18.02, 18.25] 18.35 [18.19, 18.66] +1.17%
+aliascollision128 2 files 1929 bytes 136 lines
+0 errors, 3 report lines, 8fdb1c9f55bd
+ instr  739.80 [739.08, 742.21] 78.19 [78.01, 83.54] -89.43%
+ cycles 181.33 [178.10, 199.23] 49.50 [40.94, 52.29] -72.70%
+ wall   113.47 [70.81, 149.72] 29.60 [27.98, 42.22] -73.92%
+ rss    14.81 [14.78, 14.84] 14.60 [14.58, 14.68] -1.44%
+aliasupper1024 2 files 14450 bytes 1031 lines
+0 errors, 4 report lines, ab5dc507f694
+ instr  3867.67 [3861.28, 3873.22] 134.19 [133.93, 135.87] -96.53%
+ cycles 844.26 [815.31, 898.45] 71.35 [64.78, 77.19] -91.55%
+ wall   639.25 [465.70, 940.68] 36.27 [30.41, 52.56] -94.33%
+ rss    17.73 [17.20, 18.74] 19.84 [19.82, 19.89] +11.92%
+aliasmemberref256 2 files 3736 bytes 264 lines
+0 errors, 3 report lines, 0a68509a39e3
+ instr  4851.85 [4849.77, 4862.14] 92.20 [91.03, 92.46] -98.10%
+ cycles 1008.87 [997.26, 1046.34] 53.60 [48.99, 58.81] -94.69%
+ wall   696.44 [530.80, 734.68] 29.42 [26.27, 40.88] -95.78%
+ rss    15.11 [14.65, 15.79] 14.94 [14.93, 15.02] -1.08%
+aliasmembercall512 2 files 7325 bytes 520 lines
+0 errors, 4 report lines, 45779087c7fa
+ instr  36249.47 [36206.54, 36271.37] 112.07 [109.67, 135.23] -99.69%
+ cycles 7427.44 [7228.89, 7469.98] 56.58 [52.87, 79.12] -99.24%
+ wall   6816.73 [5492.59, 9749.24] 39.43 [26.87, 160.74] -99.42%
+ rss    14.70 [14.70, 14.81] 15.89 [15.89, 15.91] +8.14%
+aliasns1024 2 files 14453 bytes 1031 lines
+0 errors, 5 report lines, 315a4aa47dcf
+ instr  5683.44 [5659.77, 5684.39] 137.62 [133.86, 164.04] -97.58%
+ cycles 1439.85 [1346.73, 1491.20] 82.48 [56.68, 110.70] -94.27%
+ wall   5615.28 [1583.10, 6855.71] 94.21 [33.27, 207.72] -98.32%
+ rss    19.02 [18.86, 20.66] 19.86 [19.86, 19.89] +4.39%
+aliasinit256 2 files 3456 bytes 6 lines
+0 errors, 2 report lines, 2c8a947e8bb7
+ instr  10283.53 [10272.72, 10317.68] 129.67 [106.99, 137.74] -98.74%
+ cycles 2374.73 [2290.63, 2619.14] 89.36 [50.18, 101.58] -96.24%
+ wall   4196.40 [3293.97, 7059.32] 100.98 [24.93, 191.98] -97.59%
+ rss    14.91 [14.88, 14.93] 15.70 [15.66, 15.71] +5.27%
+aliasproperty512 2 files 2690 bytes 6 lines
+0 errors, 2 report lines, b31b9db00d11
+ instr  36918.01 [36814.50, 36991.16] 135.98 [107.44, 195.26] -99.63%
+ cycles 8324.11 [7584.33, 8639.30] 95.17 [66.23, 153.70] -98.86%
+ wall   23637.14 [12875.77, 31803.27] 96.41 [41.44, 152.07] -99.59%
+ rss    13.06 [13.04, 14.73] 15.86 [15.84, 15.89] +21.46%
+aliasparen192 2 files 1431 bytes 2 lines
+0 errors, 3 report lines, 3cb9bce5c5f0
+ instr  434.02 [430.62, 439.00] 100.94 [99.87, 103.07] -76.74%
+ cycles 147.47 [123.45, 152.08] 71.38 [59.86, 77.72] -51.60%
+ wall   180.44 [53.42, 260.29] 56.65 [44.69, 87.42] -68.60%
+ rss    16.47 [16.43, 16.56] 17.12 [17.10, 17.19] +3.98%
+aliasgeneric192 2 files 2007 bytes 2 lines
+0 errors, 3 report lines, 85fd41386589
+ instr  343.31 [340.20, 344.79] 103.96 [101.65, 104.66] -69.72%
+ cycles 118.89 [109.74, 138.00] 65.73 [61.64, 71.93] -44.72%
+ wall   133.60 [58.28, 255.78] 63.36 [37.36, 95.46] -52.58%
+ rss    14.99 [14.96, 15.04] 14.84 [14.78, 14.89] -0.98%
+aliasopt192 2 files 1236 bytes 2 lines
+0 errors, 2 report lines, e66ae3cbae61
+ instr  143.47 [141.65, 144.27] 92.01 [88.89, 94.05] -35.87%
+ cycles 82.51 [76.87, 85.38] 59.87 [57.66, 75.67] -27.44%
+ wall   71.47 [51.91, 145.60] 86.95 [38.04, 136.80] +21.67%
+ rss    14.81 [14.76, 14.83] 14.73 [14.68, 14.76] -0.55%
+aliassparse 32 files 16001302 bytes 64 lines
+0 errors, 32 report lines, baf116932df8
+ instr  551.95 [550.74, 558.01] 550.33 [548.02, 551.47] -0.29%
+ cycles 195.72 [188.37, 204.15] 182.06 [179.68, 195.14] -6.98%
+ wall   66.82 [53.30, 126.14] 47.02 [40.03, 51.31] -29.63%
+ rss    23.20 [21.07, 30.33] 23.81 [22.76, 26.31] +2.61%
+flat1024 2 files 26740 bytes 2056 lines
+0 errors, 4 report lines, 4a4c70d06239
+ instr  275.28 [273.90, 277.79] 260.34 [259.99, 262.66] -5.43%
+ cycles 108.53 [102.47, 111.72] 96.50 [84.76, 98.20] -11.08%
+ wall   53.14 [48.55, 57.44] 52.30 [36.35, 61.43] -1.59%
+ rss    16.81 [16.71, 17.01] 17.25 [17.15, 17.32] +2.63%
+large 258 files 5865598 bytes 165247 lines
+0 errors, 1781 report lines, b03df8d0a919
+ instr  26466.07 [26405.42, 26577.24] 25014.82 [24890.53, 25043.71] -5.48%
+ cycles 8613.32 [8260.70, 9488.07] 8374.91 [7479.95, 8539.21] -2.77%
+ wall   3835.84 [3563.08, 5635.62] 3248.94 [1601.10, 4688.49] -15.30%
+ rss    163.05 [156.94, 163.46] 166.71 [161.28, 169.12] +2.24%
+load (34.568359375, 50.75, 69.00732421875) runs 5
+chain1024 2 files 16498 bytes 1031 lines
+0 errors, 2 report lines, 87fd579f7126
+ instr  7205.03 [7190.25, 7212.17] 209.26 [205.17, 212.88] -97.10%
+ cycles 2125.89 [2068.67, 2183.28] 98.26 [87.80, 111.31] -95.38%
+ wall   3315.19 [2770.95, 4422.90] 57.26 [50.63, 74.16] -98.27%
+ rss    26.02 [24.49, 27.34] 27.03 [27.00, 27.08] +3.90%
+load (31.35009765625, 48.955078125, 67.9375) runs 5
+chain1024 2 files 16498 bytes 1031 lines
+0 errors, 2 report lines, 87fd579f7126
+ instr  7208.71 [7170.61, 7229.25] 221.16 [214.91, 238.32] -96.93%
+ cycles 2124.64 [1914.91, 2241.69] 103.69 [82.23, 126.12] -95.12%
+ wall   2969.17 [1819.58, 5172.16] 86.43 [39.13, 201.31] -97.09%
+ rss    27.54 [25.92, 34.39] 27.26 [27.12, 29.36] -1.01%
+all benchmarks passed
+
+Colliding custom rule, 5ae1021 vs candidate
+-------------------------------------------
+load (32.73681640625, 47.0234375, 66.3515625) runs 5
+chain512 2 files 8306 bytes 519 lines
+0 errors, 2 report lines, a9fd7c7e96e5
+ instr  155.34 [152.86, 156.10] 134.61 [132.02, 137.62] -13.35%
+ cycles 73.12 [62.56, 88.35] 56.69 [55.55, 76.87] -22.47%
+ wall   58.10 [41.65, 97.33] 48.61 [32.41, 52.87] -16.32%
+ rss    18.55 [18.50, 18.56] 19.51 [19.45, 19.64] +5.21%
+chain1024 2 files 16498 bytes 1031 lines
+0 errors, 2 report lines, 87fd579f7126
+ instr  280.03 [278.70, 280.41] 205.75 [204.17, 209.44] -26.52%
+ cycles 106.45 [103.02, 121.98] 84.26 [70.17, 85.80] -20.85%
+ wall   62.94 [51.84, 123.67] 47.00 [33.70, 61.37] -25.33%
+ rss    25.13 [25.05, 25.18] 27.12 [27.03, 27.16] +7.89%
+chain2048 2 files 32882 bytes 2055 lines
+0 errors, 2 report lines, cd272872cf9c
+ instr  644.49 [634.66, 649.83] 355.39 [346.14, 360.98] -44.86%
+ cycles 280.74 [251.04, 305.82] 144.41 [117.64, 157.55] -48.56%
+ wall   287.21 [125.55, 388.39] 69.22 [49.65, 121.01] -75.90%
+ rss    38.09 [37.95, 38.21] 42.04 [41.88, 42.57] +10.37%
+
+Candidate scaling, separate sample
+----------------------------------
+load (31.57861328125, 47.80615234375, 67.080078125) runs 5
+chain 128 lines 3 dfcffbefb0de 0 errors instructions M 91.44 [89.31,91.89], delta k/step 0.0
+chain 256 lines 3 9e0987428fc2 0 errors instructions M 110.05 [109.18,111.31], delta k/step 145.4
+chain 512 lines 3 95379060b536 0 errors instructions M 145.13 [143.63,146.99], delta k/step 137.1
+chain 1024 lines 4 225a4b2fb2e1 0 errors instructions M 217.59 [216.50,220.59], delta k/step 141.5
+chain 2048 lines 4 7e374a422485 0 errors instructions M 365.67 [361.74,366.61], delta k/step 144.6
+read 128 lines 3 461b9b8db4d0 0 errors instructions M 81.16 [79.28,84.26], delta k/step 0.0
+read 256 lines 3 e015bd0191b8 0 errors instructions M 88.71 [86.83,89.74], delta k/step 59.0
+read 512 lines 3 e3b0c47fb508 0 errors instructions M 102.45 [102.01,102.78], delta k/step 53.7
+read 1024 lines 4 ad6999797795 0 errors instructions M 134.59 [133.65,136.02], delta k/step 62.8
+read 2048 lines 4 adcad5fbc84b 0 errors instructions M 199.19 [197.03,201.64], delta k/step 63.1
+aliasread 128 lines 3 a42d6fc1790a 0 errors instructions M 81.10 [79.00,82.75], delta k/step 0.0
+aliasread 256 lines 3 82928e11a227 0 errors instructions M 87.32 [86.71,88.25], delta k/step 48.6
+aliasread 512 lines 3 91a21e592468 0 errors instructions M 105.15 [103.71,105.92], delta k/step 69.7
+aliasread 1024 lines 4 7ec7e2477b68 0 errors instructions M 138.73 [135.57,142.51], delta k/step 65.6
+aliasread 2048 lines 4 6a9a78266af2 0 errors instructions M 200.76 [199.25,204.62], delta k/step 60.6
+aliasupper 128 lines 3 275715504f20 0 errors instructions M 81.60 [78.87,88.43], delta k/step 0.0
+aliasupper 256 lines 3 8c91152abd11 0 errors instructions M 89.19 [86.38,90.69], delta k/step 59.3
+aliasupper 512 lines 3 a8a6482fa9aa 0 errors instructions M 104.78 [102.68,105.94], delta k/step 60.9
+aliasupper 1024 lines 4 ab5dc507f694 0 errors instructions M 136.06 [134.07,137.30], delta k/step 61.1
+aliasupper 2048 lines 4 6b4290d31d21 0 errors instructions M 197.70 [194.71,200.93], delta k/step 60.2
+aliascollision 128 lines 3 8fdb1c9f55bd 0 errors instructions M 78.30 [78.03,78.55], delta k/step 0.0
+aliascollision 256 lines 3 0f541dde1a40 0 errors instructions M 88.90 [86.94,89.25], delta k/step 82.8
+aliascollision 512 lines 3 774a3aa9b2f6 0 errors instructions M 102.58 [102.03,103.25], delta k/step 53.5
+aliascollision 1024 lines 4 89cf4973d5fb 0 errors instructions M 134.54 [133.71,135.12], delta k/step 62.4
+aliascollision 2048 lines 4 74df4ebef36a 0 errors instructions M 196.01 [195.05,197.44], delta k/step 60.0
+aliasns 128 lines 4 4cc2e34c0fb4 0 errors instructions M 77.87 [77.28,80.46], delta k/step 0.0
+aliasns 256 lines 4 9ef831301b76 0 errors instructions M 85.80 [85.31,86.88], delta k/step 61.9
+aliasns 512 lines 4 0b3602751b93 0 errors instructions M 102.03 [101.44,103.43], delta k/step 63.4
+aliasns 1024 lines 5 315a4aa47dcf 0 errors instructions M 133.38 [132.60,135.82], delta k/step 61.2
+aliasns 2048 lines 5 b9a3cb94b35a 0 errors instructions M 194.00 [193.52,195.92], delta k/step 59.2
+aliasmembercall 128 lines 4 12c39e33a07c 0 errors instructions M 84.15 [81.07,84.68], delta k/step 0.0
+aliasmembercall 256 lines 4 69ebceba53fa 0 errors instructions M 91.86 [90.41,94.04], delta k/step 60.2
+aliasmembercall 512 lines 4 45779087c7fa 0 errors instructions M 112.49 [109.18,113.92], delta k/step 80.6
+aliasmembercall 1024 lines 5 0d86356b4578 0 errors instructions M 149.16 [147.23,151.39], delta k/step 71.6
+aliasmembercall 2048 lines 5 92182e3dcf91 0 errors instructions M 222.90 [222.28,223.66], delta k/step 72.0
+aliasmemberref 128 lines 3 75573e1e63e7 0 errors instructions M 82.92 [81.45,84.58], delta k/step 0.0
+aliasmemberref 256 lines 3 0a68509a39e3 0 errors instructions M 92.11 [91.18,94.34], delta k/step 71.8
+aliasmemberref 512 lines 3 b16079ff82f8 0 errors instructions M 110.94 [110.11,114.68], delta k/step 73.6
+aliasmemberref 1024 lines 4 d207e2178d44 0 errors instructions M 147.43 [147.06,151.36], delta k/step 71.3
+aliasmemberref 2048 lines 4 73ba7a78a499 0 errors instructions M 224.70 [223.93,226.35], delta k/step 75.5
+aliasinit 128 lines 2 1147ba916696 0 errors instructions M 88.86 [88.46,92.20], delta k/step 0.0
+aliasinit 256 lines 2 2c8a947e8bb7 0 errors instructions M 107.24 [106.75,108.93], delta k/step 143.6
+aliasinit 512 lines 2 5377921c2c5c 0 errors instructions M 142.75 [142.14,144.07], delta k/step 138.7
+aliasinit 1024 lines 2 8868599e2e33 0 errors instructions M 210.93 [209.62,216.64], delta k/step 133.2
+aliasinit 2048 lines 2 7899adb7c6c0 0 errors instructions M 353.55 [350.82,357.15], delta k/step 139.3
+aliasproperty 128 lines 2 2d824d6bdbcf 0 errors instructions M 80.71 [79.99,82.67], delta k/step 0.0
+aliasproperty 256 lines 2 62e231af9e52 0 errors instructions M 90.77 [89.42,91.92], delta k/step 78.6
+aliasproperty 512 lines 2 b31b9db00d11 0 errors instructions M 106.93 [105.84,109.50], delta k/step 63.1
+aliasproperty 1024 lines 2 7b42d02f7b85 0 errors instructions M 139.87 [138.91,142.98], delta k/step 64.3
+aliasproperty 2048 lines 2 5235d055631e 0 errors instructions M 207.61 [206.14,207.89], delta k/step 66.1
+aliasparen 16 lines 3 592cea76fb3e 0 errors instructions M 73.58 [72.62,73.78], delta k/step 0.0
+aliasparen 32 lines 3 09a2682d9457 0 errors instructions M 75.50 [74.45,77.44], delta k/step 120.3
+aliasparen 64 lines 3 a1e151f4ef2d 0 errors instructions M 79.46 [79.01,81.10], delta k/step 123.7
+aliasparen 128 lines 3 1aa3cdfc07c8 0 errors instructions M 89.15 [88.74,90.48], delta k/step 151.4
+aliasparen 192 lines 3 3cb9bce5c5f0 0 errors instructions M 98.10 [97.58,98.56], delta k/step 139.9
+aliasgeneric 16 lines 3 40d71ca19e0d 0 errors instructions M 73.27 [72.80,73.77], delta k/step 0.0
+aliasgeneric 32 lines 3 b6e13bb61126 0 errors instructions M 75.77 [75.26,77.62], delta k/step 156.3
+aliasgeneric 64 lines 3 978023eeb08e 0 errors instructions M 80.34 [79.70,80.65], delta k/step 142.7
+aliasgeneric 128 lines 3 8e679929b301 0 errors instructions M 91.02 [90.67,91.43], delta k/step 167.0
+aliasgeneric 192 lines 3 85fd41386589 0 errors instructions M 101.87 [100.60,103.33], delta k/step 169.5
+aliasopt 16 lines 2 1935d294cded 0 errors instructions M 71.30 [71.08,74.81], delta k/step 0.0
+aliasopt 32 lines 2 828beca42c76 0 errors instructions M 73.82 [73.34,73.98], delta k/step 157.4
+aliasopt 64 lines 2 d162703254f9 0 errors instructions M 77.86 [76.38,80.08], delta k/step 126.2
+aliasopt 128 lines 2 f0f20857be5b 0 errors instructions M 84.16 [82.96,88.03], delta k/step 98.5
+aliasopt 192 lines 2 e66ae3cbae61 0 errors instructions M 90.34 [88.94,91.69], delta k/step 96.5
+
+Sample of candidate on large corpus (not a timed run)
+----------------------------------------------------
+Top of stack, same collapsed, sample counts (includes waiting threads):
+__workq_kernreturn  (in libsystem_kernel.dylib)        1169
+        __ulock_wait  (in libsystem_kernel.dylib)        764
+        swift_release  (in libswiftCore.dylib)        418
+        swift_retain  (in libswiftCore.dylib)        379
+        _xzm_free  (in libsystem_malloc.dylib)        237
+        SyntaxProtocol.raw.getter  (in release CLI)        144
+        specialized static NonNilRawSyntaxChildren.presentIndex(after:in:viewMode:)  (in release CLI)        112
+        <deduplicated_symbol>  (in libsystem_malloc.dylib)        101
+        DYLD-STUB$$swift_release  (in release CLI)        96
+        RawSyntaxChildren.index(_:advancedBy:)  (in release CLI)        89
+        _xzm_xzone_malloc  (in libsystem_malloc.dylib)        87
+        Syntax.child(at:)  (in release CLI)        83
+        DYLD-STUB$$swift_retain  (in release CLI)        79
+        String.distance(from:to:)  (in libswiftCore.dylib)        72
+        swift_bridgeObjectRelease  (in libswiftCore.dylib)        68
+
+Reference workloads
+-------------------
+Parser.parse, diagnostics, source location converter and a line count,
+including process startup. No extraction or rules.
+SwiftSyntax chain512 2 files, 0 errors, instructions/cycles M 40.29 [39.95, 42.45], 22.08 [21.45, 27.51]
+SwiftSyntax chain1024 2 files, 0 errors, instructions/cycles M 44.90 [44.38, 46.49], 22.48 [20.44, 30.26]
+SwiftSyntax chain2048 2 files, 0 errors, instructions/cycles M 53.36 [52.92, 53.77], 26.88 [24.02, 29.12]
+SwiftSyntax read1024 2 files, 0 errors, instructions/cycles M 43.60 [41.53, 44.55], 27.63 [22.60, 28.73]
+SwiftSyntax large 258 files, 0 errors, instructions/cycles M 2897.39 [2889.38, 2906.74], 1049.31 [956.11, 1065.27]
+
+In-memory checksum (Swift -O, UInt64 sum of every byte; confirmed sums):
+16464 bytes, sum 862512 checked; 1 scan vs 50000 scans per launch; 5 samples AB BA AB BA AB.
+instructions median [min, max] 24627366 [24598756, 24725629] 752822340 [751758539, 756038626] ; delta per scan 14564.2
+cycles median [min, max] 14593381 [13371573, 22687452] 205032961 [193307190, 228962575] ; delta per scan 3808.9
+
+Reproduce the chain test
+------------------------
+Use separate checkouts of the two revisions at the top of this file. Build
+each with swift build -c release. Export MESSWIFT as the absolute path to
+the desired .build/release/messwift. In an empty directory:
+
+python3 - <<'PY'
+from pathlib import Path
+root = Path('chain1024')
+root.mkdir(exist_ok=True)
+(root/'Chain.swift').write_text('struct Maker {\n    func build(_ b: Builder) {\n        print(b\n' + '        .step()\n' * 1024 + '        )\n    }\n}\n')
+(root/'Other.swift').write_text('func witness() { Swift.print(1) }\n')
+PY
+/usr/bin/time -l "$MESSWIFT" chain1024 text design,unusedcode,codesize
+
+Expect two files, 16,498 bytes and four report lines. Exit status 2 is the
+expected result. For the read control use .next instead of .step(). To
+test the colliding custom name, save the following as step.xml and pass it
+in place of design,unusedcode,codesize:
+<?xml version="1.0"?><ruleset name="Test"><rule ref="design/DevelopmentCodeFragment"><properties><property name="unwanted-functions" value="Logger.step,Logger().log,print"/></properties></rule></ruleset>
