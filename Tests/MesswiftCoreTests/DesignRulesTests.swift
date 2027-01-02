@@ -1016,3 +1016,20 @@ private func analyzeDesignMulti(
     )
     #expect(violations.map(\.beginLine) == [2, 3])
 }
+
+@Test func debugRuleMatchesQualifiedNameWhenJoinerSharesTheDot() throws {
+    let name = "\u{200D}trace"
+    let source = """
+    func sample() {
+        make().\(name)()
+        other().\(name)()
+    }
+    """
+    for ignoreNamespaces in ["false", "true"] {
+        let violations = try analyzeDesignSingle(
+            source, ruleName: "DevelopmentCodeFragment",
+            overrides: ["unwanted-functions": "make().\(name)", "ignore-namespaces": ignoreNamespaces]
+        )
+        #expect(violations.map(\.beginLine) == [2])
+    }
+}

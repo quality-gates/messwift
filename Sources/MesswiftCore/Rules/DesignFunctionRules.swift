@@ -215,13 +215,17 @@ enum DesignFunctionRules {
                 let name = token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 guard !name.isEmpty else { continue }
                 names.insert(name)
-                if let dot = name.lastIndex(of: ".") {
-                    let leaf = String(name[name.index(after: dot)...])
+                if ignoreNamespaces, let dot = name.lastIndex(of: ".") {
+                    let tail = String(name[name.index(after: dot)...])
+                    if !tail.isEmpty { names.insert(tail) }
+                }
+                // A leading joiner in the identifier can share a character with the dot.
+                if let dot = name.unicodeScalars.lastIndex(of: ".") {
+                    let leaf = String(name.unicodeScalars[name.unicodeScalars.index(after: dot)...])
                     // Each input scalar needs at most four UTF-8 bytes. Lowercasing and
                     // canonical decomposition can expand a scalar, but cannot remove it.
                     let scalars = String(name[..<dot]).decomposedStringWithCanonicalMapping.unicodeScalars.count
                     sizes[leaf] = max(sizes[leaf, default: 0], 4 * (moduleScalars + scalars))
-                    if ignoreNamespaces && !leaf.isEmpty { names.insert(leaf) }
                 }
             }
             unwanted = names

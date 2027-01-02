@@ -1,3 +1,5 @@
+import Foundation
+
 public struct TypeKey: Sendable, Hashable {
     public let module: String
     public let qualifiedName: String
@@ -453,6 +455,36 @@ struct CallSignature: Sendable, Hashable {
 
 enum TypeAliasPathResolver {
     static let functionTypeSentinel = "<function>"
+    private static let resolutionSteps = 8
+
+    struct MemberPaths {
+        private var leaves: Set<String> = []
+        private var removableComponents = 0
+        private(set) var removableBytes = 0
+
+        // A canonical spelling uses at most four bytes per decomposed scalar.
+        static func spellingBytes(_ name: String) -> Int {
+            4 * name.decomposedStringWithCanonicalMapping.unicodeScalars.count
+        }
+
+        mutating func include(_ aliases: [String: String]) {
+            for key in aliases.keys {
+                // Even a top-level alias can shorten an expression such as LongAlias.Item?.
+                removableBytes = max(removableBytes, resolutionSteps * Self.spellingBytes(key))
+                guard let dot = key.unicodeScalars.lastIndex(of: ".") else { continue }
+                leaves.insert(String(key.unicodeScalars[key.unicodeScalars.index(after: dot)...]))
+                // Each prefix rewrite replaces one alias key with a nonempty target.
+                let dots = key.unicodeScalars.filter { $0 == "." }.count
+                removableComponents = max(removableComponents, resolutionSteps * dots)
+            }
+        }
+
+        func possibleComponents(endingIn leaf: String, owner: String) -> Int {
+            // The last component must survive in the owner or end a rewritten alias key.
+            guard owner.hasSuffix(".\(leaf)") || leaves.contains(leaf) else { return 0 }
+            return owner.unicodeScalars.split(separator: ".").count + removableComponents
+        }
+    }
 
     private static let nonClosureBuiltinTypes: Set<String> = [
         "Int", "Int8", "Int16", "Int32", "Int64",
@@ -495,7 +527,7 @@ enum TypeAliasPathResolver {
         guard !aliases.isEmpty else { return typeName }
         var current = typeName
         var seen: Set<String> = [current]
-        for _ in 0..<8 {
+        for _ in 0..<resolutionSteps {
             guard let next = step(current, ownerType: ownerType, aliases: aliases),
                   seen.insert(next).inserted else {
                 break
@@ -878,23 +910,51 @@ enum ReceiverHint: Sendable, Hashable {
     case field(owner: String, name: String)
 }
 
+enum TypeQualification: Sendable, Equatable {
+    case root(String)
+    indirect case member(TypeQualification, String)
+
+    var text: String {
+        if case let .root(name) = self { return name }
+        var parts: [String] = []
+        var current = self
+        while case let .member(parent, name) = current {
+            parts.append(name)
+            current = parent
+        }
+        if case let .root(root) = current { parts.append(root) }
+        return parts.reversed().joined(separator: ".")
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.text == rhs.text
+    }
+}
+
 struct CallSiteFact: Sendable, Hashable {
     let offset: Int
     let callSignature: CallSignature?
     let curriedSignature: CallSignature?
     let literalCurriedKind: CurriedLiteralKind?
-    let typeQualification: String?
+    private let qualification: TypeQualification?
     let receiverTypeName: String?
     let receiverOriginOffset: Int?
     let receiverHint: ReceiverHint?
     let isPartialInstanceApp: Bool
+
+    var typeQualification: String? { qualification?.text }
+
+    // Sites are grouped by file and name. Hash the position, not every enclosing path.
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(offset)
+    }
 
     init(
         offset: Int,
         callSignature: CallSignature?,
         curriedSignature: CallSignature? = nil,
         literalCurriedKind: CurriedLiteralKind? = nil,
-        typeQualification: String? = nil,
+        typeQualification: TypeQualification? = nil,
         receiverTypeName: String? = nil,
         receiverOriginOffset: Int? = nil,
         receiverHint: ReceiverHint? = nil,
@@ -904,7 +964,7 @@ struct CallSiteFact: Sendable, Hashable {
         self.callSignature = callSignature
         self.curriedSignature = curriedSignature
         self.literalCurriedKind = literalCurriedKind
-        self.typeQualification = typeQualification
+        self.qualification = typeQualification
         self.receiverTypeName = receiverTypeName
         self.receiverOriginOffset = receiverOriginOffset
         self.receiverHint = receiverHint

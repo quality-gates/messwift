@@ -69,6 +69,7 @@ struct MemberSignatureBuffer {
 
 struct UsageOwnerContext {
     let ownerType: String?
+    let ownerSpellingBytes: Int
     let isStaticContext: Bool
     let sameTypeMemberNames: Set<String>
     let typeAliases: [String: String]
@@ -82,6 +83,7 @@ struct UsageOwnerContext {
         typeAliases: [String: String] = [:]
     ) {
         self.ownerType = ownerType
+        self.ownerSpellingBytes = ownerType.map(TypeAliasPathResolver.MemberPaths.spellingBytes) ?? 0
         self.isStaticContext = isStaticContext
         self.sameTypeMemberNames = sameTypeMemberNames
         self.typeAliases = typeAliases
@@ -1622,13 +1624,8 @@ enum UsageMemberScanner {
     }
 
     static func isSelfTypeReference(_ expr: ExprSyntax, state: UsageScopeState) -> Bool {
-        guard let owner = state.ownerType else { return false }
-        if let member = expr.as(MemberAccessExprSyntax.self) {
-            let leaf = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
-            guard owner.hasSuffix(".\(leaf)") || state.index.memberAliases.contains(leaf) else { return false }
-        }
-        return SameTypeInstanceTracker.matchesOwnerType(
-            SameTypeInstanceTracker.reference(of: expr).typeName,
+        SameTypeInstanceTracker.matchesOwnerType(
+            SameTypeInstanceTracker.Reference.ownerCandidate(expr, owner: state.owner, index: state.index),
             ownerType: state.ownerType,
             sameTypes: state.sameTypes,
             typeAliases: state.typeAliases
