@@ -188,8 +188,7 @@ enum DeclarationExtractor {
         let enrichedContext = ExtractionContext(
             path: context.path,
             module: context.module,
-            converter: context.converter,
-            effectiveLOC: context.effectiveLOC,
+            index: context.index,
             typeAliases: prepass.typeAliases,
             sameTypePropertiesByType: prepass.sameTypePropertiesByType
         )
@@ -1025,7 +1024,7 @@ private enum PropertyMemberExtractor {
                     typeAliases: effectiveTypeAliases
                 ),
                 parameters: [],
-                converter: context.converter
+                index: context.index
             )
             UsageExprScanner.scanRead(initializer, state: &state)
             let refs = state.memberReferences()
@@ -1339,7 +1338,7 @@ enum CallableFinalizer {
                 typeAliases: descriptor.effectiveTypeAliases
             ),
             controlFlow: controlResult,
-            converter: context.converter,
+            index: context.index,
             outerShadows: outerShadows
         )
         return makeResult(descriptor: descriptor, controlFlow: controlResult.node, usageResult: usageResult)
@@ -1386,7 +1385,7 @@ enum CallableFinalizer {
                     typeAliases: descriptor.effectiveTypeAliases
                 ),
                 controlFlow: controlResult,
-                converter: context.converter
+                index: context.index
             )
             recordReadParams(
                 descriptor.signature.parameters,

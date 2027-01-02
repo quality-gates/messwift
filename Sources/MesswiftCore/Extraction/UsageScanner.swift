@@ -90,7 +90,7 @@ struct UsageOwnerContext {
 
 struct UsageScopeState {
     let owner: UsageOwnerContext
-    let converter: SourceLocationConverter
+    var index: SourceIndex
     var scopes: [[String: ScopeEntry]]
     var sameTypes: SameTypeScopeStack
     var bindings: [UsageBinding]
@@ -110,11 +110,11 @@ struct UsageScopeState {
     init(
         owner: UsageOwnerContext,
         parameters: [ParameterFacts],
-        converter: SourceLocationConverter,
+        index: SourceIndex,
         outerShadows: Set<String> = []
     ) {
         self.owner = owner
-        self.converter = converter
+        self.index = index
         self.scopes = [[:]]
         self.sameTypes = SameTypeScopeStack()
         self.bindings = []
@@ -267,7 +267,7 @@ struct UsageScopeState {
 
     mutating func markTypeMemberCall(
         name: String,
-        qualifiedName: String,
+        qualifiedName: CallName,
         line: Int,
         signature: CallSignature
     ) {
@@ -286,7 +286,7 @@ struct UsageScopeState {
 
     mutating func markCurriedTypeMemberCall(
         name: String,
-        qualifiedName: String,
+        qualifiedName: CallName,
         line: Int,
         signature: CallSignature,
         literalKind: CurriedLiteralKind?,
@@ -317,7 +317,7 @@ struct UsageScopeState {
 
     mutating func markCall(
         name: String,
-        qualifiedName: String,
+        qualifiedName: CallName,
         line: Int,
         isSelfCall: Bool,
         isUnqualified: Bool,
@@ -614,12 +614,12 @@ enum UsageAccessorScanner {
         parameters: [ParameterFacts],
         owner: UsageOwnerContext,
         controlFlow: ControlFlowResult,
-        converter: SourceLocationConverter
+        index: SourceIndex
     ) -> UsageScanResult {
         var state = UsageScopeState(
             owner: owner,
             parameters: parameters,
-            converter: converter
+            index: index
         )
         scanAccessor(accessor, state: &state)
         return UsageResultBuilder.build(
@@ -682,13 +682,13 @@ enum UsageScanner {
         parameters: [ParameterFacts],
         owner: UsageOwnerContext,
         controlFlow: ControlFlowResult,
-        converter: SourceLocationConverter,
+        index: SourceIndex,
         outerShadows: Set<String> = []
     ) -> UsageScanResult {
         var state = UsageScopeState(
             owner: owner,
             parameters: parameters,
-            converter: converter,
+            index: index,
             outerShadows: outerShadows
         )
         state.pushScope()
@@ -747,7 +747,7 @@ enum UsageScanner {
                 let previousCapture = state.captureOuterOnly
                 state.captureOuterOnly = true
                 state.pushScope()
-                for param in SyntaxHelpers.parameters(from: localFunc.signature.parameterClause, converter: state.converter)
+                for param in SyntaxHelpers.parameters(from: localFunc.signature.parameterClause, converter: state.index.converter)
                 where !param.isWildcard {
                     state.declareShadow(name: param.name)
                     let isSameType = SameTypeInstanceTracker.matchesOwnerType(
@@ -914,7 +914,7 @@ enum UsageControlScanner {
         case .matchingPattern(let matching):
             UsageDeclScanner.scanPatternExpressions(matching.pattern, state: &state)
             UsageExprScanner.scanRead(matching.initializer.value, state: &state)
-            return PatternNameExtractor.bindings(from: matching.pattern, converter: state.converter)
+            return PatternNameExtractor.bindings(from: matching.pattern, converter: state.index.converter)
                 .map { ($0.name, $0.line, false, $0.isSelfKeyword) }
         case .availability:
             return []
@@ -925,7 +925,7 @@ enum UsageControlScanner {
         _ binding: OptionalBindingConditionSyntax,
         state: inout UsageScopeState
     ) -> [(name: String, line: Int, isSameType: Bool, isSelfKeyword: Bool)] {
-        let items = PatternNameExtractor.bindings(from: binding.pattern, converter: state.converter)
+        let items = PatternNameExtractor.bindings(from: binding.pattern, converter: state.index.converter)
         let isSameType: Bool
         if let initExpr = binding.initializer?.value {
             isSameType = SameTypeInstanceTracker.isSameTypeBinding(
@@ -967,7 +967,7 @@ enum UsageControlScanner {
                 sameTypes: state.sameTypes,
                 typeAliases: state.typeAliases
             )
-            for (name, line) in PatternNameExtractor.names(from: forStmt.pattern, converter: state.converter) {
+            for (name, line) in PatternNameExtractor.names(from: forStmt.pattern, converter: state.index.converter) {
                 state.declareLocal(name: name, line: line, isLoopVariable: true)
                 state.sameTypes.set(
                     name,
@@ -1026,7 +1026,7 @@ enum UsageControlScanner {
         var declaredInCatch: Set<String> = []
         for item in items {
             if let pattern = item.pattern {
-                for (name, line) in PatternNameExtractor.names(from: pattern, converter: state.converter) {
+                for (name, line) in PatternNameExtractor.names(from: pattern, converter: state.index.converter) {
                     if declaredInCatch.insert(name).inserted {
                         state.declareLocal(name: name, line: line, isLoopVariable: false)
                     }
@@ -1173,7 +1173,7 @@ enum UsageBranchScanner {
         }
         var ownBindings: [String: Int] = [:]
         for item in items {
-            for (name, line) in PatternNameExtractor.names(from: item.pattern, converter: state.converter) {
+            for (name, line) in PatternNameExtractor.names(from: item.pattern, converter: state.index.converter) {
                 guard ownBindings[name] == nil else { continue }
                 if let index = state.declareLocalReturningIndex(name: name, line: line, isLoopVariable: false) {
                     ownBindings[name] = index
@@ -1470,7 +1470,8 @@ enum UsageMemberScanner {
         state: inout UsageScopeState
     ) {
         let unwrapped = unwrapExpr(target)
-        let line = SyntaxHelpers.line(of: unwrapped, converter: state.converter)
+        let start = state.index.start(of: unwrapped)
+        let line = state.index.converter.location(for: start).line
         if let ref = unwrapped.as(DeclReferenceExprSyntax.self) {
             let raw = ref.baseName.text
             let name = SyntaxHelpers.normalizedIdentifier(raw)
@@ -1482,7 +1483,7 @@ enum UsageMemberScanner {
             )
             state.markCall(
                 name: name,
-                qualifiedName: name,
+                qualifiedName: .path(name),
                 line: line,
                 isSelfCall: false,
                 isUnqualified: true,
@@ -1521,7 +1522,7 @@ enum UsageMemberScanner {
         if let base = member.base, isSelfReference(base, state: state) {
             state.markCall(
                 name: name,
-                qualifiedName: "self.\(name)",
+                qualifiedName: .path("self.\(name)"),
                 line: line,
                 isSelfCall: true,
                 isUnqualified: false,
@@ -1533,7 +1534,7 @@ enum UsageMemberScanner {
             )
             return
         }
-        let qualified = SameTypeInstanceTracker.normalizedQualifiedName(of: ExprSyntax(member))
+        let qualified = SameTypeInstanceTracker.reference(of: ExprSyntax(member)).callName(in: &state.index)
         if let base = member.base, isSelfTypeReference(base, state: state) {
             recordSelfTypeMemberCall(
                 name: name,
@@ -1571,7 +1572,7 @@ enum UsageMemberScanner {
 
     private static func recordSelfTypeMemberCall(
         name: String,
-        qualifiedName: String,
+        qualifiedName: CallName,
         line: Int,
         labels: [CallArgumentLabel],
         exact: Bool,
@@ -1621,8 +1622,13 @@ enum UsageMemberScanner {
     }
 
     static func isSelfTypeReference(_ expr: ExprSyntax, state: UsageScopeState) -> Bool {
-        SameTypeInstanceTracker.matchesOwnerType(
-            SameTypeInstanceTracker.normalizedQualifiedName(of: expr),
+        guard let owner = state.ownerType else { return false }
+        if let member = expr.as(MemberAccessExprSyntax.self) {
+            let leaf = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
+            guard owner.hasSuffix(".\(leaf)") || state.index.memberAliases.contains(leaf) else { return false }
+        }
+        return SameTypeInstanceTracker.matchesOwnerType(
+            SameTypeInstanceTracker.reference(of: expr).typeName,
             ownerType: state.ownerType,
             sameTypes: state.sameTypes,
             typeAliases: state.typeAliases
@@ -1645,7 +1651,7 @@ private enum CurriedSelfTypeCallScanner {
             return false
         }
         let name = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
-        let qualified = SameTypeInstanceTracker.normalizedQualifiedName(of: ExprSyntax(member))
+        let qualified = SameTypeInstanceTracker.reference(of: ExprSyntax(member)).callName(in: &state.index)
         let explicitLabels = CallArgumentExtractor.explicitDeclLabels(from: member.declName.argumentNames)
         let argTypeName = resolveArgType(receiverArg, state: state)
         let staticSignature = buildStaticSignature(explicitLabels: explicitLabels, argTypeName: argTypeName)

@@ -175,7 +175,7 @@ enum UsageDeclScanner {
             }
             UsageAccessorScanner.scanAccessorBlock(binding.accessorBlock, state: &state)
             let declaredType = binding.typeAnnotation.flatMap { TypeAliasExtractor.namedType(from: $0.type) }
-            for item in PatternNameExtractor.bindings(from: binding.pattern, converter: state.converter) {
+            for item in PatternNameExtractor.bindings(from: binding.pattern, converter: state.index.converter) {
                 state.declareLocal(
                     name: item.name,
                     line: item.line,
@@ -375,7 +375,7 @@ enum SameTypeInstanceTracker {
                 )
             }
             return matchesOwnerType(
-                normalizedQualifiedName(of: ExprSyntax(member)),
+                reference(of: ExprSyntax(member)).typeName,
                 ownerType: ownerType,
                 sameTypes: sameTypes,
                 typeAliases: typeAliases
@@ -384,17 +384,35 @@ enum SameTypeInstanceTracker {
         return false
     }
 
-    static func normalizedQualifiedName(of expr: ExprSyntax) -> String {
+    struct Reference {
+        let expression: ExprSyntax?
+        var path: String
+
+        var typeName: String? { expression == nil ? path : nil }
+
+        func callName(in index: inout SourceIndex) -> CallName {
+            guard let expression else { return .path(path) }
+            return .expression(index.receiver(expression), suffix: path)
+        }
+    }
+
+    static func reference(of expr: ExprSyntax) -> Reference {
         let unwrapped = unwrapTypeExpr(expr)
         if let ref = unwrapped.as(DeclReferenceExprSyntax.self) {
-            return SyntaxHelpers.normalizedIdentifier(ref.baseName.text)
+            return Reference(expression: nil, path: SyntaxHelpers.normalizedIdentifier(ref.baseName.text))
         }
-        if let member = unwrapped.as(MemberAccessExprSyntax.self) {
-            let leaf = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
-            guard let base = member.base else { return ".\(leaf)" }
-            return "\(normalizedQualifiedName(of: base)).\(leaf)"
+        guard let member = unwrapped.as(MemberAccessExprSyntax.self) else {
+            return Reference(expression: unwrapped, path: "")
         }
-        return SyntaxHelpers.trimmedText(of: unwrapped)
+        var result = member.base.map(reference(of:)) ?? Reference(expression: nil, path: "")
+        result.path += "." + SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
+        return result
+    }
+
+    static func normalizedQualifiedName(of expr: ExprSyntax) -> String {
+        let name = reference(of: expr)
+        guard let expression = name.expression else { return name.path }
+        return SyntaxHelpers.trimmedText(of: expression) + name.path
     }
 
     private static func unwrapTypeExpr(_ expr: ExprSyntax) -> ExprSyntax {

@@ -3,23 +3,22 @@ import SwiftSyntax
 struct ExtractionContext {
     let path: String
     let module: String
-    let converter: SourceLocationConverter
-    let effectiveLOC: EffectiveLOC
+    let index: SourceIndex
     let typeAliases: [String: String]
     let sameTypePropertiesByType: [String: Set<String>]
+
+    var converter: SourceLocationConverter { index.converter }
 
     init(
         path: String,
         module: String,
-        converter: SourceLocationConverter,
-        effectiveLOC: EffectiveLOC,
+        index: SourceIndex,
         typeAliases: [String: String] = [:],
         sameTypePropertiesByType: [String: Set<String>] = [:]
     ) {
         self.path = path
         self.module = module
-        self.converter = converter
-        self.effectiveLOC = effectiveLOC
+        self.index = index
         self.typeAliases = typeAliases
         self.sameTypePropertiesByType = sameTypePropertiesByType
     }
@@ -63,7 +62,7 @@ enum SyntaxHelpers {
             ? endLoc.line - 1
             : endLoc.line
         let endLine = max(beginLine, rawEnd)
-        let effective = context.effectiveLOC.count(from: beginLine, to: endLine)
+        let effective = context.index.effectiveLOC.count(from: beginLine, to: endLine)
         return SourceSpan(
             file: context.path,
             beginLine: beginLine,

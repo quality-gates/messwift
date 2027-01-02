@@ -77,6 +77,10 @@ enum FileReferenceScanner {
         scope: FileWalkScope,
         into summary: inout FileReferenceSummary
     ) {
+        if let member = node.as(MemberAccessExprSyntax.self) {
+            _ = walkMember(member, scope: scope, into: &summary)
+            return
+        }
         if FileScopeWalker.walkScopedNode(node, scope: scope, into: &summary) {
             return
         }
@@ -146,22 +150,34 @@ enum FileReferenceScanner {
         walk(node, scope: scope, into: &summary)
     }
 
+    private static func walkMember(
+        _ member: MemberAccessExprSyntax,
+        scope: FileWalkScope,
+        into summary: inout FileReferenceSummary
+    ) -> String? {
+        let prefix: String?
+        if let base = member.base?.as(MemberAccessExprSyntax.self) {
+            prefix = walkMember(base, scope: scope, into: &summary)
+        } else {
+            if let base = member.base { walk(Syntax(base), scope: scope, into: &summary) }
+            prefix = member.base.flatMap(CallReferenceScanner.qualifiedTypePrefix(of:))
+        }
+        let name = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
+        let site = CallReferenceScanner.directCallSite(for: member, typePrefix: prefix, scope: scope)
+        summary.referencedMemberNames.insert(name)
+        summary.referencedMemberSites[name, default: []].insert(site)
+        if site.callSignature == nil {
+            summary.referencedPropertyNames.insert(name)
+        }
+        guard let prefix, name.first?.isUppercase == true else { return nil }
+        return "\(prefix).\(name)"
+    }
+
     private static func inspectNode(
         _ node: Syntax,
         scope: FileWalkScope,
         into summary: inout FileReferenceSummary
     ) {
-        if let member = node.as(MemberAccessExprSyntax.self) {
-            let name = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
-            let offset = member.declName.positionAfterSkippingLeadingTrivia.utf8Offset
-            let site = CallReferenceScanner.directCallSite(for: member, offset: offset, scope: scope)
-            summary.referencedMemberNames.insert(name)
-            summary.referencedMemberSites[name, default: []].insert(site)
-            if site.callSignature == nil {
-                summary.referencedPropertyNames.insert(name)
-            }
-            return
-        }
         if let keyPath = node.as(KeyPathExprSyntax.self) {
             let offset = keyPath.positionAfterSkippingLeadingTrivia.utf8Offset
             for (index, component) in keyPath.components.enumerated() {
@@ -1109,11 +1125,11 @@ private enum CallDispatchResolver {
 private enum CallReferenceScanner {
     static func directCallSite(
         for member: MemberAccessExprSyntax,
-        offset: Int,
+        typePrefix: String?,
         scope: FileWalkScope
     ) -> CallSiteFact {
-        let rawTypeQual = member.base.flatMap(qualifiedTypePrefix(of:))
-        let typeQualification = rawTypeQual.map { CallDispatchResolver.resolveSelfQualification($0, scope: scope) }
+        let offset = member.declName.positionAfterSkippingLeadingTrivia.utf8Offset
+        let typeQualification = typePrefix.map { CallDispatchResolver.resolveSelfQualification($0, scope: scope) }
         let isUnshadowedSelf = CallDispatchResolver.isUnshadowedSelfBase(member.base, scope: scope)
         let explicitLabels = CallArgumentExtractor.explicitDeclLabels(from: member.declName.argumentNames)
         let receiverBinding: ReceiverTypeBinding?
@@ -1308,14 +1324,14 @@ private enum CallReferenceScanner {
             guard let first = name.first, first.isUppercase else { return nil }
             return name
         }
-        if let member = unwrapped.as(MemberAccessExprSyntax.self),
-           let base = member.base,
-           let parent = qualifiedTypePrefix(of: base) {
-            let leaf = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
-            guard let first = leaf.first, first.isUppercase else { return nil }
-            return "\(parent).\(leaf)"
+        guard let member = unwrapped.as(MemberAccessExprSyntax.self), let base = member.base else {
+            return nil
         }
-        return nil
+        let leaf = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
+        guard let first = leaf.first, first.isUppercase, let parent = qualifiedTypePrefix(of: base) else {
+            return nil
+        }
+        return "\(parent).\(leaf)"
     }
 
     private static func unwrapGenericExpr(_ expr: ExprSyntax) -> ExprSyntax {

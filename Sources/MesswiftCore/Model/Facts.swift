@@ -167,9 +167,30 @@ public struct LocalBindingFacts: Sendable, Hashable {
     }
 }
 
+enum CallName: Sendable, Hashable {
+    case path(String)
+    case expression(ArraySlice<UInt8>, suffix: String)
+
+    var text: String {
+        switch self {
+        case .path(let name): return name
+        case .expression(let bytes, let suffix): return String(decoding: bytes, as: UTF8.self) + suffix
+        }
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.text == rhs.text
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(text)
+    }
+}
+
 public struct CallFact: Sendable, Hashable {
     public let name: String
-    public let qualifiedName: String
+    let target: CallName
+    public var qualifiedName: String { target.text }
     public let line: Int
     public let isSelfCall: Bool
     public let isShadowed: Bool
@@ -177,7 +198,7 @@ public struct CallFact: Sendable, Hashable {
 
     public init(name: String, qualifiedName: String, line: Int, isSelfCall: Bool) {
         self.name = name
-        self.qualifiedName = qualifiedName
+        self.target = .path(qualifiedName)
         self.line = line
         self.isSelfCall = isSelfCall
         self.isShadowed = false
@@ -186,14 +207,14 @@ public struct CallFact: Sendable, Hashable {
 
     init(
         name: String,
-        qualifiedName: String,
+        qualifiedName: CallName,
         line: Int,
         isSelfCall: Bool,
         isShadowed: Bool = false,
         argumentCount: Int
     ) {
         self.name = name
-        self.qualifiedName = qualifiedName
+        self.target = qualifiedName
         self.line = line
         self.isSelfCall = isSelfCall
         self.isShadowed = isShadowed

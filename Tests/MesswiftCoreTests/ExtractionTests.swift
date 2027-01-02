@@ -490,3 +490,85 @@ import Testing
         #expect(!content.contains("import SwiftDiagnostics"), "Non-extraction file imports SwiftDiagnostics: \(path)")
     }
 }
+
+@Test func chainedCallsPreserveQualifiedNamesAndSourcePositions() throws {
+    let source = """
+    func build() {
+        // Début
+        café() /* note */
+            .`repeat`()
+            .item.`class`()
+        (Factory<Thing>.make()).run()
+    }
+    """
+    let facts = try SourceParser.parse(source: source, path: "Build.swift").get()
+    let calls = try #require(facts.freeFunctions.first).usage.calls
+    let expected = [
+        CallFact(name: "class", qualifiedName: "café() /* note */\n        .`repeat`().item.class", line: 3, isSelfCall: false),
+        CallFact(name: "repeat", qualifiedName: "café().repeat", line: 3, isSelfCall: false),
+        CallFact(name: "café", qualifiedName: "café", line: 3, isSelfCall: false),
+        CallFact(name: "run", qualifiedName: "Factory<Thing>.make().run", line: 6, isSelfCall: false),
+        CallFact(name: "make", qualifiedName: "Factory.make", line: 6, isSelfCall: false),
+    ]
+    #expect(calls.map(\.qualifiedName) == expected.map(\.qualifiedName))
+    #expect(calls == expected)
+    #expect(Set(calls) == Set(expected))
+}
+
+@Test func nestedOwnersAndAliasesStillResolveThroughMemberPaths() throws {
+    let source = """
+    struct Outer {
+        typealias Alias = Inner
+        struct Inner {
+            static func check() {
+                Outer.Inner.direct()
+                Outer.Alias.throughAlias()
+                Other.Alias.unrelated()
+                make().Inner.notAType()
+            }
+        }
+    }
+    """
+    let file = try SourceParser.parse(source: source, path: "Nested.swift").get()
+    let nested = try #require(file.typeFragments.first { $0.key.qualifiedName == "Outer.Inner" })
+    let method = try #require(nested.methods.first)
+    #expect(method.usage.memberReferences.calledMemberNames == ["direct", "throughAlias", "make"])
+}
+
+@Test func effectiveLinesAndCallsUsePhysicalLinesAcrossTrivia() throws {
+    let lines = [
+        "func run() {",
+        "",
+        "    /* a",
+        "       b */ start()",
+        "        .end()",
+        "}",
+    ]
+    for newline in ["\n", "\r\n", "\r"] {
+        let source = lines.joined(separator: newline)
+        let facts = try SourceParser.parse(source: source, path: "Lines.swift").get()
+        let function = try #require(facts.freeFunctions.first)
+        #expect(function.span.effectiveLines == 4)
+        #expect(function.usage.calls.map(\.line) == [4, 4])
+        #expect(function.usage.calls.map(\.qualifiedName) == ["start().end", "start"])
+    }
+}
+
+@Test func nestedReceiversKeepTheirOwnNamesAndTypeQualifications() throws {
+    let source = """
+    func inspect(_ box: Box) {
+        make(input().value()).end().read()
+        Outer.Inner.build()
+        box.Outer.Inner.build()
+        (Outer.Inner).field
+    }
+    """
+    let file = try SourceParser.parse(source: source, path: "Read.swift").get()
+    let calls = try #require(file.freeFunctions.first).usage.calls
+    #expect(calls.map(\.qualifiedName) == [
+        "make(input().value()).end().read", "make(input().value()).end", "make",
+        "input().value", "input", "Outer.Inner.build", "box.Outer.Inner.build",
+    ])
+    #expect(file.typeQualifiedCalls == ["Outer.Inner.build"])
+    #expect(file.referencedPropertyNames == ["Inner", "field", "Outer"])
+}
