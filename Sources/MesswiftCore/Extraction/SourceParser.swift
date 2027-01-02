@@ -8,9 +8,9 @@ public enum SourceParser {
     public static func parse(source: String, path: String) -> Result<FileFacts, ProcessingError> {
         let tree = Parser.parse(source: source)
         let diagnostics = ParseDiagnosticsGenerator.diagnostics(for: tree)
-        let converter = SourceLocationConverter(fileName: path, tree: tree)
 
         if let firstError = diagnostics.first(where: { $0.diagMessage.severity == .error }) {
+            let converter = SourceLocationConverter(fileName: path, tree: tree)
             let location = firstError.location(converter: converter)
             let message = "\(location.line):\(location.column): \(firstError.message)"
             return .failure(ProcessingError(file: path, message: message))
@@ -20,7 +20,7 @@ public enum SourceParser {
         let context = ExtractionContext(
             path: path,
             module: module,
-            index: SourceIndex.build(tree: tree, source: source, converter: converter)
+            index: SourceIndex.build(tree: tree, source: source)
         )
         let facts = DeclarationExtractor.extract(tree: tree, context: context)
         return .success(facts)

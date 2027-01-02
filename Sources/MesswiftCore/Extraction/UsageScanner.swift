@@ -1239,25 +1239,9 @@ enum UsageBranchScanner {
 
 enum UsageExprScanner {
     static func scanRead(_ expr: ExprSyntax, state: inout UsageScopeState) {
+        if let run = state.index.runs[expr.id], run.scan(into: &state) { return }
         if let ref = expr.as(DeclReferenceExprSyntax.self) {
-            let raw = ref.baseName.text
-            if raw != "_" {
-                let name = SyntaxHelpers.normalizedIdentifier(raw)
-                if let explicitLabels = CallArgumentExtractor.explicitDeclLabels(from: ref.argumentNames),
-                   state.resolve(name) == nil {
-                    state.selfMethodCalls.insert(name)
-                    state.markLabeledMethodRef(
-                        name,
-                        signature: CallSignature(
-                            labels: explicitLabels,
-                            dispatch: state.owner.selfDispatchKind,
-                            exactMatch: true
-                        )
-                    )
-                    return
-                }
-                state.markIdentifierRead(name, isEscaped: raw.hasPrefix("`"))
-            }
+            scanReference(ref, state: &state)
             return
         }
         if let seq = expr.as(SequenceExprSyntax.self) {
@@ -1273,6 +1257,27 @@ enum UsageExprScanner {
             return
         }
         scanComplexExpr(expr, state: &state)
+    }
+
+    private static func scanReference(_ ref: DeclReferenceExprSyntax, state: inout UsageScopeState) {
+        let raw = ref.baseName.text
+        if raw != "_" {
+            let name = SyntaxHelpers.normalizedIdentifier(raw)
+            if let explicitLabels = CallArgumentExtractor.explicitDeclLabels(from: ref.argumentNames),
+               state.resolve(name) == nil {
+                state.selfMethodCalls.insert(name)
+                state.markLabeledMethodRef(
+                    name,
+                    signature: CallSignature(
+                        labels: explicitLabels,
+                        dispatch: state.owner.selfDispatchKind,
+                        exactMatch: true
+                    )
+                )
+                return
+            }
+            state.markIdentifierRead(name, isEscaped: raw.hasPrefix("`"))
+        }
     }
 
     static func scanWriteTarget(_ expr: ExprSyntax, state: inout UsageScopeState) {
@@ -1373,6 +1378,10 @@ enum UsageExprScanner {
     }
 
     private static func scanCall(_ call: FunctionCallExprSyntax, state: inout UsageScopeState) {
+        if !call.hasOperands {
+            UsageMemberScanner.scanCallTarget(call.calledExpression, signature: CallSignature(labels: []), state: &state)
+            return
+        }
         let signature = CallArgumentExtractor.signature(of: call)
         let singleUnlabeled = CallArgumentExtractor.singleUnlabeledArgument(of: call)
         UsageMemberScanner.scanCallTarget(
@@ -1381,6 +1390,10 @@ enum UsageExprScanner {
             singleUnlabeledArg: singleUnlabeled,
             state: &state
         )
+        scanOperands(call, state: &state)
+    }
+
+    static func scanOperands(_ call: FunctionCallExprSyntax, state: inout UsageScopeState) {
         for arg in call.arguments {
             scanRead(arg.expression, state: &state)
         }

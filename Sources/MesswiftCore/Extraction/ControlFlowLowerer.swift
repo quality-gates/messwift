@@ -2,7 +2,8 @@ import SwiftSyntax
 
 struct LoweringContext {
     let functionName: String?
-    let converter: SourceLocationConverter
+    let runs: PostfixRuns
+    let converter: PhysicalLines
 }
 
 struct ControlFlowResult {
@@ -341,6 +342,13 @@ enum ExprControlLowerer {
         context: LoweringContext,
         accumulator: inout LoweringAccumulator
     ) -> ControlNode {
+        if let run = context.runs[expr.id] {
+            return lowerRun(run, context: context, accumulator: &accumulator)
+        }
+        if let member = expr.as(MemberAccessExprSyntax.self) {
+            guard let base = member.base else { return .empty }
+            return lowerExpr(base, context: context, accumulator: &accumulator)
+        }
         if let ifExpr = expr.as(IfExprSyntax.self) {
             return BranchControlLowerer.lowerIf(ifExpr, kind: .ifBranch, context: context, accumulator: &accumulator)
         }
@@ -354,6 +362,19 @@ enum ExprControlLowerer {
             return lowerSequence(Array(sequence.elements), context: context, accumulator: &accumulator)
         }
         return lowerLeafExpr(expr, context: context, accumulator: &accumulator)
+    }
+
+    private static func lowerRun(
+        _ run: PostfixRun,
+        context: LoweringContext,
+        accumulator: inout LoweringAccumulator
+    ) -> ControlNode {
+        guard case .chain(let chain) = run else { return .empty }
+        var node = lowerExpr(chain.base, context: context, accumulator: &accumulator)
+        for call in chain.operands.reversed() {
+            node = lowerOperands(call, callee: node, context: context, accumulator: &accumulator)
+        }
+        return node
     }
 
     private static func lowerLeafExpr(
@@ -452,12 +473,21 @@ enum ExprControlLowerer {
         context: LoweringContext,
         accumulator: inout LoweringAccumulator
     ) -> ControlNode {
-        var nodes: [ControlNode] = []
-        if isDirectRecursion(call.calledExpression, functionName: context.functionName) {
-            nodes.append(.directRecursion)
-        } else {
-            nodes.append(lowerExpr(call.calledExpression, context: context, accumulator: &accumulator))
-        }
+        let target = call.calledExpression
+        let callee: ControlNode = isDirectRecursion(target, functionName: context.functionName)
+            ? .directRecursion
+            : lowerExpr(target, context: context, accumulator: &accumulator)
+        guard call.hasOperands else { return callee }
+        return lowerOperands(call, callee: callee, context: context, accumulator: &accumulator)
+    }
+
+    private static func lowerOperands(
+        _ call: FunctionCallExprSyntax,
+        callee: ControlNode,
+        context: LoweringContext,
+        accumulator: inout LoweringAccumulator
+    ) -> ControlNode {
+        var nodes = [callee]
         for arg in call.arguments {
             nodes.append(lowerExpr(arg.expression, context: context, accumulator: &accumulator))
         }
@@ -493,7 +523,7 @@ enum ExprControlLowerer {
         accumulator: inout LoweringAccumulator
     ) -> ControlNode {
         var nodes: [ControlNode] = []
-        for child in node.children(viewMode: .sourceAccurate) {
+        for child in node.children(viewMode: .sourceAccurate) where child.kind != .token {
             if let expr = child.as(ExprSyntax.self) {
                 nodes.append(lowerExpr(expr, context: context, accumulator: &accumulator))
             } else {

@@ -1,10 +1,11 @@
 import SwiftSyntax
 
 struct FileReferenceSummary {
+    let targets: SyntaxTargets
+    let runs: PostfixRuns
     var mutatedIdentifiers: Set<String> = []
     var mutatedQualifiedMembers: Set<String> = []
     var staticMutationSites: [StaticMutationSite] = []
-    var referencedMemberNames: Set<String> = []
     var referencedPropertyNames: Set<String> = []
     var typeQualifiedCalls: Set<String> = []
     var referencedMemberSites: [String: Set<CallSiteFact>] = [:]
@@ -66,8 +67,9 @@ struct FileWalkScope {
 }
 
 enum FileReferenceScanner {
-    static func scan(tree: SourceFileSyntax) -> FileReferenceSummary {
-        var summary = FileReferenceSummary()
+    static func scan(tree: SourceFileSyntax, index: SourceIndex) -> FileReferenceSummary {
+        var summary = FileReferenceSummary(targets: index.targets, runs: index.runs)
+        guard !index.targets.references.offsets.isEmpty else { return summary }
         walk(Syntax(tree), scope: FileWalkScope(factoryResults: FileFactoryIndex.results(in: tree)), into: &summary)
         return summary
     }
@@ -77,8 +79,13 @@ enum FileReferenceScanner {
         scope: FileWalkScope,
         into summary: inout FileReferenceSummary
     ) {
+        guard summary.targets.references.contains(in: node) else { return }
         if let member = node.as(MemberAccessExprSyntax.self) {
-            _ = walkMember(member, scope: scope, into: &summary)
+            _ = FileMemberWalker.walkMember(member, scope: scope, into: &summary)
+            return
+        }
+        if let call = node.as(FunctionCallExprSyntax.self) {
+            FileCallWalker.walk(call, scope: scope, into: &summary)
             return
         }
         if FileScopeWalker.walkScopedNode(node, scope: scope, into: &summary) {
@@ -150,36 +157,6 @@ enum FileReferenceScanner {
         walk(node, scope: scope, into: &summary)
     }
 
-    private static func walkMember(
-        _ member: MemberAccessExprSyntax,
-        scope: FileWalkScope,
-        into summary: inout FileReferenceSummary
-    ) -> TypeQualification? {
-        let base = member.base.map { expression in
-            ExprUnwrapper.unwrapTypeExpr(expression) { arguments in
-                walk(Syntax(arguments), scope: scope, into: &summary)
-            }
-        }
-        let prefix: TypeQualification?
-        if let parent = base?.as(MemberAccessExprSyntax.self) {
-            prefix = walkMember(parent, scope: scope, into: &summary)
-        } else {
-            if let base { walk(Syntax(base), scope: scope, into: &summary) }
-            prefix = base.flatMap(CallReferenceScanner.qualifiedTypePrefix(of:)).map {
-                .root(CallDispatchResolver.resolveSelfQualification($0, scope: scope))
-            }
-        }
-        let name = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
-        let site = CallReferenceScanner.directCallSite(for: member, typeQualification: prefix, scope: scope)
-        summary.referencedMemberNames.insert(name)
-        summary.referencedMemberSites[name, default: []].insert(site)
-        if site.callSignature == nil {
-            summary.referencedPropertyNames.insert(name)
-        }
-        guard let prefix, name.first?.isUppercase == true else { return nil }
-        return .member(prefix, name)
-    }
-
     private static func inspectNode(
         _ node: Syntax,
         scope: FileWalkScope,
@@ -190,7 +167,6 @@ enum FileReferenceScanner {
             for (index, component) in keyPath.components.enumerated() {
                 if case .property(let prop) = component.component {
                     let name = SyntaxHelpers.normalizedIdentifier(prop.declName.baseName.text)
-                    summary.referencedMemberNames.insert(name)
                     summary.referencedPropertyNames.insert(name)
                     summary.referencedMemberSites[name, default: []].insert(
                         CallSiteFact(
@@ -201,10 +177,6 @@ enum FileReferenceScanner {
                     )
                 }
             }
-            return
-        }
-        if let call = node.as(FunctionCallExprSyntax.self) {
-            CallReferenceScanner.recordTypeQualifiedCall(call, scope: scope, into: &summary)
             return
         }
         FileMutationScanner.inspectMutation(node, scope: scope, into: &summary)
@@ -1627,6 +1599,82 @@ enum FileMutationScanner {
         }
         if let forced = expr.as(ForceUnwrapExprSyntax.self) {
             recordMutation(of: forced.expression, scope: scope, into: &summary)
+        }
+    }
+}
+
+private enum FileMemberWalker {
+    static func walkMember(
+        _ member: MemberAccessExprSyntax,
+        scope: FileWalkScope,
+        into summary: inout FileReferenceSummary
+    ) -> TypeQualification? {
+        let base = member.base.map { expression in
+            ExprUnwrapper.unwrapTypeExpr(expression) { arguments in
+                FileReferenceScanner.walk(Syntax(arguments), scope: scope, into: &summary)
+            }
+        }
+        let prefix: TypeQualification?
+        if let parent = base?.as(MemberAccessExprSyntax.self) {
+            prefix = walkPrefix(member, parent: parent, scope: scope, into: &summary)
+        } else {
+            if let base { FileReferenceScanner.walk(Syntax(base), scope: scope, into: &summary) }
+            prefix = base.flatMap(CallReferenceScanner.qualifiedTypePrefix(of:)).map {
+                .root(CallDispatchResolver.resolveSelfQualification($0, scope: scope))
+            }
+        }
+        let name = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
+        let site = CallReferenceScanner.directCallSite(for: member, typeQualification: prefix, scope: scope)
+        summary.referencedMemberSites[name, default: []].insert(site)
+        if site.callSignature == nil {
+            summary.referencedPropertyNames.insert(name)
+        }
+        guard let prefix, name.first?.isUppercase == true else { return nil }
+        return .member(prefix, name)
+    }
+
+    private static func walkPrefix(
+        _ member: MemberAccessExprSyntax,
+        parent: MemberAccessExprSyntax,
+        scope: FileWalkScope,
+        into summary: inout FileReferenceSummary
+    ) -> TypeQualification? {
+        if summary.consume(member, scope: scope) { return nil }
+        let head = summary.peelReads(parent)
+        let qualification = walkMember(head, scope: scope, into: &summary)
+        return head.id == parent.id ? qualification : nil
+    }
+}
+
+private enum FileCallWalker {
+    static func walk(_ outer: FunctionCallExprSyntax, scope: FileWalkScope, into summary: inout FileReferenceSummary) {
+        if summary.consume(outer, scope: scope) { return }
+        let call = summary.peelCalls(outer)
+        CallReferenceScanner.recordTypeQualifiedCall(call, scope: scope, into: &summary)
+        FileReferenceScanner.walk(Syntax(call.calledExpression), scope: scope, into: &summary)
+        if call.hasOperands {
+            walkOperands(call, scope: scope, into: &summary)
+        }
+        if case .chain(let run) = summary.runs[outer.id] {
+            for operand in run.operands.reversed() {
+                walkOperands(operand, scope: scope, into: &summary)
+            }
+        }
+    }
+
+    private static func walkOperands(
+        _ call: FunctionCallExprSyntax,
+        scope: FileWalkScope,
+        into summary: inout FileReferenceSummary
+    ) {
+        for argument in call.arguments {
+            FileReferenceScanner.walk(Syntax(argument.expression), scope: scope, into: &summary)
+        }
+        if let closure = call.trailingClosure {
+            FileReferenceScanner.walk(Syntax(closure), scope: scope, into: &summary)
+        }
+        for extra in call.additionalTrailingClosures {
+            FileReferenceScanner.walk(Syntax(extra.closure), scope: scope, into: &summary)
         }
     }
 }
