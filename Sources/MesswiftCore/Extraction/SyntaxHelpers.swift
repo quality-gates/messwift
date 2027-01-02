@@ -3,25 +3,11 @@ import SwiftSyntax
 struct ExtractionContext {
     let path: String
     let module: String
-    let index: SourceIndex
-    let typeAliases: [String: String]
-    let sameTypePropertiesByType: [String: Set<String>]
+    var index: SourceIndex
+    var typeAliases: [String: String] = [:]
+    var sameTypePropertiesByType: [String: Set<String>] = [:]
 
     var converter: SourceLocationConverter { index.converter }
-
-    init(
-        path: String,
-        module: String,
-        index: SourceIndex,
-        typeAliases: [String: String] = [:],
-        sameTypePropertiesByType: [String: Set<String>] = [:]
-    ) {
-        self.path = path
-        self.module = module
-        self.index = index
-        self.typeAliases = typeAliases
-        self.sameTypePropertiesByType = sameTypePropertiesByType
-    }
 }
 
 enum SyntaxHelpers {

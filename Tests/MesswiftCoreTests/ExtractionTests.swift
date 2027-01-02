@@ -1,5 +1,5 @@
 import Foundation
-import MesswiftCore
+@testable import MesswiftCore
 import Testing
 
 @Test func malformedSwiftReturnsProcessingError() {
@@ -571,4 +571,98 @@ import Testing
     ])
     #expect(file.typeQualifiedCalls == ["Outer.Inner.build"])
     #expect(file.referencedPropertyNames == ["Inner", "field", "Outer"])
+}
+
+@Test func memberAliasCollisionsRespectPrefixRewritesAndLocalScope() throws {
+    let source = """
+    func outer() {
+        struct Link {
+            typealias next = Link
+            static func inspect(_ b: Box) {
+                Link.next.next.next.next.next.next.next.next.hit()
+                Link.next.next.next.next.next.next.next.next.next.miss()
+                b.next.next.next.next.next.next.next.next.unrelated()
+                make().next.next.next.next.next.next.next.next.unrelated()
+            }
+        }
+    }
+    """
+    let file = try SourceParser.parse(source: source, path: "Link.swift").get()
+    let link = try #require(file.typeFragments.first { $0.key.qualifiedName == "Link" })
+    let method = try #require(link.methods.first)
+    #expect(method.usage.memberReferences.calledMemberNames == ["hit", "make"])
+    #expect(method.usage.memberReferences.readMemberNames.contains("next"))
+    #expect(method.usage.unreadParameters.isEmpty)
+}
+
+@Test func sharedTypeQualificationsKeepEachSiteAndResolveSelf() throws {
+    let source = """
+    struct Outer {
+        struct Inner {
+            static func inspect() {
+                Self.Next.Next.leaf()
+                (Outer.Inner.Next).Next.leaf()
+            }
+        }
+    }
+    """
+    let file = try SourceParser.parse(source: source, path: "Outer.swift").get()
+    let steps = try #require(file.referencedMemberSites["Next"])
+    #expect(steps.compactMap(\.typeQualification).sorted() == [
+        "Outer.Inner", "Outer.Inner", "Outer.Inner.Next", "Outer.Inner.Next",
+    ])
+    let sites = try #require(file.referencedMemberSites["leaf"])
+    #expect(sites.count == 2)
+    #expect(sites.allSatisfy { $0.typeQualification == "Outer.Inner.Next.Next" })
+    #expect(file.typeQualifiedCalls == ["Outer.Inner.Next.Next.leaf"])
+}
+
+@Test func expressionSpelledExtensionsAndWrappedTypePathsKeepTheirReferences() throws {
+    let source = """
+    extension [Int] {
+        private static func hit() {}
+        static func check() {
+            [Int].hit()
+            (((Root.Next<Int>).Next).Next).leaf()
+        }
+    }
+    """
+    let file = try SourceParser.parse(source: source, path: "Array.swift").get()
+    let method = try #require(file.typeFragments.first?.methods.first { $0.name == "check" })
+    #expect(method.usage.memberReferences.calledMemberNames == ["hit"])
+    let steps = try #require(file.referencedMemberSites["Next"])
+    #expect(steps.compactMap(\.typeQualification).sorted() == ["Root", "Root.Next", "Root.Next.Next"])
+    #expect(file.typeQualifiedCalls == ["Root.Next.Next.Next.leaf"])
+}
+
+@Test func topLevelAliasesCanShortenOptionalExtensionReceivers() throws {
+    let source = """
+    typealias LongNamespaceAliasForTheOuterType = X
+    extension X.Y? {
+        private static func hit() {}
+        static func check() { LongNamespaceAliasForTheOuterType.Y?.hit() }
+    }
+    """
+    let file = try SourceParser.parse(source: source, path: "Optional.swift").get()
+    let method = try #require(file.typeFragments.first?.methods.first { $0.name == "check" })
+    #expect(method.usage.memberReferences.calledMemberNames == ["hit"])
+}
+
+@Test func storedPropertyInitializersDistinguishOwnerAliasesFromCallResults() throws {
+    let source = """
+    struct Names { typealias Alias = Holder }
+    struct Holder {
+        let peer = Names.Alias()
+        let other = String().lowercased().lowercased().lowercased()
+        func inspect() {
+            peer.consume()
+            other.unrelated()
+        }
+    }
+    """
+    let file = try SourceParser.parse(source: source, path: "Holder.swift").get()
+    let holder = try #require(file.typeFragments.first { $0.key.qualifiedName == "Holder" })
+    let method = try #require(holder.methods.first)
+    #expect(method.usage.memberReferences.calledMemberNames.contains("consume"))
+    #expect(!method.usage.memberReferences.calledMemberNames.contains("unrelated"))
 }

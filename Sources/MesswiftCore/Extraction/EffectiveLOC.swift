@@ -33,7 +33,7 @@ struct SourceIndex {
     let converter: SourceLocationConverter
     fileprivate let source: String.UTF8View
     let effectiveLOC: EffectiveLOC
-    let memberAliases: Set<String>
+    var memberPaths = TypeAliasPathResolver.MemberPaths()
     fileprivate let tokenStarts: [AbsolutePosition: AbsolutePosition]
 
     fileprivate var receiverOffset = 0
@@ -67,7 +67,6 @@ private final class SourceIndexBuilder: SyntaxVisitor {
     private var nextLine: AbsolutePosition
     private(set) var hasCode: [Bool]
     private var tokenStarts: [AbsolutePosition: AbsolutePosition] = [:]
-    private var memberAliases: Set<String> = []
 
     init(tree: SourceFileSyntax, converter: SourceLocationConverter) {
         let totalLines = converter.location(for: tree.endPosition).line
@@ -83,16 +82,8 @@ private final class SourceIndexBuilder: SyntaxVisitor {
             converter: converter,
             source: source.utf8,
             effectiveLOC: EffectiveLOC(hasCode: hasCode),
-            memberAliases: memberAliases,
             tokenStarts: tokenStarts
         )
-    }
-
-    override func visit(_ node: TypeAliasDeclSyntax) -> SyntaxVisitorContinueKind {
-        if node.parent?.is(MemberBlockItemSyntax.self) == true {
-            memberAliases.insert(SyntaxHelpers.normalizedIdentifier(node.name.text))
-        }
-        return .visitChildren
     }
 
     override func visit(_ token: TokenSyntax) -> SyntaxVisitorContinueKind {

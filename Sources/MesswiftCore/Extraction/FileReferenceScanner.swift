@@ -154,23 +154,30 @@ enum FileReferenceScanner {
         _ member: MemberAccessExprSyntax,
         scope: FileWalkScope,
         into summary: inout FileReferenceSummary
-    ) -> String? {
-        let prefix: String?
-        if let base = member.base?.as(MemberAccessExprSyntax.self) {
-            prefix = walkMember(base, scope: scope, into: &summary)
+    ) -> TypeQualification? {
+        let base = member.base.map { expression in
+            ExprUnwrapper.unwrapTypeExpr(expression) { arguments in
+                walk(Syntax(arguments), scope: scope, into: &summary)
+            }
+        }
+        let prefix: TypeQualification?
+        if let parent = base?.as(MemberAccessExprSyntax.self) {
+            prefix = walkMember(parent, scope: scope, into: &summary)
         } else {
-            if let base = member.base { walk(Syntax(base), scope: scope, into: &summary) }
-            prefix = member.base.flatMap(CallReferenceScanner.qualifiedTypePrefix(of:))
+            if let base { walk(Syntax(base), scope: scope, into: &summary) }
+            prefix = base.flatMap(CallReferenceScanner.qualifiedTypePrefix(of:)).map {
+                .root(CallDispatchResolver.resolveSelfQualification($0, scope: scope))
+            }
         }
         let name = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
-        let site = CallReferenceScanner.directCallSite(for: member, typePrefix: prefix, scope: scope)
+        let site = CallReferenceScanner.directCallSite(for: member, typeQualification: prefix, scope: scope)
         summary.referencedMemberNames.insert(name)
         summary.referencedMemberSites[name, default: []].insert(site)
         if site.callSignature == nil {
             summary.referencedPropertyNames.insert(name)
         }
         guard let prefix, name.first?.isUppercase == true else { return nil }
-        return "\(prefix).\(name)"
+        return .member(prefix, name)
     }
 
     private static func inspectNode(
@@ -1070,7 +1077,7 @@ private enum CallDispatchResolver {
     }
 
     static func referenceDispatch(
-        typeQualification: String?,
+        typeQualification: TypeQualification?,
         isUnshadowedSelf: Bool,
         scope: FileWalkScope
     ) -> CallDispatchKind {
@@ -1080,7 +1087,7 @@ private enum CallDispatchResolver {
     }
 
     static func callDispatchKind(
-        typeQualification: String?,
+        typeQualification: TypeQualification?,
         isUnshadowedSelf: Bool,
         hasExplicitLabels: Bool,
         hasSingleUnlabeledArg: Bool,
@@ -1107,7 +1114,7 @@ private enum CallDispatchResolver {
     }
 
     static func isPartialInstanceApplication(
-        typeQualification: String?,
+        typeQualification: TypeQualification?,
         hasExplicitLabels: Bool,
         hasCurriedOuter: Bool,
         singleUnlabeledArg: ExprSyntax?
@@ -1125,11 +1132,10 @@ private enum CallDispatchResolver {
 private enum CallReferenceScanner {
     static func directCallSite(
         for member: MemberAccessExprSyntax,
-        typePrefix: String?,
+        typeQualification: TypeQualification?,
         scope: FileWalkScope
     ) -> CallSiteFact {
         let offset = member.declName.positionAfterSkippingLeadingTrivia.utf8Offset
-        let typeQualification = typePrefix.map { CallDispatchResolver.resolveSelfQualification($0, scope: scope) }
         let isUnshadowedSelf = CallDispatchResolver.isUnshadowedSelfBase(member.base, scope: scope)
         let explicitLabels = CallArgumentExtractor.explicitDeclLabels(from: member.declName.argumentNames)
         let receiverBinding: ReceiverTypeBinding?
@@ -1298,7 +1304,7 @@ private enum CallReferenceScanner {
             singleArgTypeName: argTypeName
         )
         let isPartial = CallDispatchResolver.isPartialInstanceApplication(
-            typeQualification: typePrefix,
+            typeQualification: .root(typePrefix),
             hasExplicitLabels: explicitLabels != nil,
             hasCurriedOuter: curried != nil,
             singleUnlabeledArg: singleArg
@@ -1310,7 +1316,7 @@ private enum CallReferenceScanner {
                 callSignature: signature,
                 curriedSignature: curried?.signature,
                 literalCurriedKind: curried?.literalKind,
-                typeQualification: typePrefix,
+                typeQualification: .root(typePrefix),
                 receiverTypeName: argTypeName,
                 isPartialInstanceApp: isPartial
             )
@@ -1318,7 +1324,7 @@ private enum CallReferenceScanner {
     }
 
     static func qualifiedTypePrefix(of expr: ExprSyntax) -> String? {
-        let unwrapped = unwrapGenericExpr(expr)
+        let unwrapped = ExprUnwrapper.unwrapTypeExpr(expr)
         if let ref = unwrapped.as(DeclReferenceExprSyntax.self) {
             let name = SyntaxHelpers.normalizedIdentifier(ref.baseName.text)
             guard let first = name.first, first.isUppercase else { return nil }
@@ -1332,14 +1338,6 @@ private enum CallReferenceScanner {
             return nil
         }
         return "\(parent).\(leaf)"
-    }
-
-    private static func unwrapGenericExpr(_ expr: ExprSyntax) -> ExprSyntax {
-        var current = ExprUnwrapper.unwrapParentheses(expr)
-        while let generic = current.as(GenericSpecializationExprSyntax.self) {
-            current = ExprUnwrapper.unwrapParentheses(generic.expression)
-        }
-        return current
     }
 }
 

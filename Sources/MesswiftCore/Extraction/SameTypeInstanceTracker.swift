@@ -105,6 +105,18 @@ enum ExprUnwrapper {
         return current
     }
 
+    static func unwrapTypeExpr(
+        _ expr: ExprSyntax,
+        visitArguments: (GenericArgumentClauseSyntax) -> Void = { _ in }
+    ) -> ExprSyntax {
+        var current = unwrapParentheses(expr)
+        while let generic = current.as(GenericSpecializationExprSyntax.self) {
+            visitArguments(generic.genericArgumentClause)
+            current = unwrapParentheses(generic.expression)
+        }
+        return current
+    }
+
     static func curriedLiteralKind(
         for expr: ExprSyntax,
         state: UsageScopeState? = nil
@@ -302,9 +314,10 @@ enum SameTypeInstanceTracker {
         if let member = unwrapped.as(MemberAccessExprSyntax.self) {
             return isSameTypeSelfMember(member, state: state)
         }
-        if let call = unwrapped.as(FunctionCallExprSyntax.self) {
-            return isOwnerConstructorCall(
-                call.calledExpression,
+        if let call = unwrapped.as(FunctionCallExprSyntax.self),
+           let target = Reference.constructorTarget(call.calledExpression) {
+            return matchesOwnerType(
+                Reference.ownerCandidate(target, owner: state.owner, index: state.index),
                 ownerType: ownerType,
                 sameTypes: state.sameTypes,
                 typeAliases: state.typeAliases
@@ -336,59 +349,75 @@ enum SameTypeInstanceTracker {
 
     static func isSameTypeInitializer(
         _ expr: ExprSyntax,
-        ownerType: String,
-        typeAliases: [String: String] = [:]
+        owner: UsageOwnerContext,
+        index: SourceIndex
     ) -> Bool {
         let unwrapped = unwrapExpr(expr)
-        guard let call = unwrapped.as(FunctionCallExprSyntax.self) else { return false }
-        return isOwnerConstructorCall(
-            call.calledExpression,
-            ownerType: ownerType,
-            sameTypes: SameTypeScopeStack(),
-            typeAliases: typeAliases
+        guard let call = unwrapped.as(FunctionCallExprSyntax.self),
+              let target = Reference.constructorTarget(call.calledExpression) else { return false }
+        return matchesOwnerType(
+            Reference.ownerCandidate(target, owner: owner, index: index),
+            ownerType: owner.ownerType,
+            typeAliases: owner.typeAliases
         )
-    }
-
-    private static func isOwnerConstructorCall(
-        _ expr: ExprSyntax,
-        ownerType: String,
-        sameTypes: SameTypeScopeStack,
-        typeAliases: [String: String]
-    ) -> Bool {
-        let unwrapped = unwrapExpr(expr)
-        if let ref = unwrapped.as(DeclReferenceExprSyntax.self) {
-            return matchesOwnerType(
-                SyntaxHelpers.normalizedIdentifier(ref.baseName.text),
-                ownerType: ownerType,
-                sameTypes: sameTypes,
-                typeAliases: typeAliases
-            )
-        }
-        if let member = unwrapped.as(MemberAccessExprSyntax.self) {
-            let leaf = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
-            if leaf == "init", let base = member.base {
-                return isOwnerConstructorCall(
-                    base,
-                    ownerType: ownerType,
-                    sameTypes: sameTypes,
-                    typeAliases: typeAliases
-                )
-            }
-            return matchesOwnerType(
-                reference(of: ExprSyntax(member)).typeName,
-                ownerType: ownerType,
-                sameTypes: sameTypes,
-                typeAliases: typeAliases
-            )
-        }
-        return false
     }
 
     struct Reference {
         let expression: ExprSyntax?
         var path: String
 
-        var typeName: String? { expression == nil ? path : nil }
+        static func constructorTarget(_ expr: ExprSyntax) -> ExprSyntax? {
+            let unwrapped = unwrapExpr(expr)
+            if unwrapped.is(DeclReferenceExprSyntax.self) { return unwrapped }
+            guard let member = unwrapped.as(MemberAccessExprSyntax.self) else { return nil }
+            if SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text) == "init", let base = member.base {
+                return constructorTarget(base)
+            }
+            return unwrapped
+        }
+
+        static func ownerCandidate(_ expr: ExprSyntax, owner: UsageOwnerContext, index: SourceIndex) -> String? {
+            guard let type = owner.ownerType else { return nil }
+            let unwrapped = ExprUnwrapper.unwrapTypeExpr(expr)
+            guard let member = unwrapped.as(MemberAccessExprSyntax.self) else {
+                return typeRoot(unwrapped, owner: owner, index: index)
+            }
+            let leaf = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
+            let components = index.memberPaths.possibleComponents(endingIn: leaf, owner: type)
+            return typePath(member, components: components, owner: owner, index: index)
+        }
+
+        private static func typePath(
+            _ member: MemberAccessExprSyntax, components: Int, owner: UsageOwnerContext, index: SourceIndex
+        ) -> String? {
+            guard components > 0 else { return nil }
+            var path = ""
+            if let base = member.base {
+                guard components > 1 else { return nil }
+                let expr = ExprUnwrapper.unwrapTypeExpr(base)
+                let prefix: String?
+                if let parent = expr.as(MemberAccessExprSyntax.self) {
+                    prefix = typePath(parent, components: components - 1, owner: owner, index: index)
+                } else {
+                    prefix = typeRoot(expr, owner: owner, index: index)
+                }
+                guard let prefix else { return nil }
+                path = prefix
+            }
+            path += "." + SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
+            return path
+        }
+
+        private static func typeRoot(_ expr: ExprSyntax, owner: UsageOwnerContext, index: SourceIndex) -> String? {
+            if let ref = expr.as(DeclReferenceExprSyntax.self) {
+                return SyntaxHelpers.normalizedIdentifier(ref.baseName.text)
+            }
+            // Extensions can use expression spellings such as [Int]. A call is not a type.
+            guard !expr.is(FunctionCallExprSyntax.self) else { return nil }
+            let bytes = expr.endPositionBeforeTrailingTrivia.utf8Offset - index.start(of: expr).utf8Offset
+            guard bytes <= owner.ownerSpellingBytes + index.memberPaths.removableBytes else { return nil }
+            return SyntaxHelpers.trimmedText(of: expr)
+        }
 
         func callName(in index: inout SourceIndex) -> CallName {
             guard let expression else { return .path(path) }
@@ -397,7 +426,7 @@ enum SameTypeInstanceTracker {
     }
 
     static func reference(of expr: ExprSyntax) -> Reference {
-        let unwrapped = unwrapTypeExpr(expr)
+        let unwrapped = ExprUnwrapper.unwrapTypeExpr(expr)
         if let ref = unwrapped.as(DeclReferenceExprSyntax.self) {
             return Reference(expression: nil, path: SyntaxHelpers.normalizedIdentifier(ref.baseName.text))
         }
@@ -413,14 +442,6 @@ enum SameTypeInstanceTracker {
         let name = reference(of: expr)
         guard let expression = name.expression else { return name.path }
         return SyntaxHelpers.trimmedText(of: expression) + name.path
-    }
-
-    private static func unwrapTypeExpr(_ expr: ExprSyntax) -> ExprSyntax {
-        var current = ExprUnwrapper.unwrapParentheses(expr)
-        while let generic = current.as(GenericSpecializationExprSyntax.self) {
-            current = ExprUnwrapper.unwrapParentheses(generic.expression)
-        }
-        return current
     }
 
     private static func unwrapExpr(_ expr: ExprSyntax) -> ExprSyntax {
