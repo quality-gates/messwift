@@ -975,3 +975,27 @@ private func analyzeDesignMulti(
     let hits = try analyzeDesignSingle(source, ruleName: "GlobalVariable")
     #expect(hits.map(\.beginLine) == [3])
 }
+
+@Test func debugAndExitRulesDistinguishCallResultsFromModules() throws {
+    let source = """
+    func sample() {
+        Swift().print()
+        Darwin().exit(0)
+        logger().child.trace()
+        Swift.print(1)
+    }
+    """
+    let rule = "DevelopmentCodeFragment"
+    let defaults = try analyzeDesignSingle(source, ruleName: rule)
+    #expect(defaults.map(\.beginLine) == [5])
+    let qualified = try analyzeDesignSingle(
+        source, ruleName: rule, overrides: ["unwanted-functions": "Logger().child.trace"]
+    )
+    #expect(qualified.map(\.beginLine) == [4])
+    let anyPrefix = try analyzeDesignSingle(
+        source, ruleName: rule, overrides: ["ignore-namespaces": "true"]
+    )
+    #expect(anyPrefix.map(\.beginLine) == [2, 5])
+    let exits = try analyzeDesignSingle(source, ruleName: "ExitExpression")
+    #expect(exits.isEmpty)
+}

@@ -16,13 +16,11 @@ public enum SourceParser {
             return .failure(ProcessingError(file: path, message: message))
         }
 
-        let effectiveLOC = EffectiveLOC(tree: tree, converter: converter)
         let module = inferModule(from: path)
         let context = ExtractionContext(
             path: path,
             module: module,
-            converter: converter,
-            effectiveLOC: effectiveLOC
+            index: SourceIndex.build(tree: tree, source: source, converter: converter)
         )
         let facts = DeclarationExtractor.extract(tree: tree, context: context)
         return .success(facts)

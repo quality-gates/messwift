@@ -4,7 +4,6 @@ enum DesignFunctionRules {
     private static let exitFunctionNames: Set<String> = ["exit", "_exit", "abort"]
     private static let exitModules: Set<String> = ["Darwin", "Glibc", "Foundation", "UCrt"]
     private static let defaultUnwantedFunctions = "print,debugPrint,dump,NSLog"
-    private static let standardDebugPrefixes = ["swift.", "foundation."]
 
     static let entries: [RuleEntry] = [
         exitExpression(),
@@ -101,19 +100,14 @@ enum DesignFunctionRules {
             knownProperties: ["unwanted-functions", "ignore-namespaces"]
         )
         return RuleEntry(descriptor: descriptor, evaluator: .project { project, context in
-            let ignoreNamespaces = context.properties.bool("ignore-namespaces", default: false)
-            let unwanted = parseUnwantedFunctions(
-                from: context.properties,
-                ignoreNamespaces: ignoreNamespaces
-            )
-            guard !unwanted.isEmpty else { return [] }
+            let names = DebugNames(properties: context.properties)
+            guard !names.unwanted.isEmpty else { return [] }
             let typeMembers = callableMemberTable(in: project)
             return project.allFunctions.flatMap { function in
                 evaluateDebugCalls(
                     in: function,
                     ownerMembers: function.ownerKey.flatMap { typeMembers[$0] } ?? [:],
-                    unwanted: unwanted,
-                    ignoreNamespaces: ignoreNamespaces,
+                    names: names,
                     context: context
                 )
             }
@@ -177,21 +171,13 @@ enum DesignFunctionRules {
     private static func evaluateDebugCalls(
         in function: FunctionFacts,
         ownerMembers: [String: MemberCallableKind],
-        unwanted: Set<String>,
-        ignoreNamespaces: Bool,
+        names: DebugNames,
         context: RuleContext
     ) -> [Violation] {
         let noun = function.ownerType == nil ? "function" : "method"
         let image = function.ownerType.map { "\($0)::\(function.name)" } ?? function.name
         return function.usage.calls.compactMap { call in
-            guard isUnwantedDebugCall(
-                call,
-                ownerMembers: ownerMembers,
-                unwanted: unwanted,
-                ignoreNamespaces: ignoreNamespaces
-            ) else {
-                return nil
-            }
+            guard names.matches(call, ownerMembers: ownerMembers) else { return nil }
             let span = singleLineSpan(file: function.span.file, line: call.line)
             return context.makeFunctionViolation(for: function, span: span, args: [noun, image, call.name])
         }
@@ -201,60 +187,61 @@ enum DesignFunctionRules {
         guard !call.isSelfCall, !call.isShadowed, exitFunctionNames.contains(call.name) else {
             return false
         }
-        if call.qualifiedName == call.name {
+        guard case .path(let qualified) = call.target else { return false }
+        if qualified == call.name {
             return !shadowsCall(call, ownerMembers: ownerMembers)
         }
         let suffix = ".\(call.name)"
-        guard call.qualifiedName.hasSuffix(suffix) else {
+        guard qualified.hasSuffix(suffix) else {
             return false
         }
-        let prefix = String(call.qualifiedName.dropLast(suffix.count))
+        let prefix = String(qualified.dropLast(suffix.count))
         return exitModules.contains(prefix)
     }
 
-    private static func parseUnwantedFunctions(
-        from properties: RuleProperties,
-        ignoreNamespaces: Bool
-    ) -> Set<String> {
-        let raw = properties.string("unwanted-functions", default: defaultUnwantedFunctions)
-        var result: Set<String> = []
-        for token in raw.split(separator: ",") {
-            let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard !trimmed.isEmpty else { continue }
-            result.insert(trimmed)
-            if ignoreNamespaces, let dotIndex = trimmed.lastIndex(of: ".") {
-                let tail = String(trimmed[trimmed.index(after: dotIndex)...])
-                if !tail.isEmpty {
-                    result.insert(tail)
+    private struct DebugNames {
+        let unwanted: Set<String>
+        private let ignoreNamespaces: Bool
+        private let qualifiedLeaves: Set<String>
+
+        init(properties: RuleProperties) {
+            ignoreNamespaces = properties.bool("ignore-namespaces", default: false)
+            let raw = properties.string("unwanted-functions", default: DesignFunctionRules.defaultUnwantedFunctions)
+            var names: Set<String> = []
+            var leaves: Set<String> = []
+            for token in raw.split(separator: ",") {
+                let name = token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !name.isEmpty else { continue }
+                names.insert(name)
+                if let dot = name.lastIndex(of: ".") {
+                    let leaf = String(name[name.index(after: dot)...])
+                    leaves.insert(leaf)
+                    if ignoreNamespaces && !leaf.isEmpty { names.insert(leaf) }
                 }
             }
+            unwanted = names
+            qualifiedLeaves = leaves
         }
-        return result
-    }
 
-    private static func isUnwantedDebugCall(
-        _ call: CallFact,
-        ownerMembers: [String: MemberCallableKind],
-        unwanted: Set<String>,
-        ignoreNamespaces: Bool
-    ) -> Bool {
-        guard !call.isShadowed else { return false }
-        if call.qualifiedName == call.name, shadowsCall(call, ownerMembers: ownerMembers) {
+        func matches(_ call: CallFact, ownerMembers: [String: MemberCallableKind]) -> Bool {
+            guard !call.isShadowed else { return false }
+            if case .path(call.name) = call.target, shadowsCall(call, ownerMembers: ownerMembers) {
+                return false
+            }
+            if ignoreNamespaces && unwanted.contains(call.name.lowercased()) { return true }
+            if case .expression = call.target, !qualifiedLeaves.contains(call.name.lowercased()) {
+                return false
+            }
+            return matchesQualified(call.qualifiedName.lowercased())
+        }
+
+        private func matchesQualified(_ name: String) -> Bool {
+            if unwanted.contains(name) { return true }
+            for prefix in ["swift.", "foundation."] where name.hasPrefix(prefix) {
+                if unwanted.contains(String(name.dropFirst(prefix.count))) { return true }
+            }
             return false
         }
-        let qualified = call.qualifiedName.lowercased()
-        if unwanted.contains(qualified) {
-            return true
-        }
-        for prefix in standardDebugPrefixes where qualified.hasPrefix(prefix) {
-            if unwanted.contains(String(qualified.dropFirst(prefix.count))) {
-                return true
-            }
-        }
-        if ignoreNamespaces {
-            return unwanted.contains(call.name.lowercased())
-        }
-        return false
     }
 
     private static func singleLineSpan(file: String, line: Int) -> SourceSpan {
