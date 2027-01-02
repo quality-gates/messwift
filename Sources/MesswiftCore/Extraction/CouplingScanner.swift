@@ -410,19 +410,7 @@ private enum CouplingExprScanner {
             return
         }
         if let member = node.as(MemberAccessExprSyntax.self) {
-            if let qualified = qualifiedTypeName(of: member) {
-                CouplingTypeCollector.recordQualifiedTypeName(
-                    qualified,
-                    leaf: SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text),
-                    excluding: excluding,
-                    genericParams: genericParams,
-                    into: &result
-                )
-                return
-            }
-            if let base = member.base {
-                collect(from: Syntax(base), excluding: excluding, genericParams: genericParams, into: &result)
-            }
+            collectMember(member, excluding: excluding, genericParams: genericParams, into: &result)
             return
         }
         if let ref = node.as(DeclReferenceExprSyntax.self) {
@@ -437,23 +425,42 @@ private enum CouplingExprScanner {
         }
     }
 
-    private static func qualifiedTypeName(of member: MemberAccessExprSyntax) -> String? {
-        guard let base = member.base else { return nil }
-        let leaf = SyntaxHelpers.normalizedIdentifier(member.declName.baseName.text)
-        guard isNominalName(leaf) else { return nil }
-        guard let prefix = typePrefix(of: base) else { return nil }
-        return "\(prefix).\(leaf)"
-    }
-
-    private static func typePrefix(of expr: ExprSyntax) -> String? {
-        if let ref = expr.as(DeclReferenceExprSyntax.self) {
-            let name = SyntaxHelpers.normalizedIdentifier(ref.baseName.text)
-            return isNominalName(name) ? name : nil
+    private static func collectMember(
+        _ member: MemberAccessExprSyntax,
+        excluding: Set<String>,
+        genericParams: Set<String>,
+        into result: inout Set<String>
+    ) {
+        // Only the uninterrupted type path from the root counts as a dependency.
+        var names: [String] = []
+        var current = member
+        while let base = current.base {
+            let name = SyntaxHelpers.normalizedIdentifier(current.declName.baseName.text)
+            if isNominalName(name) {
+                names.append(name)
+            } else {
+                names.removeAll(keepingCapacity: true)
+            }
+            if let parent = base.as(MemberAccessExprSyntax.self) {
+                current = parent
+                continue
+            }
+            guard let leaf = names.first, let ref = base.as(DeclReferenceExprSyntax.self) else {
+                collect(from: Syntax(base), excluding: excluding, genericParams: genericParams, into: &result)
+                return
+            }
+            let root = SyntaxHelpers.normalizedIdentifier(ref.baseName.text)
+            guard isNominalName(root) else { return }
+            names.append(root)
+            CouplingTypeCollector.recordQualifiedTypeName(
+                names.reversed().joined(separator: "."),
+                leaf: leaf,
+                excluding: excluding,
+                genericParams: genericParams,
+                into: &result
+            )
+            return
         }
-        if let member = expr.as(MemberAccessExprSyntax.self) {
-            return qualifiedTypeName(of: member)
-        }
-        return nil
     }
 
     private static func isNominalName(_ name: String) -> Bool {
