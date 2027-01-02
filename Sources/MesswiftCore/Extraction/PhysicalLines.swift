@@ -16,16 +16,13 @@ struct PhysicalLines {
     }
 
     private mutating func collect(_ bytes: UnsafeBufferPointer<UInt8>) {
-        var offset = 0
-        var afterCR = false
-        for byte in bytes {
-            offset += 1
-            if byte == 10 && afterCR {
-                starts[starts.count - 1] = offset
-            } else if byte == 10 || byte == 13 {
-                starts.append(offset)
+        for offset in bytes.indices {
+            let byte = bytes[offset]
+            if byte == 10 {
+                starts.append(offset + 1)
+            } else if byte == 13 && (offset + 1 == bytes.count || bytes[offset + 1] != 10) {
+                starts.append(offset + 1)
             }
-            afterCR = byte == 13
         }
     }
 

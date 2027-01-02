@@ -1201,7 +1201,7 @@ private enum CallReferenceScanner {
         )
     }
 
-    private static func enclosingDirectCall(of node: Syntax) -> FunctionCallExprSyntax? {
+    static func enclosingDirectCall(of node: Syntax) -> FunctionCallExprSyntax? {
         var current = node
         while let parent = current.parent {
             if let call = parent.as(FunctionCallExprSyntax.self) {
@@ -1609,6 +1609,7 @@ private enum FileMemberWalker {
         scope: FileWalkScope,
         into summary: inout FileReferenceSummary
     ) -> TypeQualification? {
+        if summary.consume(member, scope: scope) { return nil }
         let base = member.base.map { expression in
             ExprUnwrapper.unwrapTypeExpr(expression) { arguments in
                 FileReferenceScanner.walk(Syntax(arguments), scope: scope, into: &summary)
@@ -1616,7 +1617,9 @@ private enum FileMemberWalker {
         }
         let prefix: TypeQualification?
         if let parent = base?.as(MemberAccessExprSyntax.self) {
-            prefix = walkPrefix(member, parent: parent, scope: scope, into: &summary)
+            let head = summary.peelReads(parent)
+            let qualification = walkMember(head, scope: scope, into: &summary)
+            prefix = head.id == parent.id ? qualification : nil
         } else {
             if let base { FileReferenceScanner.walk(Syntax(base), scope: scope, into: &summary) }
             prefix = base.flatMap(CallReferenceScanner.qualifiedTypePrefix(of:)).map {
@@ -1632,17 +1635,17 @@ private enum FileMemberWalker {
         guard let prefix, name.first?.isUppercase == true else { return nil }
         return .member(prefix, name)
     }
+}
 
-    private static func walkPrefix(
-        _ member: MemberAccessExprSyntax,
-        parent: MemberAccessExprSyntax,
-        scope: FileWalkScope,
-        into summary: inout FileReferenceSummary
-    ) -> TypeQualification? {
-        if summary.consume(member, scope: scope) { return nil }
-        let head = summary.peelReads(parent)
-        let qualification = walkMember(head, scope: scope, into: &summary)
-        return head.id == parent.id ? qualification : nil
+private extension FileReferenceSummary {
+    mutating func consume(_ node: some ExprSyntaxProtocol, scope: FileWalkScope) -> Bool {
+        guard let path = targets.paths[node.position.utf8Offset], path.end == node.endPosition.utf8Offset,
+              path.calls == (node.kind == .functionCallExpr), scope.localBindings.names.contains(path.root) else { return false }
+        // A parenthesized or optional target can still supply arguments to the last member.
+        if !path.calls, CallReferenceScanner.enclosingDirectCall(of: Syntax(node)) != nil { return false }
+        runs.record(.path(path), for: node.id)
+        path.record(scope: scope, into: &self)
+        return true
     }
 }
 
